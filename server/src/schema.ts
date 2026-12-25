@@ -145,4 +145,7 @@ export const settings = sqliteTable("settings", {
   alarmSlot: text("alarm_slot", { enum: ["morning", "day", "night"] })
     .notNull()
     .default("morning"),
+  /** 개인화 스타일링 프로필 JSON (StylingProfile). 미설정이면 null.
+   * 사용자별 DB 파일 격리 안에서 단일 행(id=1)에 보관한다. */
+  stylingProfile: text("styling_profile"),
 });

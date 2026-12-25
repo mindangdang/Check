@@ -36,6 +36,13 @@
       "when": 1798117193260,
       "tag": "0005_experiment_evaluation_tables",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798178779268,
+      "tag": "0006_styling_profile",
+      "breakpoints": true
     }
   ]
 }

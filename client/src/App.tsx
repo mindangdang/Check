@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
-import { api, type ApiResponse } from "./api";
+import {
+  api,
+  profileApi,
+  STYLING_CATEGORIES,
+  STYLING_CATEGORY_LABELS,
+  type ApiResponse,
+  type GenderPreference,
+  type MakeupPreference,
+  type RecommendationFeedbackKind,
+  type StylingContext,
+  type StylingProfile,
+} from "./api";
 import {
   ALGORITHM_VERSION,
   CALIBRATION_VERSION,
@@ -10,7 +21,6 @@ import {
   FEATURE_SCHEMA_VERSION,
   MODEL_VERSION,
   NEUJOH_CATEGORY_LABELS,
-  NEUJOH_CATEGORY_WEIGHTS,
   ablationScores,
   buildFaceScoreResult,
   clamp,
@@ -330,8 +340,50 @@ const ALARM_LABELS: Record<AlarmSlot, string> = {
   night: "밤 20–24시",
 };
 
+const VIBE_OPTIONS = [
+  "청순하게",
+  "또렷하게",
+  "차분하게",
+  "화사하게",
+  "세련되게",
+  "자연스럽게",
+];
+const OCCASION_OPTIONS = ["데이트", "학교", "출근", "친구와 약속", "격식 있는 자리", "일상"];
+const GENDER_OPTIONS: { value: GenderPreference; label: string }[] = [
+  { value: "male", label: "남성" },
+  { value: "female", label: "여성" },
+  { value: "custom", label: "직접 고를래요" },
+  { value: "unspecified", label: "밝히지 않을래요" },
+];
+const MAKEUP_OPTIONS: { value: MakeupPreference; label: string }[] = [
+  { value: "none", label: "메이크업 추천 안 받기" },
+  { value: "minimal", label: "가볍게만" },
+  { value: "regular", label: "평소처럼" },
+  { value: "unspecified", label: "상관없어요" },
+];
+/** 성별 선택 시 제안하는 기본 관심 영역 (수정 가능, 색상·강제 없음) */
+function suggestedCategories(gender: GenderPreference): string[] {
+  if (gender === "male") return ["hair", "skin", "grooming", "fashion"];
+  if (gender === "female") return ["hair", "skin", "makeup", "lip", "fashion"];
+  return ["hair", "skin", "fashion"];
+}
+function emptyProfile(): StylingProfile {
+  return {
+    genderPreference: "unspecified",
+    preferredVibes: [],
+    preferredCategories: suggestedCategories("unspecified"),
+    excludedCategories: [],
+    makeupPreference: "unspecified",
+    availableTimeSeconds: null,
+    onboardingDone: false,
+    categoryFeedback: {},
+  };
+}
+type MainTab = "home" | "history" | "my";
+
 export function App() {
   const queryClient = useQueryClient();
+  const [tab, setTab] = useState<MainTab>("home");
   const data = useQuery({
     queryKey: ["checks"],
     queryFn: () => api.listChecks({ limit: 60 }),
@@ -468,6 +520,67 @@ export function App() {
     queryKey: ["preferenceModel"],
     queryFn: () => api.getPreferenceModel({}),
   });
+  /* ---------- 개인화 프로필 / 온보딩 ---------- */
+  const profileQuery = useQuery({
+    queryKey: ["stylingProfile"],
+    queryFn: () => profileApi.getProfile(),
+    retry: false,
+  });
+  const profile = profileQuery.data?.profile ?? null;
+  const profileRef = useRef<StylingProfile | null>(null);
+  profileRef.current = profile;
+  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("oemo-onboarding-dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
+    emptyProfile(),
+  );
+  const profileDraftDirtyRef = useRef(false);
+  useEffect(() => {
+    if (profile && !profileDraftDirtyRef.current) setProfileDraft(profile);
+  }, [profile]);
+  const saveProfileMutation = useMutation({
+    mutationFn: (next: StylingProfile) => profileApi.saveProfile(next),
+    onSuccess: (out, next) => {
+      profileDraftDirtyRef.current = false;
+      queryClient.setQueryData(["stylingProfile"], {
+        profile: out.profile ?? next,
+      });
+      setOnboardingOpen(false);
+      try {
+        window.localStorage.setItem("oemo-onboarding-dismissed", "1");
+      } catch { /* 세션 내 상태로만 유지 */ }
+      setOnboardingDismissed(true);
+      toast("스타일링 취향을 저장했어요");
+    },
+    onError: () =>
+      toast("취향 저장에 실패했어요. 네트워크를 확인하고 다시 시도해주세요"),
+  });
+  const dismissOnboarding = useCallback(() => {
+    setOnboardingOpen(false);
+    setOnboardingDismissed(true);
+    try {
+      window.localStorage.setItem("oemo-onboarding-dismissed", "1");
+    } catch { /* 세션 내 상태로만 유지 */ }
+  }, []);
+  const submitFeedback = useCallback(
+    async (category: string, kind: RecommendationFeedbackKind) => {
+      try {
+        await profileApi.submitRecommendationFeedback({ category, kind });
+        void queryClient.invalidateQueries({ queryKey: ["stylingProfile"] });
+        return true;
+      } catch {
+        toast("피드백 저장에 실패했어요. 다시 시도해주세요");
+        return false;
+      }
+    },
+    [queryClient, toast],
+  );
   const [viewingId, setViewingId] = useState<number | null>(null);
   const resultRef = useRef<HTMLElement | null>(null);
 
@@ -475,7 +588,6 @@ export function App() {
   // preview 재생이다. 정책 차단 여부 등은 실패 후 원인 구분에만 쓴다.
   const cameraEnv = useMemo(() => detectCameraEnvironment(), []);
   const secureCamera = cameraEnv.secureContext && cameraEnv.mediaDevicesSupported;
-  const cameraPolicyBlocked = cameraEnv.policyAllowsCamera === false;
   const [cameraState, setCameraState] = useState<CameraState>("IDLE");
   const [cameraHint, setCameraHint] = useState("");
   const [diagnostics, setDiagnostics] = useState<CameraDiagnostics | null>(
@@ -572,6 +684,17 @@ export function App() {
         };
       };
       try {
+        const stylingContext: StylingContext | undefined =
+          profileRef.current ||
+          contextRef.current.occasion ||
+          contextRef.current.desiredStyle
+            ? ({
+                // 프로필이 없으면 선택한 맥락만 보낸다 (임의 기본값 금지)
+                ...(profileRef.current ?? {}),
+                occasion: contextRef.current.occasion,
+                desiredVibe: contextRef.current.desiredStyle,
+              } as StylingContext)
+            : undefined;
         const out = await Promise.race([
           api.analyzeStyleVision({
             consent: true,
@@ -586,7 +709,9 @@ export function App() {
             makeup: contextRef.current.makeupState,
             scoreSummary: payload.scoreSummary,
             localCategories: payload.localCategories,
-          }),
+            // 백엔드 계약: 선택 전달. 서버 타입 연결 전에도 런타임으로 보낸다.
+            ...(stylingContext ? { stylingContext } : {}),
+          } as Parameters<typeof api.analyzeStyleVision>[0]),
           new Promise<never>((_, reject) =>
             setTimeout(
               () => reject(new Error("VISION_TIMEOUT")),
@@ -735,6 +860,7 @@ export function App() {
       setAnalysisError(null);
       setCameraError(null); // 사진 입력 성공 시 이전 카메라 오류 제거
       setViewingId(null);
+      setTab("home");
       const measurementId =
         typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
@@ -1129,7 +1255,7 @@ export function App() {
   const [flash, setFlash] = useState(false);
   const [manualFallback, setManualFallback] = useState(false);
   const [videoAspect, setVideoAspect] = useState<number | null>(null);
-  const [guideReadyMs, setGuideReadyMs] = useState<number | null>(null);
+  const [, setGuideReadyMs] = useState<number | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const stabilizerRef = useRef<GuideStabilizer | null>(null);
@@ -1653,7 +1779,6 @@ export function App() {
     ? fromRecord(viewingRecord)
     : (session?.result ?? null);
   const displayImg = viewingRecord ? null : (session?.imgUrl ?? null);
-  const displayExtraction = viewingRecord ? null : (session?.extraction ?? null);
 
   const todayDisplay: DisplayResult | null =
     session && !viewingRecord && session.result.score != null
@@ -1913,12 +2038,30 @@ export function App() {
     }
   };
 
-  const [tab, setTab] = useState<"home" | "dev">("home");
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmDeletePersonalization, setConfirmDeletePersonalization] =
+    useState(false);
+  const [confirmDev, setConfirmDev] = useState(false);
+  const [historyRange, setHistoryRange] = useState<7 | 30>(7);
+  const [legalOpen, setLegalOpen] = useState<"terms" | "privacy" | null>(null);
+  // 개발자 전용 경로: #/dev 해시로만 열린다 (일반 화면·하단 네비에 없음)
+  const [devRoute, setDevRoute] = useState<boolean>(
+    () => typeof window !== "undefined" && window.location.hash === "#/dev",
+  );
+  useEffect(() => {
+    const onHash = () => setDevRoute(window.location.hash === "#/dev");
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
-  const recentChart = checks.slice(0, 7).reverse();
-  const todayCondition = todayDisplay ? conditionLabel(todayDisplay) : null;
+  const recentChart = checks
+    .filter((c) => {
+      const d = dayDiff(c.dateKey, todayKey);
+      return d >= 0 && d < historyRange;
+    })
+    .slice()
+    .reverse();
   const resultCondition = display ? conditionLabel(display) : null;
 
   const runtimeConfig = (
@@ -1933,7 +2076,7 @@ export function App() {
 
   // 개발자 평가 production 분리: 실서비스에서는 탭을 숨긴다.
   // staging·로컬·명시적 ?dev=1 옵트인에서만 열린다 (?dev=0으로 해제).
-  const devToolsEnabled = useMemo(() => {
+  const [devToolsEnabled, setDevToolsEnabled] = useState<boolean>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get("dev") === "1")
@@ -1949,9 +2092,7 @@ export function App() {
     } catch {
       return false;
     }
-    // runtimeConfig는 페이지 로드 시 고정값이다
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  });
 
   const copyPageLink = useCallback(async () => {
     const url = window.location.href;
@@ -1981,55 +2122,1654 @@ export function App() {
     }
   }, [toast]);
 
-  return (
-    <div className="min-h-screen bg-[var(--bg)] pb-safe">
-      <SafeAreaTopScrim backgroundColor="var(--bg)" />
-      <main className="wrap">
-        {runtimeConfig?.staging ? (
-          <p className="hint" role="note" style={{ marginBottom: 12 }}>
-            테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시
-            사라질 수 있어요.
-          </p>
-        ) : null}
-        <h1 className="page-title">
-          오늘 얼굴,
-          <br />
-          숫자로 확인해요
-        </h1>
-        <p className="lede">
-          지금 얼굴과 스타일링이 얼마나 매력적이고 느낌 있는지 측정해요.
-          첫날부터 점수가 나오고, 평소 대비 컨디션은 따로 비교해요.
-        </p>
+  /* ---------- 화면 파생 상태 (3탭 IA) ---------- */
+  const showOnboarding =
+    onboardingOpen ||
+    (profileQuery.isSuccess &&
+      !profile &&
+      !onboardingDismissed &&
+      tab === "home");
+  const updateDraft = (patch: Partial<StylingProfile>) => {
+    profileDraftDirtyRef.current = true;
+    setProfileDraft((prev) => ({ ...prev, ...patch }));
+  };
+  const toggleDraftList = (
+    key: "preferredVibes" | "preferredCategories" | "excludedCategories",
+    value: string,
+  ) => {
+    const list = profileDraft[key];
+    updateDraft({
+      [key]: list.includes(value)
+        ? list.filter((v) => v !== value)
+        : [...list, value],
+    } as Partial<StylingProfile>);
+  };
+  const handleAiToggle = (next: boolean) => {
+    if (!next) {
+      // 철회는 즉시: 진행 중 분석 중단 + 서버 취소 + 다음 촬영부터 미전송
+      if (visionPayloadRef.current) cancelVision();
+      else {
+        toggleVisionConsent(false);
+        toast("AI 맞춤 스타일링을 껐어요");
+      }
+      return;
+    }
+    if (visionPayloadRef.current && vision.phase === "VISION_SKIPPED") {
+      optInVision();
+    } else {
+      toggleVisionConsent(true);
+      toast("AI 맞춤 스타일링을 켰어요. 다음 촬영부터 적용돼요");
+    }
+  };
+  const aiToggle = (
+    <div className="ai-toggle-row">
+      <div className="ai-toggle-text">
+        <b>AI 맞춤 스타일링</b>
+        <span>
+          {visionConsent
+            ? "켜짐 · 헤어·메이크업·분위기까지 봐요"
+            : "꺼짐 · 기본 분석만 기기 안에서 해요"}
+        </span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={visionConsent}
+        aria-label="AI 맞춤 스타일링"
+        className={"switch" + (visionConsent ? " on" : "")}
+        onClick={() => handleAiToggle(!visionConsent)}
+      >
+        <span className="switch-knob" aria-hidden="true" />
+      </button>
+    </div>
+  );
+  const aiDetails = (
+    <details className="fold">
+      <summary>AI 맞춤 스타일링 자세히 보기</summary>
+      <p>
+        기본 분석은 이 기기 안에서만 실행되고 원본 사진은 저장되지 않아요.
+        AI 맞춤을 켜면 촬영 직후 얼굴·스타일 영역 이미지가 분석 목적으로
+        전송되어, 기본 결과를 보는 동안 백그라운드로 헤어·메이크업·전체
+        분위기를 분석해요. 전송된 이미지는 저장되지 않고, 끄면 즉시
+        철회되어 다음 촬영부터 전송되지 않아요. 켜지 않아도 기본
+        외모체크는 그대로 쓸 수 있어요.
+      </p>
+    </details>
+  );
+  const legalLinks = (
+    <p className="legal-links">
+      <button
+        type="button"
+        className="legal-link"
+        onClick={() => {
+          setLegalOpen("terms");
+          setTab("my");
+        }}
+      >
+        이용약관
+      </button>
+      <span aria-hidden="true">·</span>
+      <button
+        type="button"
+        className="legal-link"
+        onClick={() => {
+          setLegalOpen("privacy");
+          setTab("my");
+        }}
+      >
+        개인정보처리방침
+      </button>
+    </p>
+  );
 
-        {devToolsEnabled && (
-        <div className="tabs" role="tablist" aria-label="화면 전환">
+  // L1 변화: 직전 기록 대비 (같은 산정 방식일 때만 숫자로 비교)
+  const prevRecord = display
+    ? (checks.find(
+        (c) =>
+          c.dateKey !== display.dateKey &&
+          c.scoreKind === display.scoreKind &&
+          !c.corrupt,
+      ) ?? null)
+    : null;
+  const scoreDelta =
+    display?.score != null && prevRecord
+      ? display.score - prevRecord.score
+      : null;
+  const impressionSummary = !viewingRecord
+    ? ((vision.advice ?? session?.advice)?.summary ??
+      (display ? punchlineFor(display) : null))
+    : display
+      ? punchlineFor(display)
+      : null;
+
+  const resultSection = display ? (
+    <section
+      className="result"
+      aria-labelledby="resultTitle"
+      ref={resultRef}
+    >
+      <h2 id="resultTitle" className="result-title">
+        {viewingRecord
+          ? `${dateLabel(viewingRecord.dateKey)} 기록`
+          : scanning
+            ? "분석 중이에요"
+            : "오늘 결과"}
+      </h2>
+      {displayImg && (
+        <div className={"photo-box" + (scanning ? " scanning" : "")}>
+          <img src={displayImg} alt="분석한 얼굴 사진" />
+          <div className="scanline" />
+        </div>
+      )}
+      {scanning ? (
+        <p className="hint" role="status">
+          {scanHint || "얼굴을 분석하고 있어요…"}
+        </p>
+      ) : display.status === "retake" ? (
+        <div className="retake-box" role="alert">
+          <b>다시 촬영해주세요</b>
+          <ul>
+            {display.retakeReasons.length > 0 ? (
+              display.retakeReasons.map((r) => <li key={r}>{r}</li>)
+            ) : (
+              <li>얼굴이 잘 보이도록 밝은 곳에서 정면을 보고 다시 촬영해주세요.</li>
+            )}
+          </ul>
+          <div className="row">
+            <button
+              className="btn btn-primary btn-small"
+              type="button"
+              disabled={busy || cameraOpening}
+              onClick={() => void openCamera()}
+            >
+              다시 촬영
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              disabled={busy}
+              onClick={() => galleryRef.current?.click()}
+            >
+              사진으로 check
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* L1 느좋력 + 문구 + 변화 */}
+          <div className="score-row">
+            <span className="score-num">
+              <CountUp target={display.score ?? 0} />
+            </span>
+            <span className="score-unit">점</span>
+            {scoreDelta != null && scoreDelta !== 0 && (
+              <span className="delta">
+                지난 기록보다 {scoreDelta > 0 ? "+" : ""}
+                {scoreDelta}점
+              </span>
+            )}
+            {resultCondition && <span className="delta">{resultCondition}</span>}
+          </div>
+          <p className="verdict">{verdictFor(display.score ?? 0)}</p>
+          <p className="verdict-sub">
+            {display.scoreKind === "enhanced"
+              ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
+              : display.scoreKind === "legacy"
+                ? "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."
+                : "얼굴 조화와 피부 표현으로 본 기본 점수예요."}
+            {!viewingRecord &&
+            vision.phase === "VISION_READY" &&
+            display.localScore != null
+              ? ` 기본 ${display.localScore}점에서 AI 맞춤 항목이 더해졌어요.`
+              : ""}
+          </p>
+          {!viewingRecord && vision.phase === "VISION_PARTIAL" && (
+            <div className="notice" role="status">
+              일부 항목은 사진에서 확인이 어려워 전체 점수로 바꾸지
+              않았어요. 확인된 추천은 아래에 있어요.
+            </div>
+          )}
+          {!viewingRecord && session?.keptExisting && (
+            <div className="notice" role="status">
+              이번 측정은 품질이 낮아 오늘의 기존 기록을 유지했어요.
+            </div>
+          )}
+          {!viewingRecord && session?.saveError && (
+            <div className="notice" role="alert">
+              {session.saveError}{" "}
+              <button
+                type="button"
+                className="link-btn"
+                disabled={saveMutation.isPending}
+                onClick={() => void retrySave()}
+              >
+                {saveMutation.isPending ? "저장 중…" : "다시 저장"}
+              </button>
+            </div>
+          )}
+
+          {/* L2 오늘의 인상 */}
+          {impressionSummary && (
+            <div className="impression">
+              <h3>오늘의 인상</h3>
+              <p>{impressionSummary}</p>
+              {(display.highlights.length > 0 ||
+                display.improvementPoints.length > 0) && (
+                <ul className="notes">
+                  {display.highlights.slice(0, 2).map((m) => (
+                    <li key={m} className="good">
+                      {m}
+                    </li>
+                  ))}
+                  {display.improvementPoints.slice(0, 2).map((m) => (
+                    <li key={m} className="bad">
+                      {m}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
+          {!viewingRecord && session?.advice && (
+            <AdvisorPanel
+              localAdvice={session.advice}
+              vision={vision}
+              consent={visionConsent}
+              onOptInVision={optInVision}
+              onRetryVision={retryVision}
+              onCancelVision={cancelVision}
+              onRecapture={recaptureAfterFix}
+              stylingOnly={session.stylingOnly}
+              onFeedback={submitFeedback}
+            />
+          )}
+          {viewingRecord && (
+            <p className="evidence" style={{ marginTop: 12 }}>
+              저장된 기록에는 사진이 없어 스타일링 추천은 만들 수 없어요.
+              새로 check하면 오늘 모습 기준 추천을 받을 수 있어요.
+            </p>
+          )}
+
+          {/* before / after */}
+          {!viewingRecord && stylingBefore && session?.stylingOnly && (
+            <div className="before-after">
+              <h4 className="advisor-h4">고치기 전후</h4>
+              <div className="ba-grid">
+                <figure>
+                  <img src={stylingBefore.imgUrl} alt="수정 전 사진" />
+                  <figcaption>
+                    전 {stylingBefore.score != null ? `${stylingBefore.score}점` : ""}
+                  </figcaption>
+                </figure>
+                <figure>
+                  <img src={session.imgUrl} alt="수정 후 사진" />
+                  <figcaption>
+                    후 {display.score != null ? `${display.score}점` : ""}
+                    {stylingBefore.score != null && display.score != null
+                      ? ` (${display.score - stylingBefore.score >= 0 ? "+" : ""}${display.score - stylingBefore.score}점)`
+                      : ""}
+                  </figcaption>
+                </figure>
+              </div>
+              <p className="evidence">
+                점수 차이는 조명·자세 차이의 영향도 받아요. 같은 자리, 같은
+                각도에서 찍을수록 비교가 정확해요.
+              </p>
+              {satisfaction ? (
+                <p className="status" role="status">
+                  {satisfaction}
+                </p>
+              ) : (
+                <div className="row" role="group" aria-label="수정 결과 만족도">
+                  {(
+                    [
+                      ["b", "후가 더 마음에 들어요"],
+                      ["tie", "비슷해요"],
+                      ["a", "전이 나아요"],
+                    ] as const
+                  ).map(([choice, label]) => (
+                    <button
+                      key={choice}
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      onClick={() => {
+                        setSatisfaction(
+                          "의견 고마워요. 이 비교는 기기 안에서만 유지돼요.",
+                        );
+                        if (
+                          Object.keys(stylingBefore.featureValues).length > 0 &&
+                          Object.keys(session.featureValues).length > 0
+                        ) {
+                          void api
+                            .savePreferencePair({
+                              consent: true,
+                              choice,
+                              featuresA: stylingBefore.featureValues,
+                              featuresB: session.featureValues,
+                              algorithmVersion: ALGORITHM_VERSION,
+                              featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+                            })
+                            .then(() =>
+                              setSatisfaction(
+                                "의견 고마워요. 파생 측정값과 선택만 저장했어요 (사진은 저장 안 해요).",
+                              ),
+                            )
+                            .catch(() => undefined);
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* L4 상세 접기 */}
+          <details className="fold result-details">
+            <summary>점수 자세히 보기</summary>
+            {display.categoryScores && (
+              <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
+                {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
+                  (k, i) => {
+                    const v = display.categoryScores?.[k];
+                    if (!isNum(v)) {
+                      return (
+                        <CauseBar
+                          key={k}
+                          name={NEUJOH_CATEGORY_LABELS[k]}
+                          pctText={
+                            !viewingRecord &&
+                            (vision.phase === "VISION_PENDING" ||
+                              vision.phase === "VISION_RUNNING")
+                              ? "분석 중"
+                              : "미포함"
+                          }
+                          widthPct={0}
+                          evidence={
+                            k === "hairFraming" ||
+                            k === "colorStyling" ||
+                            k === "vibe"
+                              ? "AI 맞춤 분석을 켜면 이 항목이 더해져요."
+                              : "측정 정보가 부족해요."
+                          }
+                          tone={i % 3}
+                        />
+                      );
+                    }
+                    return (
+                      <CauseBar
+                        key={k}
+                        name={NEUJOH_CATEGORY_LABELS[k]}
+                        pctText={`${Math.round(v)}점`}
+                        widthPct={v}
+                        evidence={
+                          k === "skin"
+                            ? "피부톤 균일함과 붉은기·잡티를 함께 봤어요."
+                            : k === "harmony"
+                              ? "이목구비의 시각적 균형을 봤어요."
+                              : "AI 맞춤 평가를 점수로 바꿨어요."
+                        }
+                        tone={i % 3}
+                      />
+                    );
+                  },
+                )}
+              </div>
+            )}
+            {display.skinSubScores && (
+              <div style={{ marginTop: 6 }}>
+                {(
+                  [
+                    ["uniformity", "피부톤 균일함"],
+                    ["redness", "붉은기"],
+                    ["blemish", "잡티"],
+                    ["texture", "피부 결"],
+                    ["shine", "광택 균형"],
+                  ] as const
+                ).map(([k, label], i) => {
+                  const v = display.skinSubScores?.[k];
+                  if (!isNum(v)) return null;
+                  return (
+                    <CauseBar
+                      key={k}
+                      name={label}
+                      pctText={`${Math.round(v)}점`}
+                      widthPct={v}
+                      evidence="지금 사진에서 보이는 표현 기준이에요. 의학적 진단이 아니에요."
+                      tone={i % 3}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            <h4 className="advisor-h4">평소와 비교</h4>
+            {isNum(display.conditionScore) ? (
+              <>
+                <p className="evidence">
+                  개인 컨디션 {Math.round(display.conditionScore)}점 (평소 =
+                  75점). 느좋력과는 따로 보는 값이에요.
+                </p>
+                {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
+                  (k, i) => {
+                    const s = display.categories[k];
+                    if (!isNum(s)) return null;
+                    return (
+                      <CauseBar
+                        key={k}
+                        name={`${CONFIG.categoryLabels[k]} 컨디션`}
+                        pctText={`${Math.round(s)}점`}
+                        widthPct={s}
+                        evidence={
+                          s < 75
+                            ? "평소보다 낮게 측정됐어요."
+                            : "평소 수준 이상으로 측정됐어요."
+                        }
+                        tone={i}
+                      />
+                    );
+                  },
+                )}
+              </>
+            ) : (
+              <p className="evidence">
+                서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면 평소
+                대비 변화를 비교할 수 있어요 (현재{" "}
+                {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}/
+                {CONFIG.baseline.requiredDays}일).
+              </p>
+            )}
+            <p className="evidence" style={{ marginTop: 8 }}>
+              {statusLabel(display)}
+              {!viewingRecord && session?.saved
+                ? " · 기록 저장 완료"
+                : !viewingRecord && session?.pendingSave
+                  ? " · 기록은 아직 저장 안 됨"
+                  : ""}
+              {display.qualityOk === false
+                ? " · 촬영 조건 때문에 개인 기준선에는 반영되지 않아요"
+                : ""}
+            </p>
+            <p className="exp-note">
+              아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나 타인의
+              호감을 보장하는 점수가 아니에요.
+            </p>
+          </details>
+
+          {/* L5 다시 체크 / 공유 / 기록 */}
+          <div className="result-actions">
+            <button
+              className="btn btn-primary btn-small"
+              type="button"
+              disabled={busy || cameraOpening}
+              onClick={() => void openCamera()}
+            >
+              다시 체크
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => void shareResult()}
+            >
+              공유
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => void downloadResult()}
+            >
+              이미지 저장
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => {
+                setViewingId(null);
+                setTab("history");
+              }}
+            >
+              기록 보기
+            </button>
+          </div>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === "home"}
-            className={"tab" + (tab === "home" ? " active" : "")}
-            onClick={() => setTab("home")}
+            className="link-btn"
+            onClick={() => void copyResult()}
           >
-            홈
+            결과 문구 복사
+          </button>
+        </>
+      )}
+    </section>
+  ) : null;
+
+  const profileForm = (mode: "onboarding" | "my") => (
+    <div className="profile-form">
+      <fieldset className="field">
+        <legend>성별</legend>
+        <div className="chips" role="group" aria-label="성별">
+          {GENDER_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              className="chip"
+              aria-pressed={profileDraft.genderPreference === o.value}
+              onClick={() =>
+                updateDraft({
+                  genderPreference: o.value,
+                  // 기본 관심 영역 제안 (아래에서 자유롭게 수정 가능)
+                  ...(mode === "onboarding"
+                    ? { preferredCategories: suggestedCategories(o.value) }
+                    : {}),
+                })
+              }
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset className="field">
+        <legend>원하는 분위기 (복수 선택)</legend>
+        <div className="chips" role="group" aria-label="원하는 분위기">
+          {VIBE_OPTIONS.map((v) => (
+            <button
+              key={v}
+              type="button"
+              className="chip"
+              aria-pressed={profileDraft.preferredVibes.includes(v)}
+              onClick={() => toggleDraftList("preferredVibes", v)}
+            >
+              {v}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      <fieldset className="field">
+        <legend>관심 영역</legend>
+        <div className="chips" role="group" aria-label="관심 영역">
+          {STYLING_CATEGORIES.map((c) => (
+            <button
+              key={c}
+              type="button"
+              className="chip"
+              aria-pressed={profileDraft.preferredCategories.includes(c)}
+              onClick={() => toggleDraftList("preferredCategories", c)}
+            >
+              {STYLING_CATEGORY_LABELS[c]}
+            </button>
+          ))}
+        </div>
+      </fieldset>
+      {mode === "my" && (
+        <>
+          <fieldset className="field">
+            <legend>메이크업 선호</legend>
+            <div className="chips" role="group" aria-label="메이크업 선호">
+              {MAKEUP_OPTIONS.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  className="chip"
+                  aria-pressed={profileDraft.makeupPreference === o.value}
+                  onClick={() => updateDraft({ makeupPreference: o.value })}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+          <fieldset className="field">
+            <legend>추천 안 받을 영역</legend>
+            <div className="chips" role="group" aria-label="추천 안 받을 영역">
+              {STYLING_CATEGORIES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className="chip"
+                  aria-pressed={profileDraft.excludedCategories.includes(c)}
+                  onClick={() => toggleDraftList("excludedCategories", c)}
+                >
+                  {STYLING_CATEGORY_LABELS[c]}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+          <fieldset className="field">
+            <legend>스타일링에 쓸 수 있는 시간</legend>
+            <div className="chips" role="group" aria-label="쓸 수 있는 시간">
+              {(
+                [
+                  [60, "1분 이내"],
+                  [180, "3분 정도"],
+                  [600, "10분 정도"],
+                  [null, "상관없어요"],
+                ] as [number | null, string][]
+              ).map(([sec, label]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="chip"
+                  aria-pressed={
+                    (profileDraft.availableTimeSeconds ?? null) === sec
+                  }
+                  onClick={() => updateDraft({ availableTimeSeconds: sec })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        </>
+      )}
+    </div>
+  );
+
+  const onboardingSection = showOnboarding ? (
+    <section className="onboarding" aria-labelledby="onboardingTitle">
+      <h2 id="onboardingTitle">어떤 느낌을 원하세요?</h2>
+      <p className="hint">
+        알려주면 추천이 나에게 맞게 조정돼요. 건너뛰어도 바로 쓸 수 있고,
+        나중에 MY에서 바꿀 수 있어요.
+      </p>
+      {profileForm("onboarding")}
+      <div className="row">
+        <button
+          type="button"
+          className="btn btn-primary btn-small"
+          disabled={saveProfileMutation.isPending}
+          onClick={() =>
+            saveProfileMutation.mutate({
+              ...profileDraft,
+              onboardingDone: true,
+            })
+          }
+        >
+          {saveProfileMutation.isPending ? "저장 중…" : "이 취향으로 시작"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-small"
+          onClick={dismissOnboarding}
+        >
+          건너뛰기
+        </button>
+      </div>
+    </section>
+  ) : null;
+
+  const homeSection = (
+    <div className="screen">
+      <header className="home-head">
+        <p className="logo" aria-label="외모체크">
+          외모체크
+        </p>
+        <h1 className="home-title">오늘 나 좀 느좋?</h1>
+        <p className="home-sub">
+          사진 한 장으로 오늘 인상과 바로 바꿀 스타일링을 확인해요.
+        </p>
+      </header>
+
+      {runtimeConfig?.staging ? (
+        <p className="hint" role="note">
+          테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시 사라질 수
+          있어요.
+        </p>
+      ) : null}
+      {data.data?.forbidden && (
+        <div className="notice" role="status">
+          저장된 기록은 소유자만 볼 수 있어요. 이 화면에서는 기록을 표시하지
+          않아요.
+        </div>
+      )}
+      {data.isError && (
+        <div className="notice" role="alert">
+          저장된 기록을 불러오지 못했어요.{" "}
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => void data.refetch()}
+          >
+            다시 불러오기
+          </button>
+        </div>
+      )}
+      {!secureCamera && (
+        <div className="notice" role="status">
+          이 환경에서는 카메라를 바로 열 수 없어요. 사진으로 check를
+          이용해주세요.
+        </div>
+      )}
+
+      <button
+        className="btn btn-primary btn-cta"
+        type="button"
+        disabled={busy || cameraOpening}
+        onMouseEnter={preloadModel}
+        onFocus={preloadModel}
+        onTouchStart={preloadModel}
+        onClick={() => void openCamera()}
+      >
+        {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
+      </button>
+      <button
+        className="btn btn-ghost btn-photo"
+        type="button"
+        disabled={busy}
+        onMouseEnter={preloadModel}
+        onFocus={preloadModel}
+        onTouchStart={preloadModel}
+        onClick={() => galleryRef.current?.click()}
+      >
+        사진으로 check
+      </button>
+
+      {cameraOpening && (
+        <div className="notice" role="status">
+          카메라 권한을 확인하고 있어요.
+          {cameraHint ? ` ${cameraHint}` : ""} 오래 걸리면 사진으로 check를
+          먼저 이용할 수 있어요.
+        </div>
+      )}
+      {cameraEnv.isKakaoInApp && !cameraError && (
+        <div className="kakao-fallback" role="note">
+          <b>카카오톡 안에서는 카메라가 열리지 않을 수 있어요</b>
+          <p>외부 브라우저로 열거나, 카메라 앱·사진으로 바로 check할 수 있어요.</p>
+          <div className="row">
+            <a
+              className="btn btn-primary btn-small"
+              href={kakaoExternalBrowserUrl(
+                typeof window !== "undefined" ? window.location.href : "",
+              )}
+            >
+              외부 브라우저로 열기
+            </a>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              disabled={busy}
+              onClick={() => captureRef.current?.click()}
+            >
+              카메라 앱으로 촬영
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => void copyPageLink()}
+            >
+              링크 복사
+            </button>
+          </div>
+        </div>
+      )}
+      {cameraError && (
+        <div className="camera-error" role="alert">
+          <b>{cameraError.title}</b>
+          <p>{cameraError.body}</p>
+          {cameraError.code && (
+            <details className="error-details">
+              <summary>기술 정보 보기</summary>
+              <p className="camera-error-code">{cameraError.code}</p>
+            </details>
+          )}
+          <div className="row">
+            {!(cameraError.policyBlocked || cameraError.retryable === false) && (
+              <button
+                className="btn btn-primary btn-small"
+                type="button"
+                disabled={cameraOpening}
+                onClick={() => void openCamera()}
+              >
+                {cameraOpening ? "카메라 권한 확인 중…" : "카메라 다시 시도"}
+              </button>
+            )}
+            {coarsePointer && (
+              <button
+                className="btn btn-ghost btn-small"
+                type="button"
+                onClick={() => captureRef.current?.click()}
+              >
+                카메라 앱으로 촬영
+              </button>
+            )}
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => galleryRef.current?.click()}
+            >
+              사진으로 check
+            </button>
+            {cameraEnv.isKakaoInApp && (
+              <>
+                <a
+                  className="btn btn-ghost btn-small"
+                  href={kakaoExternalBrowserUrl(
+                    typeof window !== "undefined" ? window.location.href : "",
+                  )}
+                >
+                  외부 브라우저로 열기
+                </a>
+                <button
+                  className="btn btn-ghost btn-small"
+                  type="button"
+                  onClick={() => void copyPageLink()}
+                >
+                  링크 복사
+                </button>
+              </>
+            )}
+            <button
+              className="link-btn"
+              type="button"
+              onClick={() => setCameraError(null)}
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+      {analysisError && (
+        <div className="camera-error" role="alert">
+          <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+            <img
+              src={analysisError.imgUrl}
+              alt="분석 대기 중인 사진"
+              style={{
+                width: 64,
+                height: 64,
+                objectFit: "cover",
+                borderRadius: 12,
+                flex: "none",
+              }}
+            />
+            <div style={{ minWidth: 0 }}>
+              <b>{analysisError.title}</b>
+              <p>{analysisError.body}</p>
+              <details className="error-details">
+                <summary>기술 정보 보기</summary>
+                <p className="camera-error-code">{analysisError.code}</p>
+              </details>
+            </div>
+          </div>
+          <div className="row">
+            {analysisError.retryable && (
+              <button
+                className="btn btn-primary btn-small"
+                type="button"
+                disabled={busy}
+                onClick={retryPendingPhoto}
+              >
+                같은 사진으로 다시 분석
+              </button>
+            )}
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => galleryRef.current?.click()}
+            >
+              다른 사진 선택
+            </button>
+            <button
+              className="link-btn"
+              type="button"
+              onClick={() => {
+                pendingCanvasRef.current = null;
+                setAnalysisError(null);
+              }}
+            >
+              사진 버리기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {onboardingSection}
+      {!showOnboarding && !profile && !profileQuery.isError && (
+        <p className="profile-prompt">
+          취향을 알려주면 추천이 더 맞아져요.{" "}
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setOnboardingOpen(true)}
+          >
+            10초 취향 설정
+          </button>
+        </p>
+      )}
+
+      {/* 선택 맥락 칩: 필수 아님, 촬영을 지연시키지 않음 */}
+      <div className="context-chips">
+        <p className="context-label" id="occasionLabel">
+          오늘 어디 가요? <span>(선택)</span>
+        </p>
+        <div className="chips" role="group" aria-labelledby="occasionLabel">
+          {OCCASION_OPTIONS.map((o) => (
+            <button
+              key={o}
+              className="chip"
+              type="button"
+              aria-pressed={occasion === o}
+              onClick={() => setOccasion(occasion === o ? null : o)}
+            >
+              {o}
+            </button>
+          ))}
+        </div>
+        <p className="context-label" id="desiredLabel">
+          원하는 느낌 <span>(선택)</span>
+        </p>
+        <div className="chips" role="group" aria-labelledby="desiredLabel">
+          {VIBE_OPTIONS.map((o) => (
+            <button
+              key={o}
+              className="chip"
+              type="button"
+              aria-pressed={desiredStyle === o}
+              onClick={() => setDesiredStyle(desiredStyle === o ? null : o)}
+            >
+              {o}
+            </button>
+          ))}
+        </div>
+        <details className="fold">
+          <summary>더 알려주기 (선택)</summary>
+          <div className="chips" role="group" aria-label="메이크업 여부">
+            <button
+              className="chip"
+              type="button"
+              aria-pressed={makeupState === true}
+              onClick={() => setMakeupState(makeupState === true ? null : true)}
+            >
+              메이크업 했어요
+            </button>
+            <button
+              className="chip"
+              type="button"
+              aria-pressed={makeupState === false}
+              onClick={() =>
+                setMakeupState(makeupState === false ? null : false)
+              }
+            >
+              메이크업 안 했어요
+            </button>
+          </div>
+          <div className="row">
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => referenceRef.current?.click()}
+            >
+              {referenceUrl ? "참고 사진 바꾸기" : "평소 잘 나온 사진 추가"}
+            </button>
+            {referenceUrl && (
+              <>
+                <img
+                  src={referenceUrl}
+                  alt="참고 사진"
+                  style={{
+                    width: 44,
+                    height: 44,
+                    objectFit: "cover",
+                    borderRadius: 10,
+                  }}
+                />
+                <button
+                  className="link-btn"
+                  type="button"
+                  onClick={() => setReferenceUrl(null)}
+                >
+                  제거
+                </button>
+              </>
+            )}
+            <span className="status">
+              참고 사진은 기기 메모리에만 두고, AI 맞춤에 동의할 때만 함께
+              전송돼요.
+            </span>
+          </div>
+          <input
+            ref={referenceRef}
+            className="sr-only-input"
+            type="file"
+            accept="image/*"
+            aria-label="참고 사진 선택"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              loadImageFile(file)
+                .then((canvas) =>
+                  setReferenceUrl(styleRoiDataUrl(canvas, undefined, 640)),
+                )
+                .catch(() => toast("이 사진은 브라우저에서 열 수 없어요"));
+            }}
+          />
+        </details>
+      </div>
+
+      <div className="ai-box">
+        {aiToggle}
+        {aiDetails}
+      </div>
+
+      {todayDisplay?.score != null && !session && (
+        <button
+          type="button"
+          className="today-recent"
+          onClick={() => setTab("history")}
+        >
+          <span>
+            <b>오늘 느좋력 {todayDisplay.score}점</b>
+            <span className="today-recent-sub">
+              {verdictFor(todayDisplay.score)}
+            </span>
+          </span>
+          <span aria-hidden="true">기록 보기 ›</span>
+        </button>
+      )}
+      {!todayDisplay && latestRecord && !session && (
+        <p className="hint">
+          마지막 기록은 {dateLabel(latestRecord.dateKey)} {latestRecord.score}
+          점이에요.
+        </p>
+      )}
+
+      {!viewingRecord && resultSection}
+
+      <footer className="home-footer">{legalLinks}</footer>
+    </div>
+  );
+
+  const historySection = (
+    <div className="screen">
+      <header className="screen-head">
+        <h1>기록</h1>
+        <p>하루 대표 측정값 하나만 저장돼요. 사진은 저장하지 않아요.</p>
+      </header>
+
+      {viewingRecord && resultSection}
+
+      <section className="section" aria-labelledby="historyTitle">
+        <div className="section-head">
+          <h2 id="historyTitle">느좋력 추이</h2>
+          <div className="segmented" role="group" aria-label="기간 선택">
+            {([7, 30] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                aria-pressed={historyRange === d}
+                className={historyRange === d ? "active" : ""}
+                onClick={() => setHistoryRange(d)}
+              >
+                {d}일
+              </button>
+            ))}
+          </div>
+        </div>
+        {trend && trend.n30 >= 3 ? (
+          <p className="evidence">
+            최근 7일 평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점
+            ({trend.n7}일) · 최근 30일 평균{" "}
+            {trend.avg30 != null ? trend.avg30.toFixed(1) : "-"}점 ({trend.n30}
+            일)
+            {trend.prev7 != null && trend.avg7 != null
+              ? ` · 이전 7일 대비 ${trend.avg7 - trend.prev7 >= 0 ? "+" : ""}${(trend.avg7 - trend.prev7).toFixed(1)}점`
+              : ""}
+          </p>
+        ) : (
+          <p className="evidence">기록이 3일분 쌓이면 추세를 보여드려요.</p>
+        )}
+        <div className="baseline-progress">
+          <div className="cause-head">
+            <span className="cause-name">개인 기준선</span>
+            <span className="cause-pct">
+              {Math.min(qualityDays, CONFIG.baseline.requiredDays)} /{" "}
+              {CONFIG.baseline.requiredDays}일
+            </span>
+          </div>
+          <div className="bar">
+            <div
+              className="bar-fill"
+              style={{
+                width: `${clamp((qualityDays / CONFIG.baseline.requiredDays) * 100, 0, 100)}%`,
+              }}
+            />
+          </div>
+          <p className="evidence">
+            {baselineDone
+              ? "기준선이 완성됐어요. 평소 대비 컨디션을 비교할 수 있어요."
+              : "서로 다른 5일의 유효한 기록부터 평소 대비 비교가 가능해요. 느좋력 점수는 기준선과 무관해요."}
+          </p>
+        </div>
+
+        {data.isPending ? (
+          <div className="empty">저장된 기록을 불러오는 중이에요…</div>
+        ) : checks.length === 0 ? (
+          <div className="empty">
+            <p>아직 기록이 없어요.</p>
+            <button
+              type="button"
+              className="btn btn-primary btn-small"
+              onClick={() => setTab("home")}
+            >
+              첫 check 하러 가기
+            </button>
+          </div>
+        ) : (
+          <>
+            {recentChart.length > 0 ? (
+              <>
+                <div
+                  className={"chart" + (historyRange === 30 ? " chart-dense" : "")}
+                  role="img"
+                  aria-label={`최근 ${historyRange}일 느좋력 그래프`}
+                >
+                  {recentChart.map((c, idx) => (
+                    <div key={c.id} className="chart-col">
+                      {historyRange === 7 && (
+                        <div className="chart-val">{c.score}</div>
+                      )}
+                      <div
+                        className={
+                          "chart-bar" +
+                          (idx === recentChart.length - 1
+                            ? " latest"
+                            : c.scoreKind === "basic"
+                              ? " provisional"
+                              : "")
+                        }
+                        style={{ height: `${clamp(c.score, 8, 100)}%` }}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <div className="chart-labels" aria-hidden="true">
+                  {recentChart.map((c) => (
+                    <span key={c.id}>
+                      {historyRange === 7 ? dateLabel(c.dateKey) : ""}
+                    </span>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <div className="empty">최근 {historyRange}일 기록이 없어요.</div>
+            )}
+            <ul className="history-list">
+              {checks.slice(0, 14).map((c) => (
+                <li key={c.id}>
+                  <button
+                    type="button"
+                    className="hist-main"
+                    aria-label={`${dateLabel(c.dateKey)} 기록 ${c.score}점 자세히 보기`}
+                    onClick={() => {
+                      setViewingId(c.id);
+                      requestAnimationFrame(() =>
+                        resultRef.current?.scrollIntoView({
+                          behavior: "smooth",
+                          block: "start",
+                        }),
+                      );
+                    }}
+                  >
+                    <span className="hist-date">
+                      {dateLabel(c.dateKey)} {fmtTime(new Date(c.updatedAt))}
+                      {c.scoreKind === "basic"
+                        ? " · 기본 분석"
+                        : c.scoreKind === "enhanced"
+                          ? " · AI 맞춤 포함"
+                          : " · 이전 방식"}
+                      {!c.qualityOk ? " · 기준선 제외" : ""}
+                    </span>
+                    <b>{c.score}점</b>
+                  </button>
+                  {confirmDeleteId === c.id ? (
+                    <button
+                      type="button"
+                      className="hist-del confirm"
+                      aria-label={`${dateLabel(c.dateKey)} 기록 삭제 확인`}
+                      disabled={deleteMutation.isPending}
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        if (viewingId === c.id) setViewingId(null);
+                        deleteMutation.mutate(c.id);
+                      }}
+                    >
+                      삭제?
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="hist-del"
+                      aria-label={`${dateLabel(c.dateKey)} 기록 삭제`}
+                      onClick={() => setConfirmDeleteId(c.id)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {nextCursor && (
+              <button
+                type="button"
+                className="link-btn"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? "불러오는 중…" : "이전 기록 더 보기"}
+              </button>
+            )}
+          </>
+        )}
+        <p className="exp-note">
+          기본 분석과 AI 맞춤 포함 점수는 측정 조건이 달라요. 점수 산정
+          방식이 바뀐 이전 기록은 지금 점수와 직접 비교하지 마세요.
+        </p>
+      </section>
+
+      <section className="section" aria-labelledby="factTitle">
+        <h2 id="factTitle">장기 기록으로 보는 나</h2>
+        <div className="fact">
+          <div>
+            <b>“갑자기 늙어 보임”</b>
+            <p>
+              {facts?.old ??
+                "기록 3일분부터 눈밑 명도 차이와 피부 균일도 추세로 답해드려요."}
+            </p>
+          </div>
+          <div>
+            <b>“얼굴 커보임”</b>
+            <p>
+              {facts?.big ?? "기록 3일분부터 볼 너비 비율 추세로 답해드려요."}
+            </p>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+
+  const mySection = (
+    <div className="screen">
+      <header className="screen-head">
+        <h1>MY</h1>
+        <p>취향과 동의, 내 데이터를 여기서 관리해요.</p>
+      </header>
+
+      <section className="section" aria-labelledby="profileTitle">
+        <h2 id="profileTitle">스타일링 취향</h2>
+        <p className="hint">
+          추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 아래에서 개인화를
+          삭제할 수 있어요.
+        </p>
+        {profileForm("my")}
+        <div className="row">
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            disabled={saveProfileMutation.isPending}
+            onClick={() =>
+              saveProfileMutation.mutate({
+                ...profileDraft,
+                onboardingDone: true,
+              })
+            }
+          >
+            {saveProfileMutation.isPending ? "저장 중…" : "취향 저장"}
+          </button>
+        </div>
+      </section>
+
+      <section className="section" aria-labelledby="aiTitle">
+        <h2 id="aiTitle">AI 맞춤 스타일링</h2>
+        {aiToggle}
+        {aiDetails}
+      </section>
+
+      <section className="section" aria-labelledby="alarmTitle">
+        <h2 id="alarmTitle">랜덤 check 알림</h2>
+        <p className="hint">
+          고른 시간대 안에서 랜덤한 시각에 알려드려요. 알림은 이 페이지를
+          열어둔 동안 동작해요.
+        </p>
+        <div className="chips" role="group" aria-label="알림 시간대">
+          {(Object.keys(ALARM_SLOTS) as AlarmSlot[]).map((slot) => (
+            <button
+              key={slot}
+              className="chip"
+              type="button"
+              aria-pressed={alarmSlot === slot}
+              disabled={settingsMutation.isPending}
+              onClick={() =>
+                settingsMutation.mutate({ alarmEnabled, alarmSlot: slot })
+              }
+            >
+              {ALARM_LABELS[slot]}
+            </button>
+          ))}
+        </div>
+        <div className="row">
+          <button
+            className="btn btn-ghost btn-small"
+            type="button"
+            disabled={settingsMutation.isPending}
+            onClick={toggleAlarm}
+          >
+            {alarmEnabled ? "알림 끄기" : "알림 켜기"}
+          </button>
+          <span className="status" role="status">
+            {alarmStatus}
+          </span>
+        </div>
+      </section>
+
+      <section className="section" aria-labelledby="prefTitle">
+        <h2 id="prefTitle">내 사진 인상 피드백</h2>
+        <p className="hint">
+          최근 check한 사진 2장 중 인상이 더 좋은 쪽을 고르면 개인 선호도를
+          학습하는 데 써요. 사진은 저장·전송되지 않고, 동의하면 파생
+          측정값과 선택만 저장돼요.
+          {prefModel.data
+            ? ` 현재 ${prefModel.data.pairCount}쌍 수집됨 · ${prefModel.data.reason}`
+            : ""}
+        </p>
+        {prefPhotos.length >= 2 ? (
+          <>
+            <div className="ba-grid" style={{ marginTop: 12 }}>
+              {prefPhotos.slice(-2).map((p, i) => (
+                <figure key={i}>
+                  <img src={p.imgUrl} alt={i === 0 ? "비교 사진 A" : "비교 사진 B"} />
+                  <figcaption>{i === 0 ? "A" : "B"}</figcaption>
+                </figure>
+              ))}
+            </div>
+            <label className="eval-consent" style={{ marginTop: 12 }}>
+              <input
+                type="checkbox"
+                checked={prefConsent}
+                onChange={(e) => setPrefConsent(e.target.checked)}
+              />
+              <span>
+                파생 측정값과 선택 결과를 저장하는 데 동의해요. 언제든 아래에서
+                삭제할 수 있어요.
+              </span>
+            </label>
+            <div className="row">
+              {(["a", "b", "tie"] as const).map((choice) => (
+                <button
+                  key={choice}
+                  className="btn btn-ghost btn-small"
+                  type="button"
+                  disabled={!prefConsent}
+                  onClick={() => {
+                    const [pa, pb] = prefPhotos.slice(-2);
+                    if (!pa || !pb) return;
+                    void api
+                      .savePreferencePair({
+                        consent: true,
+                        choice,
+                        featuresA: pa.features,
+                        featuresB: pb.features,
+                        algorithmVersion: ALGORITHM_VERSION,
+                        featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+                      })
+                      .then((r) => {
+                        toast(`피드백 저장 완료 (${r.pairCount}쌍)`);
+                        setPrefPhotos([]);
+                        void queryClient.invalidateQueries({
+                          queryKey: ["preferenceModel"],
+                        });
+                      })
+                      .catch(() => toast("피드백 저장에 실패했어요"));
+                  }}
+                >
+                  {choice === "a"
+                    ? "A가 더 마음에 듦"
+                    : choice === "b"
+                      ? "B가 더 마음에 듦"
+                      : "비슷함"}
+                </button>
+              ))}
+              <button
+                className="link-btn"
+                type="button"
+                onClick={() => setPrefPhotos([])}
+              >
+                건너뛰기
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="evidence" style={{ marginTop: 10 }}>
+            사진을 2번 check하면 여기서 비교할 수 있어요.
+          </p>
+        )}
+        {(prefModel.data?.pairCount ?? 0) > 0 && (
+          <button
+            className="link-btn"
+            type="button"
+            onClick={() => {
+              void api
+                .deletePreferences({})
+                .then(() => {
+                  toast("선호도 데이터를 삭제했어요");
+                  void queryClient.invalidateQueries({
+                    queryKey: ["preferenceModel"],
+                  });
+                })
+                .catch(() => toast("삭제에 실패했어요"));
+            }}
+          >
+            선호도 데이터 삭제
+          </button>
+        )}
+      </section>
+
+      <section className="section" aria-labelledby="dataTitle">
+        <h2 id="dataTitle">내 데이터</h2>
+        <div className="row">
+          <button
+            type="button"
+            className="btn btn-ghost btn-small"
+            onClick={() => void exportRecords("json")}
+          >
+            기록 JSON 내보내기
           </button>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === "dev"}
-            className={"tab" + (tab === "dev" ? " active" : "")}
+            className="btn btn-ghost btn-small"
+            onClick={() => void exportRecords("csv")}
+          >
+            기록 CSV 내보내기
+          </button>
+        </div>
+        {confirmDeletePersonalization ? (
+          <button
+            type="button"
+            className="link-btn confirm"
             onClick={() => {
-              stopCamera();
-              setModelDiagnostics(loadModelDiagnostics());
-              setDiagnostics(loadDiagnostics());
-              setTab("dev");
+              setConfirmDeletePersonalization(false);
+              void profileApi
+                .deletePersonalization()
+                .then(() => {
+                  profileDraftDirtyRef.current = false;
+                  setProfileDraft(emptyProfile());
+                  queryClient.setQueryData(["stylingProfile"], {
+                    profile: null,
+                  });
+                  toast("개인화 취향과 피드백을 삭제했어요");
+                })
+                .catch(() => toast("개인화 삭제에 실패했어요"));
             }}
+          >
+            정말 취향·추천 피드백을 지울까요? 다시 누르면 삭제돼요
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setConfirmDeletePersonalization(true)}
+          >
+            개인화 데이터 삭제
+          </button>
+        )}
+        {confirmReset ? (
+          <button
+            type="button"
+            className="link-btn confirm"
+            disabled={resetMutation.isPending}
+            onClick={() => {
+              setConfirmReset(false);
+              resetMutation.mutate();
+            }}
+          >
+            정말 모든 기록과 기준선을 지울까요? 다시 누르면 초기화돼요
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setConfirmReset(true)}
+          >
+            기록과 기준선 초기화
+          </button>
+        )}
+      </section>
+
+      <section className="section" aria-labelledby="legalTitle">
+        <h2 id="legalTitle">약관과 개인정보</h2>
+        <details
+          className="fold"
+          open={legalOpen === "terms"}
+          onToggle={(e) =>
+            setLegalOpen(
+              (e.target as HTMLDetailsElement).open ? "terms" : null,
+            )
+          }
+        >
+          <summary>이용약관</summary>
+          <p>
+            외모체크의 점수는 아직 다듬는 중인 실험 지표예요. 객관적인 외모
+            등급이나 다른 사람이 느끼는 호감을 보장하지 않으며, 오늘
+            스타일링을 점검하는 참고로만 이용해 주세요. 의학적 진단·치료
+            목적이 아니에요.
+          </p>
+        </details>
+        <details
+          className="fold"
+          open={legalOpen === "privacy"}
+          onToggle={(e) =>
+            setLegalOpen(
+              (e.target as HTMLDetailsElement).open ? "privacy" : null,
+            )
+          }
+        >
+          <summary>개인정보처리방침</summary>
+          <ul className="legal-list">
+            <li>
+              <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
+              원본 사진은 서버에 저장되지 않아요.
+            </li>
+            <li>
+              <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
+              기록으로 저장돼요.
+            </li>
+            <li>
+              <b>AI 맞춤 분석</b> — 동의한 경우에만 얼굴·스타일 영역
+              이미지가 분석 목적으로 전송되며 저장되지 않아요. 토글을 끄면
+              즉시 철회돼요.
+            </li>
+            <li>
+              <b>개인화 취향</b> — 성별·분위기·관심 영역과 추천 피드백은
+              추천을 맞추는 데만 쓰고, 위 &ldquo;개인화 데이터
+              삭제&rdquo;로 지울 수 있어요.
+            </li>
+            <li>
+              <b>삭제</b> — 기록 탭에서 날짜별 기록을, 위에서 전체 기록과
+              기준선을 지울 수 있어요.
+            </li>
+          </ul>
+        </details>
+        <details className="fold">
+          <summary>점수 산정 방식과 한계</summary>
+          <p>
+            느좋력은 지금 촬영된 얼굴과 스타일링이 주는 인상을 평가해요.
+            얼굴 조화·피부 표현은 기기 안에서, 헤어·색감·분위기는 AI 맞춤
+            동의 시에만 평가해요. 개인 컨디션(평소 대비)은 느좋력과 따로
+            표시돼요. 검증용 사진 모음이 아직 없어 결과는 실험 단계이며,
+            측정 품질 수치는 정확도 확률이 아니에요.
+          </p>
+          {session?.ablation && (
+            <p>
+              모델 비교 (이번 측정):{" "}
+              {Object.entries(session.ablation)
+                .map(([k, v]) => `${k}: ${v ?? "미적용"}`)
+                .join(" · ")}
+            </p>
+          )}
+        </details>
+      </section>
+
+      <div className="dev-entry">
+        {confirmDev ? (
+          <span>
+            개발자 평가 화면으로 이동할까요?{" "}
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                try {
+                  window.localStorage.setItem("oemo-dev-tools", "1");
+                } catch { /* 세션 내 상태로만 유지 */ }
+                setDevToolsEnabled(true);
+                setDiagnostics(loadDiagnostics());
+                setModelDiagnostics(loadModelDiagnostics());
+                window.location.hash = "#/dev";
+                setConfirmDev(false);
+              }}
+            >
+              이동
+            </button>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setConfirmDev(false)}
+            >
+              취소
+            </button>
+          </span>
+        ) : (
+          <button
+            type="button"
+            className="dev-link"
+            onClick={() => setConfirmDev(true)}
           >
             개발자 평가
           </button>
-        </div>
         )}
+      </div>
+      <footer className="home-footer">{legalLinks}</footer>
+    </div>
+  );
 
-        {tab === "dev" && devToolsEnabled ? (
+  return (
+    <div className="app-shell">
+      <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      <main className="wrap">
+        {devRoute && devToolsEnabled ? (
+          <div className="screen">
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                window.location.hash = "";
+                setDevRoute(false);
+              }}
+            >
+              ← 앱으로 돌아가기
+            </button>
           <div role="tabpanel" aria-label="개발자 평가">
             <section className="card" aria-labelledby="runtimeDiagTitle" style={{ marginBottom: 16 }}>
               <h2 id="runtimeDiagTitle">실행 환경 진단</h2>
@@ -2246,1526 +3986,113 @@ export function App() {
             </section>
             <Evaluation checks={checks} toast={toast} />
           </div>
+          </div>
+        ) : devRoute ? (
+          <div className="screen">
+            <p className="hint">
+              개발자 평가는 MY 하단의 작은 링크에서 확인 후 열 수 있어요.
+            </p>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                window.location.hash = "";
+                setDevRoute(false);
+                setTab("my");
+              }}
+            >
+              MY로 가기
+            </button>
+          </div>
+        ) : tab === "home" ? (
+          homeSection
+        ) : tab === "history" ? (
+          historySection
         ) : (
-        <div role="tabpanel" aria-label="홈">
-        <div className="layout">
-          <div className="col">
-            {/* 오늘 */}
-            <section className="card today" aria-labelledby="todayTitle">
-              <svg className="scan-art" viewBox="0 0 128 128" fill="none" aria-hidden="true">
-                <circle cx="64" cy="58" r="34" stroke="var(--line)" strokeWidth="2" />
-                <circle cx="52" cy="52" r="3.5" fill="var(--sub)" />
-                <circle cx="76" cy="52" r="3.5" fill="var(--sub)" />
-                <path
-                  d="M52 74c7 6 17 6 24 0"
-                  stroke="var(--sub)"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M14 34V22a8 8 0 0 1 8-8h12M94 14h12a8 8 0 0 1 8 8v12M114 94v12a8 8 0 0 1-8 8H94M34 114H22a8 8 0 0 1-8-8V94"
-                  stroke="var(--red)"
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M18 64h92"
-                  stroke="var(--red)"
-                  strokeWidth="2"
-                  strokeDasharray="5 6"
-                  opacity=".55"
-                />
-              </svg>
-              <div className="today-top">
-                <div>
-                  <div className="date-label" id="todayTitle">
-                    오늘 느좋력
-                  </div>
-                  <div className="score-row">
-                    <span className="score-num">
-                      {todayDisplay?.score != null ? (
-                        <CountUp target={todayDisplay.score} />
-                      ) : (
-                        "--"
-                      )}
-                    </span>
-                    <span className="score-unit">점</span>
-                    {todayCondition && <span className="delta">{todayCondition}</span>}
-                  </div>
-                </div>
-              </div>
-              {todayDisplay?.score != null ? (
-                <>
-                  <p className="verdict">{verdictFor(todayDisplay.score)}</p>
-                  <p className="verdict-sub">{punchlineFor(todayDisplay)}</p>
-                  <span
-                    className={
-                      "badge" +
-                      (todayDisplay.confidence < CONFIG.confidence.normalMin ? " warn" : "")
-                    }
-                  >
-                    {statusLabel(todayDisplay)}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <p className="verdict">아직 오늘 check 안 했어요</p>
-                  <p className="verdict-sub">
-                    {latestRecord
-                      ? `마지막 기록은 ${dateLabel(latestRecord.dateKey)} ${latestRecord.score}점이에요. 오늘도 한 번 찍어보세요.`
-                      : "얼굴 조화와 피부 표현으로 기본 점수를 바로 계산해요. 촬영 전 동의하면 헤어·스타일·전체 분위기까지 분석해요."}
-                  </p>
-                </>
-              )}
-
-              {!secureCamera && (
-                <div className="notice" role="status">
-                  이 환경에서는 카메라를 바로 열 수 없어요. 사진으로 check를
-                  이용해주세요.
-                </div>
-              )}
-              {data.data?.forbidden && (
-                <div className="notice" role="status">
-                  저장된 기록은 소유자만 볼 수 있어요. 이 화면에서는 기록을
-                  표시하지 않아요.
-                </div>
-              )}
-              {data.isError && (
-                <div className="notice" role="alert">
-                  저장된 기록을 불러오지 못했어요.{" "}
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={() => void data.refetch()}
-                  >
-                    다시 불러오기
-                  </button>
-                </div>
-              )}
-
-              <label className="vision-consent-check">
-                <input
-                  type="checkbox"
-                  aria-label="헤어·메이크업·전체 분위기까지 분석하기 (선택)"
-                  checked={visionConsent}
-                  onChange={(e) => toggleVisionConsent(e.target.checked)}
-                />
-                <span>
-                  <b>헤어·메이크업·전체 분위기까지 분석하기 (선택)</b>
-                  <span className="vision-consent-sub">
-                    기본 분석은 이 기기 안에서만 실행돼요. 동의하면 촬영 직후
-                    얼굴·스타일 영역 이미지가 Vision 분석 서비스로 전송되어
-                    기본 점수를 보는 동안 백그라운드로 분석돼요. 전송된 이미지는
-                    저장되지 않고, 동의하지 않아도 기본 외모체크를 쓸 수 있어요.
-                    언제든 체크를 해제해 철회할 수 있어요.
-                  </span>
-                </span>
-              </label>
-
-              <div className="actions">
-                <button
-                  className="btn btn-primary"
-                  type="button"
-                  disabled={busy || cameraOpening}
-                  onMouseEnter={preloadModel}
-                  onFocus={preloadModel}
-                  onTouchStart={preloadModel}
-                  onClick={() => void openCamera()}
-                >
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <path
-                      d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                    />
-                    <circle cx="12" cy="14" r="3.4" stroke="currentColor" strokeWidth="1.8" />
-                  </svg>
-                  {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
-                </button>
-                <button
-                  className="btn btn-ghost"
-                  type="button"
-                  disabled={busy}
-                  onMouseEnter={preloadModel}
-                  onFocus={preloadModel}
-                  onTouchStart={preloadModel}
-                  onClick={() => galleryRef.current?.click()}
-                >
-                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <rect x="3" y="5" width="18" height="15" rx="2" stroke="currentColor" strokeWidth="1.8" />
-                    <circle cx="9" cy="10" r="1.8" fill="currentColor" />
-                    <path
-                      d="m5 19 5.5-5.5 3 3L17 13l2 2"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  사진으로 check
-                </button>
-              </div>
-              {secureCamera && !cameraPolicyBlocked && !cameraError && (
-                <p className="hint" style={{ marginTop: 10 }}>
-                  지금 외모 check를 누르면 카메라 권한 팝업이 떠요. 허용하면
-                  바로 촬영 화면이 열려요. 이미 허용한 상태면 팝업 없이 바로
-                  열려요.
-                </p>
-              )}
-              {cameraEnv.isKakaoInApp && !cameraError && (
-                <div className="kakao-fallback" role="note">
-                  <b>카카오톡 안에서는 카메라가 열리지 않을 수 있어요</b>
-                  <p>
-                    외부 브라우저(Chrome·Safari)로 열면 카메라 촬영을 쓸 수
-                    있어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열기를
-                    선택하거나, 아래 버튼을 이용해보세요. 지금 이 화면에서도
-                    카메라 앱 촬영과 사진으로 check는 가능해요.
-                  </p>
-                  <div className="row">
-                    <a
-                      className="btn btn-primary btn-small"
-                      href={kakaoExternalBrowserUrl(
-                        typeof window !== "undefined"
-                          ? window.location.href
-                          : "",
-                      )}
-                    >
-                      외부 브라우저로 열기
-                    </a>
-                    <button
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => captureRef.current?.click()}
-                    >
-                      카메라 앱으로 촬영
-                    </button>
-                    <button
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => galleryRef.current?.click()}
-                    >
-                      사진으로 check
-                    </button>
-                    <button
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      onClick={() => void copyPageLink()}
-                    >
-                      링크 복사
-                    </button>
-                  </div>
-                </div>
-              )}
-              {cameraOpening && (
-                <div className="notice" role="status">
-                  카메라 권한을 확인하고 있어요.
-                  {cameraHint ? ` ${cameraHint}` : ""} 오래 걸리면 사진으로
-                  check를 먼저 이용할 수 있어요.
-                  <div className="row">
-                    <button
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      disabled={busy}
-                      onClick={() => galleryRef.current?.click()}
-                    >
-                      사진으로 check
-                    </button>
-                    {cameraEnv.isKakaoInApp && (
-                      <button
-                        className="btn btn-ghost btn-small"
-                        type="button"
-                        onClick={() => void copyPageLink()}
-                      >
-                        링크 복사
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-              {cameraError && (
-                <div className="camera-error" role="alert">
-                  <b>{cameraError.title}</b>
-                  <p>{cameraError.body}</p>
-                  {cameraError.code && (
-                    <details className="error-details">
-                      <summary>기술 정보 보기</summary>
-                      <p className="camera-error-code">{cameraError.code}</p>
-                    </details>
-                  )}
-                  <div className="row">
-                    {cameraError.policyBlocked || cameraError.retryable === false ? (
-                      <>
-                        {coarsePointer && (
-                          <button
-                            className="btn btn-primary btn-small"
-                            type="button"
-                            onClick={() => captureRef.current?.click()}
-                          >
-                            카메라 앱으로 촬영
-                          </button>
-                        )}
-                        <button
-                          className={
-                            coarsePointer
-                              ? "btn btn-ghost btn-small"
-                              : "btn btn-primary btn-small"
-                          }
-                          type="button"
-                          onClick={() => galleryRef.current?.click()}
-                        >
-                          사진으로 check
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          className="btn btn-primary btn-small"
-                          type="button"
-                          disabled={cameraOpening}
-                          onClick={() => void openCamera()}
-                        >
-                          {cameraOpening
-                            ? "카메라 권한 확인 중…"
-                            : "카메라 다시 시도"}
-                        </button>
-                        {coarsePointer && (
-                          <button
-                            className="btn btn-ghost btn-small"
-                            type="button"
-                            onClick={() => captureRef.current?.click()}
-                          >
-                            카메라 앱으로 촬영
-                          </button>
-                        )}
-                        <button
-                          className="btn btn-ghost btn-small"
-                          type="button"
-                          onClick={() => galleryRef.current?.click()}
-                        >
-                          사진으로 check
-                        </button>
-                      </>
-                    )}
-                    {cameraEnv.isKakaoInApp && (
-                      <>
-                        <a
-                          className="btn btn-ghost btn-small"
-                          href={kakaoExternalBrowserUrl(
-                            typeof window !== "undefined"
-                              ? window.location.href
-                              : "",
-                          )}
-                        >
-                          외부 브라우저로 열기
-                        </a>
-                        <button
-                          className="btn btn-ghost btn-small"
-                          type="button"
-                          onClick={() => void copyPageLink()}
-                        >
-                          링크 복사
-                        </button>
-                      </>
-                    )}
-                    <button
-                      className="link-btn"
-                      type="button"
-                      onClick={() => setCameraError(null)}
-                    >
-                      닫기
-                    </button>
-                  </div>
-                </div>
-              )}
-              {analysisError && (
-                <div className="camera-error" role="alert">
-                  <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-                    <img
-                      src={analysisError.imgUrl}
-                      alt="분석 대기 중인 사진"
-                      style={{
-                        width: 64,
-                        height: 64,
-                        objectFit: "cover",
-                        borderRadius: 12,
-                        flex: "none",
-                      }}
-                    />
-                    <div style={{ minWidth: 0 }}>
-                      <b>{analysisError.title}</b>
-                      <p>{analysisError.body}</p>
-                      <details className="error-details">
-                        <summary>기술 정보 보기</summary>
-                        <p className="camera-error-code">{analysisError.code}</p>
-                      </details>
-                    </div>
-                  </div>
-                  <div className="row">
-                    {analysisError.retryable && (
-                      <button
-                        className="btn btn-primary btn-small"
-                        type="button"
-                        disabled={busy}
-                        onClick={retryPendingPhoto}
-                      >
-                        같은 사진으로 다시 분석
-                      </button>
-                    )}
-                    <button
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      onClick={() => galleryRef.current?.click()}
-                    >
-                      다른 사진 선택
-                    </button>
-                    <button
-                      className="link-btn"
-                      type="button"
-                      onClick={() => {
-                        pendingCanvasRef.current = null;
-                        setAnalysisError(null);
-                      }}
-                    >
-                      사진 버리기
-                    </button>
-                  </div>
-                </div>
-              )}
-              <details className="context-details">
-                <summary>스타일 맥락 더하기 (선택)</summary>
-                <p className="hint" style={{ marginTop: 8 }}>
-                  알려주면 조언이 오늘 상황에 맞게 조정돼요. 입력하지 않아도
-                  기본 분석은 그대로예요.
-                </p>
-                <div className="chips" role="group" aria-label="외출 목적">
-                  {["데이트", "학교", "출근", "친구와 약속", "격식 있는 자리", "일상"].map(
-                    (o) => (
-                      <button
-                        key={o}
-                        className="chip"
-                        type="button"
-                        aria-pressed={occasion === o}
-                        onClick={() => setOccasion(occasion === o ? null : o)}
-                      >
-                        {o}
-                      </button>
-                    ),
-                  )}
-                </div>
-                <div className="chips" role="group" aria-label="메이크업 여부">
-                  <button
-                    className="chip"
-                    type="button"
-                    aria-pressed={makeupState === true}
-                    onClick={() => setMakeupState(makeupState === true ? null : true)}
-                  >
-                    메이크업 했어요
-                  </button>
-                  <button
-                    className="chip"
-                    type="button"
-                    aria-pressed={makeupState === false}
-                    onClick={() => setMakeupState(makeupState === false ? null : false)}
-                  >
-                    메이크업 안 했어요
-                  </button>
-                </div>
-                <div className="chips" role="group" aria-label="원하는 분위기">
-                  {["청순하게", "또렷하게", "차분하게", "화사하게"].map((o) => (
-                    <button
-                      key={o}
-                      className="chip"
-                      type="button"
-                      aria-pressed={desiredStyle === o}
-                      onClick={() => setDesiredStyle(desiredStyle === o ? null : o)}
-                    >
-                      {o}
-                    </button>
-                  ))}
-                </div>
-                <div className="row">
-                  <button
-                    className="btn btn-ghost btn-small"
-                    type="button"
-                    onClick={() => referenceRef.current?.click()}
-                  >
-                    {referenceUrl ? "참고 사진 바꾸기" : "평소 잘 나온 사진 추가"}
-                  </button>
-                  {referenceUrl && (
-                    <>
-                      <img
-                        src={referenceUrl}
-                        alt="참고 사진"
-                        style={{ width: 44, height: 44, objectFit: "cover", borderRadius: 10 }}
-                      />
-                      <button
-                        className="link-btn"
-                        type="button"
-                        onClick={() => setReferenceUrl(null)}
-                      >
-                        제거
-                      </button>
-                    </>
-                  )}
-                  <span className="status">
-                    참고 사진은 기기 메모리에만 두고, Vision 분석에 동의할 때만
-                    함께 전송돼요.
-                  </span>
-                </div>
-                <input
-                  ref={referenceRef}
-                  className="sr-only-input"
-                  type="file"
-                  accept="image/*"
-                  aria-label="참고 사진 선택"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = "";
-                    if (!file) return;
-                    loadImageFile(file)
-                      .then((canvas) =>
-                        setReferenceUrl(styleRoiDataUrl(canvas, undefined, 640)),
-                      )
-                      .catch(() => toast("이 사진은 브라우저에서 열 수 없어요"));
-                  }}
-                />
-              </details>
-              <p className="privacy">
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  aria-hidden="true"
-                  style={{ flex: "none", marginTop: 2 }}
-                >
-                  <rect x="5" y="11" width="14" height="9" rx="2" stroke="currentColor" strokeWidth="1.8" />
-                  <path d="M8 11V8a4 4 0 0 1 8 0v3" stroke="currentColor" strokeWidth="1.8" />
-                </svg>
-                <span>
-                  기본 분석은 이 기기 안에서만 수행하고 원본 사진도 저장하지 않아요.
-                  점수와 측정값만 기록으로 저장돼요. Vision 분석에 동의한 경우에만
-                  얼굴·스타일 영역 이미지가 분석 목적으로 전송되며, 그 경우에도
-                  저장되지 않아요. 첫 check 때 얼굴 분석 모델을 한 번 내려받아요.
-                </span>
-              </p>
-              <details className="privacy-details">
-                <summary>개인정보와 데이터 처리 안내</summary>
-                <ul>
-                  <li>
-                    <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
-                    원본 사진은 서버에 저장되지 않아요. 분석이 끝나면 화면
-                    표시용으로만 기기 메모리에 남아요.
-                  </li>
-                  <li>
-                    <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
-                    기록으로 저장돼요. 사진 자체는 저장되지 않아요.
-                  </li>
-                  <li>
-                    <b>추가 분석(Vision)</b> — 동의한 경우에만 얼굴·스타일
-                    영역 이미지(참고 사진을 추가했다면 그 사진 포함)가 분석
-                    목적으로 전송돼요. 전송된 이미지는 기록에 저장되지 않고,
-                    동의하지 않아도 기본 분석을 쓸 수 있어요. 체크를 해제하면
-                    다음 촬영부터 전송되지 않아요.
-                  </li>
-                  <li>
-                    <b>삭제 방법</b> — 기록 목록에서 날짜별 기록을 지우거나,
-                    &ldquo;기록과 기준선 초기화&rdquo;로 전부 지울 수 있어요.
-                    사진 인상 피드백 데이터는 해당 섹션에서 따로 삭제할 수
-                    있어요.
-                  </li>
-                  <li>
-                    <b>기기에 남는 설정</b> — 추가 분석 동의 여부와 자동 촬영
-                    설정, 카메라 오류 진단 정보(사진·기기 식별 정보 없음)가
-                    이 브라우저에만 저장돼요. 브라우저 사이트 데이터를 지우면
-                    함께 삭제돼요.
-                  </li>
-                </ul>
-              </details>
-              <p className="exp-note">
-                점수는 아직 다듬는 중인 실험 지표예요. 객관적인 외모 등급이나
-                다른 사람이 느끼는 호감을 보장하지 않으니, 오늘 스타일링을
-                점검하는 참고로만 봐주세요.
-              </p>
-              <input
-                ref={galleryRef}
-                className="sr-only-input"
-                type="file"
-                accept="image/*"
-                aria-label="사진 선택"
-                onChange={(e) => {
-                  handleFile(e.target.files?.[0]);
-                  e.target.value = "";
-                }}
-              />
-              <input
-                ref={captureRef}
-                className="sr-only-input"
-                type="file"
-                accept="image/*"
-                capture="user"
-                aria-label="카메라 앱으로 촬영"
-                onChange={(e) => {
-                  handleFile(e.target.files?.[0], "native-capture");
-                  e.target.value = "";
-                }}
-              />
-            </section>
-
-            {/* 결과 */}
-            {display && (
-              <section
-                className="card"
-                aria-labelledby="resultTitle"
-                ref={resultRef}
-              >
-                <h2 id="resultTitle">
-                  {viewingRecord
-                    ? `${dateLabel(viewingRecord.dateKey)} 기록`
-                    : "분석 결과"}
-                </h2>
-                <p className="hint">
-                  {scanning
-                    ? scanHint
-                    : display.status === "retake"
-                      ? "촬영 품질 기준을 충족하지 못해 점수를 산출하지 않았어요."
-                      : viewingRecord
-                        ? "저장된 기록이에요. 사진은 저장하지 않아서 결과만 보여드려요."
-                        : displayExtraction?.pose
-                          ? `얼굴 측정 완료 · 얼굴이 화면 너비의 ${Math.round((displayExtraction.faceWidthRatio ?? 0) * 100)}%를 차지해요`
-                          : "측정 완료"}
-                </p>
-                {displayImg && (
-                  <div
-                    className={"photo-box" + (scanning ? " scanning" : "")}
-                    style={{ marginTop: 14 }}
-                  >
-                    <img src={displayImg} alt="분석한 얼굴 사진" />
-                    <div className="scanline" />
-                    {displayExtraction?.box &&
-                      displayExtraction.imgW &&
-                      displayExtraction.imgH && (
-                        <div
-                          className="face-box"
-                          style={{
-                            left: `${(displayExtraction.box.x0 / displayExtraction.imgW) * 100}%`,
-                            top: `${(displayExtraction.box.y0 / displayExtraction.imgH) * 100}%`,
-                            width: `${((displayExtraction.box.x1 - displayExtraction.box.x0) / displayExtraction.imgW) * 100}%`,
-                            height: `${((displayExtraction.box.y1 - displayExtraction.box.y0) / displayExtraction.imgH) * 100}%`,
-                          }}
-                        >
-                          <span>얼굴 인식</span>
-                        </div>
-                      )}
-                  </div>
-                )}
-
-                {scanning ? null : display.status === "retake" ? (
-                  <div className="retake-box" role="alert">
-                    <b>다시 촬영해주세요</b>
-                    <ul>
-                      {display.retakeReasons.length > 0 ? (
-                        display.retakeReasons.map((r) => <li key={r}>{r}</li>)
-                      ) : (
-                        <li>
-                          얼굴이 잘 보이도록 밝은 곳에서 정면을 보고 다시
-                          촬영해주세요.
-                        </li>
-                      )}
-                    </ul>
-                  </div>
-                ) : (
-                  <>
-                    <div className="score-row">
-                      <span className="score-num">
-                        <CountUp target={display.score ?? 0} />
-                      </span>
-                      <span className="score-unit">점</span>
-                      {resultCondition && (
-                        <span className="delta">{resultCondition}</span>
-                      )}
-                    </div>
-                    <p className="verdict">{verdictFor(display.score ?? 0)}</p>
-                    <p className="verdict-sub">
-                      {display.scoreKind === "enhanced"
-                        ? "얼굴 조화 25% · 피부 표현 15% · 헤어 20% · 색감·스타일 15% · 전체 분위기 25%를 종합한 느좋력이에요."
-                        : display.scoreKind === "legacy"
-                          ? "이전 알고리즘으로 계산된 기록이라 현재 점수와 직접 비교할 수 없어요."
-                          : "얼굴 조화와 피부 표현만으로 계산한 기본 분석 점수예요. 헤어·스타일·분위기는 포함되지 않았어요."}
-                      {!viewingRecord &&
-                      vision.phase === "VISION_READY" &&
-                      display.localScore != null
-                        ? ` 기본 분석 ${display.localScore}점에서 헤어·스타일·분위기 항목이 추가되어 ${display.score}점이 됐어요.`
-                        : ""}
-                    </p>
-                    {!viewingRecord &&
-                      (vision.phase === "VISION_PENDING" ||
-                        vision.phase === "VISION_RUNNING") && (
-                        <div className="vision-pending" role="status">
-                          <span className="vision-spinner" aria-hidden="true" />
-                          <span>
-                            헤어·메이크업·전체 분위기를 추가로 분석하고 있어요.
-                            기본 점수는 먼저 확인하세요.
-                          </span>
-                          <button
-                            type="button"
-                            className="link-btn"
-                            onClick={cancelVision}
-                          >
-                            동의 철회
-                          </button>
-                        </div>
-                      )}
-                    {!viewingRecord && vision.phase === "VISION_PARTIAL" && (
-                      <div className="notice" role="status">
-                        일부 항목은 사진에서 확인이 어려워 전체 느좋력으로
-                        전환하지 않았어요. 확인된 항목과 조언은 아래에 있어요.
-                      </div>
-                    )}
-                    {!viewingRecord && session?.keptExisting && (
-                      <div className="notice" role="status">
-                        이번 측정은 품질이 낮아 오늘의 기존 기록을 유지했어요.
-                        Vision 결과는 이 화면에서만 보여요.
-                      </div>
-                    )}
-                    <span
-                      className={
-                        "badge" +
-                        (display.confidence < CONFIG.confidence.normalMin ? " warn" : "")
-                      }
-                    >
-                      {statusLabel(display)}
-                      {!viewingRecord && session?.saved
-                        ? " · 기록 저장 완료"
-                        : !viewingRecord && session?.pendingSave
-                          ? " · 분석 완료, 기록은 아직 저장 안 됨"
-                          : !viewingRecord && session?.keptExisting
-                            ? " · 기존 기록 유지"
-                            : ""}
-                    </span>
-
-                    {display.categoryScores && (
-                      <div aria-label="느좋력 카테고리">
-                        {(
-                          Object.keys(
-                            NEUJOH_CATEGORY_LABELS,
-                          ) as NeujohCategoryKey[]
-                        ).map((k, i) => {
-                          const v = display.categoryScores?.[k];
-                          const weight = Math.round(
-                            NEUJOH_CATEGORY_WEIGHTS[k] * 100,
-                          );
-                          if (!isNum(v)) {
-                            return (
-                              <CauseBar
-                                key={k}
-                                name={`${NEUJOH_CATEGORY_LABELS[k]} (${weight}%)`}
-                                pctText={
-                                  !viewingRecord &&
-                                  (vision.phase === "VISION_PENDING" ||
-                                    vision.phase === "VISION_RUNNING")
-                                    ? "분석 중"
-                                    : "미포함"
-                                }
-                                widthPct={0}
-                                evidence={
-                                  k === "hairFraming" ||
-                                  k === "colorStyling" ||
-                                  k === "vibe"
-                                    ? "Vision 분석에 동의하면 이 항목이 추가돼요."
-                                    : "측정 정보가 부족해요."
-                                }
-                                tone={i % 3}
-                              />
-                            );
-                          }
-                          return (
-                            <CauseBar
-                              key={k}
-                              name={`${NEUJOH_CATEGORY_LABELS[k]} (${weight}%)`}
-                              pctText={`${Math.round(v)}점`}
-                              widthPct={v}
-                              evidence={
-                                k === "skin"
-                                  ? "전역 균일도와 국소 붉은기·잡티를 분리해 종합했어요."
-                                  : k === "harmony"
-                                    ? "대칭·황금비율이 아니라 이목구비의 시각적 균형이에요."
-                                    : "추가 분석 평가를 점수로 변환했어요."
-                              }
-                              tone={i % 3}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                    {display.skinSubScores && (
-                      <details className="advice-details">
-                        <summary>피부 표현 상세 (균일도·붉은기·잡티 분리)</summary>
-                        <div style={{ marginTop: 10 }}>
-                          {(
-                            [
-                              ["uniformity", "전역 피부톤 균일도"],
-                              ["redness", "국소 붉은기"],
-                              ["blemish", "국소 잡티"],
-                              ["texture", "피부 텍스처"],
-                              ["shine", "광택·마무리 균형"],
-                            ] as const
-                          ).map(([k, label], i) => {
-                            const v = display.skinSubScores?.[k];
-                            if (!isNum(v)) return null;
-                            return (
-                              <CauseBar
-                                key={k}
-                                name={label}
-                                pctText={`${Math.round(v)}점`}
-                                widthPct={v}
-                                evidence={
-                                  k === "uniformity"
-                                    ? "전체 색상 분산 기준이에요. 국소 붉은기는 아래 항목에서 따로 반영돼요."
-                                    : k === "redness" || k === "blemish"
-                                      ? "주변 피부 대비 국소 편차의 면적·강도 기준이에요. 의학적 진단이 아니에요."
-                                      : "현재 사진에서 관찰되는 표현 기준이에요."
-                                }
-                                tone={i % 3}
-                              />
-                            );
-                          })}
-                        </div>
-                      </details>
-                    )}
-                    <p className="evidence" style={{ marginTop: 8 }}>
-                      측정 품질 {Math.round(display.confidence * 100)}%
-                      {display.legacyScore != null
-                        ? ` · 구 방식(평소 대비 컨디션 포함) 비교 ${display.legacyScore}점`
-                        : ""}
-                      {!viewingRecord && session?.latencyMs != null
-                        ? ` · 로컬 분석 ${session.latencyMs}ms`
-                        : ""}
-                    </p>
-                    {display.qualityOk === false && (
-                      <p className="evidence" style={{ marginTop: 4 }}>
-                        오늘 점수는 저장됐지만 촬영 조건 때문에 개인
-                        기준선에는 반영되지 않아요.
-                      </p>
-                    )}
-
-                    {/* 개인 컨디션: 느좋력과 분리된 평소 대비 비교 */}
-                    <h3 className="advisor-h4">평소와 비교 (개인 컨디션)</h3>
-                    {isNum(display.conditionScore) ? (
-                      <>
-                        <p className="evidence">
-                          개인 컨디션 {Math.round(display.conditionScore)}점
-                          (평소 = 75점). 이 값은 느좋력 점수에 합산되지 않아요.
-                        </p>
-                        {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
-                          (k, i) => {
-                            const s = display.categories[k];
-                            if (!isNum(s)) return null;
-                            const contrib = display.contributions
-                              ? Math.round(display.contributions[k] * 100)
-                              : null;
-                            const evidence =
-                              contrib !== null && s < 75
-                                ? `평소(75점) 대비 하락분의 ${contrib}%를 차지해요.`
-                                : "평소 수준 이상으로 측정됐어요.";
-                            return (
-                              <CauseBar
-                                key={k}
-                                name={`${CONFIG.categoryLabels[k]} 컨디션`}
-                                pctText={`${Math.round(s)}점`}
-                                widthPct={s}
-                                evidence={evidence}
-                                tone={i}
-                              />
-                            );
-                          },
-                        )}
-                      </>
-                    ) : (
-                      <p className="evidence">
-                        서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면
-                        평소 대비 변화를 비교할 수 있어요 (현재{" "}
-                        {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}
-                        /{CONFIG.baseline.requiredDays}일). 느좋력 점수는 기준선과
-                        무관하게 오늘 모습으로 계산돼요.
-                      </p>
-                    )}
-
-                    {(display.highlights.length > 0 ||
-                      display.improvementPoints.length > 0) && (
-                      <ul className="notes">
-                        {display.highlights.slice(0, 3).map((m) => (
-                          <li key={m} className="good">
-                            {m}
-                          </li>
-                        ))}
-                        {display.improvementPoints.slice(0, 3).map((m) => (
-                          <li key={m} className="bad">
-                            {m}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    <p className="punchline">{punchlineFor(display)}</p>
-                    <p className="exp-note">
-                      아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나
-                      타인의 호감을 보장하는 점수가 아니에요.
-                    </p>
-
-                    {!viewingRecord && session?.advice && (
-                      <AdvisorPanel
-                        localAdvice={session.advice}
-                        vision={vision}
-                        consent={visionConsent}
-                        onOptInVision={optInVision}
-                        onRetryVision={retryVision}
-                        onCancelVision={cancelVision}
-                        onRecapture={recaptureAfterFix}
-                        stylingOnly={session.stylingOnly}
-                      />
-                    )}
-                    {viewingRecord && (
-                      <p className="evidence" style={{ marginTop: 12 }}>
-                        저장된 기록에는 사진이 없어 스타일링 조언을 만들 수 없어요.
-                        새로 check하면 오늘 모습 기준 조언을 받을 수 있어요.
-                      </p>
-                    )}
-
-                    {!viewingRecord && stylingBefore && session?.stylingOnly && (
-                      <div className="before-after">
-                        <h4 className="advisor-h4">수정 전후 비교</h4>
-                        <div className="ba-grid">
-                          <figure>
-                            <img src={stylingBefore.imgUrl} alt="수정 전 사진" />
-                            <figcaption>
-                              전 {stylingBefore.score != null ? `${stylingBefore.score}점` : ""}
-                            </figcaption>
-                          </figure>
-                          <figure>
-                            <img src={session.imgUrl} alt="수정 후 사진" />
-                            <figcaption>
-                              후 {display.score != null ? `${display.score}점` : ""}
-                              {stylingBefore.score != null && display.score != null
-                                ? ` (${display.score - stylingBefore.score >= 0 ? "+" : ""}${display.score - stylingBefore.score}점)`
-                                : ""}
-                            </figcaption>
-                          </figure>
-                        </div>
-                        <p className="evidence">
-                          점수 차이는 조명·자세 차이의 영향도 받아요. 같은 자리,
-                          같은 각도에서 찍을수록 비교가 정확해요.
-                        </p>
-                        {satisfaction ? (
-                          <p className="status" role="status">
-                            {satisfaction}
-                          </p>
-                        ) : (
-                          <div className="row" role="group" aria-label="수정 결과 만족도">
-                            {(
-                              [
-                                ["b", "후가 더 마음에 들어요"],
-                                ["tie", "비슷해요"],
-                                ["a", "전이 나아요"],
-                              ] as const
-                            ).map(([choice, label]) => (
-                              <button
-                                key={choice}
-                                className="btn btn-ghost btn-small"
-                                type="button"
-                                onClick={() => {
-                                  setSatisfaction(
-                                    "의견 고마워요. 이 비교는 기기 안에서만 유지돼요.",
-                                  );
-                                  const feats = (v: Record<string, number>) => v;
-                                  if (
-                                    Object.keys(stylingBefore.featureValues).length > 0 &&
-                                    Object.keys(session.featureValues).length > 0
-                                  ) {
-                                    void api
-                                      .savePreferencePair({
-                                        consent: true,
-                                        choice,
-                                        featuresA: feats(stylingBefore.featureValues),
-                                        featuresB: feats(session.featureValues),
-                                        algorithmVersion: ALGORITHM_VERSION,
-                                        featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-                                      })
-                                      .then(() =>
-                                        setSatisfaction(
-                                          "의견 고마워요. 파생 측정값과 선택만 선호도 학습에 저장했어요 (사진은 저장 안 해요).",
-                                        ),
-                                      )
-                                      .catch(() => undefined);
-                                  }
-                                }}
-                              >
-                                {label}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {!viewingRecord && session?.saveError && (
-                      <div className="notice" role="alert">
-                        {session.saveError}{" "}
-                        <button
-                          type="button"
-                          className="link-btn"
-                          disabled={saveMutation.isPending}
-                          onClick={() => void retrySave()}
-                        >
-                          {saveMutation.isPending ? "저장 중…" : "다시 저장"}
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="result-actions">
-                      <button
-                        className="btn btn-primary btn-small"
-                        type="button"
-                        onClick={() => void shareResult()}
-                      >
-                        결과 카드 공유
-                      </button>
-                      <button
-                        className="btn btn-ghost btn-small"
-                        type="button"
-                        onClick={() => void downloadResult()}
-                      >
-                        이미지 저장
-                      </button>
-                      <button
-                        className="btn btn-ghost btn-small"
-                        type="button"
-                        onClick={() => void copyResult()}
-                      >
-                        문구 복사
-                      </button>
-                    </div>
-                  </>
-                )}
-              </section>
-            )}
-          </div>
-
-          <div className="col">
-            {/* 기록 */}
-            <section className="card" aria-labelledby="historyTitle">
-              <h2 id="historyTitle">느좋력 기록</h2>
-              <p className="hint">
-                하루 대표 측정값 하나만 저장돼요. 기본 분석과 분위기 포함
-                점수는 측정 조건이 달라 구분해 표시해요. 구 알고리즘 기록은
-                현재 점수와 직접 비교할 수 없어요.
-              </p>
-              <div className="baseline-progress">
-                <div className="cause-head">
-                  <span className="cause-name">개인 기준선 기록</span>
-                  <span className="cause-pct">
-                    {Math.min(qualityDays, CONFIG.baseline.requiredDays)} /{" "}
-                    {CONFIG.baseline.requiredDays}일
-                  </span>
-                </div>
-                <div className="bar">
-                  <div
-                    className="bar-fill"
-                    style={{
-                      width: `${clamp((qualityDays / CONFIG.baseline.requiredDays) * 100, 0, 100)}%`,
-                    }}
-                  />
-                </div>
-                <p className="evidence">
-                  {baselineDone
-                    ? "기준선이 완성됐어요. 최근 14일 기준선과 초기 30일 장기 기준선을 함께 비교해요."
-                    : "서로 다른 5일의 유효한 기록부터 평소 대비 개인 컨디션 비교가 가능해요. 느좋력 점수는 기준선과 무관해요. 측정 품질이 낮은 기록은 기준선에 반영되지 않아요."}
-                  {data.data?.anchor
-                    ? ` 장기 기준선은 ${data.data.anchor.windowStart}~${data.data.anchor.windowEnd} ${data.data.anchor.days}일 기록으로 고정돼 있어요.`
-                    : ""}
-                </p>
-              </div>
-
-              {trend && trend.n30 >= 3 && (
-                <p className="evidence" style={{ marginTop: 10 }}>
-                  추세 (같은 점수 산정 방식·같은 측정 조건 기록만 비교): 최근 7일
-                  평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점 ({trend.n7}일)
-                  · 최근 30일 평균 {trend.avg30 != null ? trend.avg30.toFixed(1) : "-"}점
-                  ({trend.n30}일)
-                  {trend.prev7 != null && trend.avg7 != null
-                    ? ` · 이전 7일 대비 ${trend.avg7 - trend.prev7 >= 0 ? "+" : ""}${(trend.avg7 - trend.prev7).toFixed(1)}점`
-                    : ""}
-                  . 측정 오차보다 작은 변화는 유의미한 변화로 보지 않아요.
-                </p>
-              )}
-
-              {data.isPending ? (
-                <div className="empty">저장된 기록을 불러오는 중이에요…</div>
-              ) : checks.length === 0 ? (
-                <div className="empty">
-                  아직 기록이 없어요. 위에서 첫 check를 해보세요.
-                </div>
-              ) : (
-                <>
-                  <div className="chart" aria-hidden="true">
-                    {recentChart.map((c, idx) => (
-                      <div key={c.id} className="chart-col">
-                        <div className="chart-val">{c.score}</div>
-                        <div
-                          className={
-                            "chart-bar" +
-                            (idx === recentChart.length - 1
-                              ? " latest"
-                              : c.scoreKind === "basic"
-                                ? " provisional"
-                                : "")
-                          }
-                          style={{ height: `${clamp(c.score, 8, 100)}%` }}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                  <div className="chart-labels" aria-hidden="true">
-                    {recentChart.map((c) => (
-                      <span key={c.id}>{dateLabel(c.dateKey)}</span>
-                    ))}
-                  </div>
-                  <ul className="history-list">
-                    {checks.slice(0, 14).map((c) => (
-                      <li key={c.id}>
-                        <button
-                          type="button"
-                          className="hist-main"
-                          aria-label={`${dateLabel(c.dateKey)} 기록 ${c.score}점 자세히 보기`}
-                          onClick={() => {
-                            setViewingId(c.id);
-                            requestAnimationFrame(() =>
-                              resultRef.current?.scrollIntoView({
-                                behavior: "smooth",
-                                block: "nearest",
-                              }),
-                            );
-                          }}
-                        >
-                          <span className="hist-date">
-                            {dateLabel(c.dateKey)}{" "}
-                            {fmtTime(new Date(c.updatedAt))}
-                            {c.scoreKind === "basic"
-                              ? " · 기본 분석"
-                              : c.scoreKind === "enhanced"
-                                ? " · 분위기 포함"
-                                : ` · 구 알고리즘 (${c.algorithmVersion})`}
-                            {!c.qualityOk ? " · 기준선 제외" : ""}
-                          </span>
-                          <b>{c.score}점</b>
-                        </button>
-                        {confirmDeleteId === c.id ? (
-                          <button
-                            type="button"
-                            className="hist-del confirm"
-                            aria-label={`${dateLabel(c.dateKey)} 기록 삭제 확인`}
-                            disabled={deleteMutation.isPending}
-                            onClick={() => {
-                              setConfirmDeleteId(null);
-                              if (viewingId === c.id) setViewingId(null);
-                              deleteMutation.mutate(c.id);
-                            }}
-                          >
-                            삭제?
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="hist-del"
-                            aria-label={`${dateLabel(c.dateKey)} 기록 삭제`}
-                            onClick={() => setConfirmDeleteId(c.id)}
-                          >
-                            ×
-                          </button>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                  {nextCursor && (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      disabled={loadingMore}
-                      onClick={() => void loadMore()}
-                    >
-                      {loadingMore ? "불러오는 중…" : "이전 기록 더 보기"}
-                    </button>
-                  )}
-                  <div className="row">
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-small"
-                      onClick={() => void exportRecords("json")}
-                    >
-                      기록 JSON 내보내기
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-small"
-                      onClick={() => void exportRecords("csv")}
-                    >
-                      기록 CSV 내보내기
-                    </button>
-                  </div>
-                  {confirmReset ? (
-                    <button
-                      type="button"
-                      className="link-btn confirm"
-                      disabled={resetMutation.isPending}
-                      onClick={() => {
-                        setConfirmReset(false);
-                        resetMutation.mutate();
-                      }}
-                    >
-                      정말 모든 기록과 기준선을 지울까요? 다시 누르면 초기화돼요
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() => setConfirmReset(true)}
-                    >
-                      기록과 기준선 초기화
-                    </button>
-                  )}
-                </>
-              )}
-            </section>
-
-            {/* 장기 팩폭 */}
-            <section className="card" aria-labelledby="factTitle">
-              <h2 id="factTitle">장기 기록 팩폭</h2>
-              <p className="hint">기록이 쌓이면 감이 아니라 숫자로 답해요.</p>
-              <div className="fact">
-                <div>
-                  <b>“갑자기 늙어 보임”</b>
-                  <p>
-                    {facts?.old ??
-                      "기록 3일분부터 눈밑 명도 차이와 피부 균일도 추세로 답해드려요."}
-                  </p>
-                </div>
-                <div>
-                  <b>“얼굴 커보임”</b>
-                  <p>
-                    {facts?.big ??
-                      "기록 3일분부터 볼 너비 비율 추세로 답해드려요."}
-                  </p>
-                </div>
-              </div>
-            </section>
-
-          </div>
-        </div>
-        <h2 className="secondary-title">피드백 · 알림 · 점수 산정</h2>
-        <div className="home-secondary">
-            {/* Preference 피드백 */}
-            <section className="card" aria-labelledby="prefTitle">
-              <h2 id="prefTitle">내 사진 인상 피드백</h2>
-              <p className="hint">
-                최근 check한 사진 2장 중 인상이 더 좋은 쪽을 고르면, 개인 선호도를
-                학습하는 데 써요. 사진 비교는 기기 안에서만 하고, 동의하면 파생
-                측정값과 선택만 저장돼요. 사진 자체는 저장·전송되지 않아요.
-                {prefModel.data
-                  ? ` 현재 ${prefModel.data.pairCount}쌍 수집됨 · ${prefModel.data.reason}`
-                  : ""}
-              </p>
-              {prefPhotos.length >= 2 ? (
-                <>
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "1fr 1fr",
-                      gap: 10,
-                      marginTop: 14,
-                    }}
-                  >
-                    {prefPhotos.slice(-2).map((p, i) => (
-                      <figure key={i} style={{ margin: 0 }}>
-                        <img
-                          src={p.imgUrl}
-                          alt={i === 0 ? "비교 사진 A" : "비교 사진 B"}
-                          style={{
-                            width: "100%",
-                            aspectRatio: "1",
-                            objectFit: "cover",
-                            borderRadius: 14,
-                          }}
-                        />
-                        <figcaption
-                          style={{ textAlign: "center", fontWeight: 700, marginTop: 6 }}
-                        >
-                          {i === 0 ? "A" : "B"}
-                        </figcaption>
-                      </figure>
-                    ))}
-                  </div>
-                  <label
-                    style={{
-                      display: "flex",
-                      gap: 8,
-                      alignItems: "flex-start",
-                      marginTop: 12,
-                      fontSize: 13.5,
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={prefConsent}
-                      onChange={(e) => setPrefConsent(e.target.checked)}
-                      style={{ marginTop: 3 }}
-                    />
-                    <span>
-                      파생 측정값과 선택 결과를 저장하는 데 동의해요. 언제든 아래에서
-                      삭제할 수 있어요.
-                    </span>
-                  </label>
-                  <div className="row">
-                    {(["a", "b", "tie"] as const).map((choice) => (
-                      <button
-                        key={choice}
-                        className="btn btn-ghost btn-small"
-                        type="button"
-                        disabled={!prefConsent}
-                        onClick={() => {
-                          const [pa, pb] = prefPhotos.slice(-2);
-                          if (!pa || !pb) return;
-                          void api
-                            .savePreferencePair({
-                              consent: true,
-                              choice,
-                              featuresA: pa.features,
-                              featuresB: pb.features,
-                              algorithmVersion: ALGORITHM_VERSION,
-                              featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-                            })
-                            .then((r) => {
-                              toast(`피드백 저장 완료 (${r.pairCount}쌍)`);
-                              setPrefPhotos([]);
-                              void queryClient.invalidateQueries({
-                                queryKey: ["preferenceModel"],
-                              });
-                            })
-                            .catch(() => toast("피드백 저장에 실패했어요"));
-                        }}
-                      >
-                        {choice === "a"
-                          ? "A가 더 마음에 듦"
-                          : choice === "b"
-                            ? "B가 더 마음에 듦"
-                            : "비슷함"}
-                      </button>
-                    ))}
-                    <button
-                      className="link-btn"
-                      type="button"
-                      onClick={() => setPrefPhotos([])}
-                    >
-                      건너뛰기
-                    </button>
-                  </div>
-                </>
-              ) : (
-                <p className="evidence" style={{ marginTop: 10 }}>
-                  사진을 2번 check하면 여기서 비교할 수 있어요.
-                </p>
-              )}
-              {(prefModel.data?.pairCount ?? 0) > 0 && (
-                <button
-                  className="link-btn"
-                  type="button"
-                  onClick={() => {
-                    void api
-                      .deletePreferences({})
-                      .then(() => {
-                        toast("선호도 데이터를 삭제했어요");
-                        void queryClient.invalidateQueries({
-                          queryKey: ["preferenceModel"],
-                        });
-                      })
-                      .catch(() => toast("삭제에 실패했어요"));
-                  }}
-                >
-                  선호도 데이터 삭제
-                </button>
-              )}
-            </section>
-
-            {/* 랜덤 알림 */}
-            <section className="card" aria-labelledby="alarmTitle">
-              <h2 id="alarmTitle">랜덤 check 알림</h2>
-              <p className="hint">
-                고른 시간대 안에서 랜덤한 시각에 알려드려요. 설정은 저장되지만,
-                알림은 이 페이지를 열어둔 동안 동작해요.
-              </p>
-              <div className="chips" role="group" aria-label="알림 시간대">
-                {(Object.keys(ALARM_SLOTS) as AlarmSlot[]).map((slot) => (
-                  <button
-                    key={slot}
-                    className="chip"
-                    type="button"
-                    aria-pressed={alarmSlot === slot}
-                    disabled={settingsMutation.isPending}
-                    onClick={() =>
-                      settingsMutation.mutate({ alarmEnabled, alarmSlot: slot })
-                    }
-                  >
-                    {ALARM_LABELS[slot]}
-                  </button>
-                ))}
-              </div>
-              <div className="row">
-                <button
-                  className="btn btn-ghost btn-small"
-                  type="button"
-                  disabled={settingsMutation.isPending}
-                  onClick={toggleAlarm}
-                >
-                  {alarmEnabled ? "알림 끄기" : "알림 켜기"}
-                </button>
-                <button
-                  className="btn btn-ghost btn-small"
-                  type="button"
-                  onClick={() => {
-                    setAlarmStatus("10초 뒤 테스트 알림이 와요.");
-                    setTimeout(fireAlarm, 10000);
-                  }}
-                >
-                  10초 뒤 테스트
-                </button>
-                <span className="status" role="status">
-                  {alarmStatus}
-                </span>
-              </div>
-            </section>
-
-            {/* 알고리즘 */}
-            <section className="card algo" aria-labelledby="algoTitle">
-              <h2 id="algoTitle">점수 산정 방식</h2>
-              <p className="hint">
-                점수는 아직 다듬는 중인 실험 지표예요. 아래에서 산정 방식과
-                한계를 확인할 수 있어요.
-              </p>
-              <details>
-                <summary>파이프라인과 한계 보기</summary>
-                <div className="algo-body">
-                  <p>
-                    <b>느좋력의 정의</b> — 평소 대비 컨디션이 아니라, 지금
-                    촬영된 얼굴과 스타일링이 얼마나 매력적이고 조화로우며
-                    감각적인 인상을 주는지를 평가해요. 건강 상태, 수학적
-                    대칭성, 피부의 완벽함, 표정의 자연스러움, 타인에게 호감을
-                    얻을 확률과는 다른 개념이에요. 표정은 점수에 반영되지
-                    않고 자세·측정 신뢰도 보정에만 써요.
-                  </p>
-                  <p>
-                    <b>카테고리</b> — 얼굴 조화 25% · 피부 표현 15% · 헤어와
-                    얼굴 프레이밍 20% · 색감·스타일 조화 15% · 전체 분위기
-                    25%. 피부색 밝기, 화장 여부, 특정 얼굴형·성별 표현을
-                    기준으로 삼지 않고, 배경·고가 의류·필터가 점수를 지배하지
-                    않도록 해요.
-                  </p>
-                  <p>
-                    <b>기본 분석 (로컬)</b> — 기기 안에서 얼굴 조화와 피부
-                    표현만 측정해요. 피부는 전역 균일도·국소 붉은기·국소
-                    잡티·텍스처·광택을 분리해 종합하므로, 전체 톤이 균일해도
-                    국소 붉은기가 있으면 종합 피부 점수에 반영돼요. 측정할 수
-                    없는 항목을 임의로 만들지 않아요.
-                  </p>
-                  <p>
-                    <b>Vision 포함 분석 (동의 시)</b> — 촬영 전 동의하면 얼굴·
-                    스타일 영역 이미지가 전송되어 헤어·색감·분위기를 0~4단계
-                    평가 기준으로 평가하고, 정해진 규칙으로 점수화해요. 정보가
-                    부족한 항목은 0점이 아니라 미포함으로 처리하고, 핵심
-                    항목이 빠지면 전체 점수로 전환하지 않아요. 전송된 이미지는
-                    저장되지 않아요.
-                  </p>
-                  <p>
-                    <b>개인 컨디션 (별도 지표)</b> — 붓기·피부·피로 측정값을
-                    최근 14일 기준선과 초기 30일 장기 기준선에 비교해
-                    평소=75점으로 표시해요. 느좋력 점수에 합산되지 않으며,
-                    기준선 확보 여부 때문에 같은 사진의 느좋력이 달라지지
-                    않아요.
-                  </p>
-                  {session?.ablation && (
-                    <p>
-                      <b>모델 비교 (이번 측정)</b> —{" "}
-                      {Object.entries(session.ablation)
-                        .map(([k, v]) => `${k}: ${v ?? "미적용"}`)
-                        .join(" · ")}
-                    </p>
-                  )}
-                  <p>
-                    <b>촬영 품질 기준</b> — 분석 자체가 불가능한 경우에만 촬영을
-                    막아요: 얼굴 없음·2명 이상, 얼굴 잘림, 자세 ±20° 초과, 얼굴
-                    너비 프레임의 35~80% 밖, 극단적인 어둠·과노출·블러·가림.
-                    허용 범위 안의 기울기·거리·조명 차이는 차단하지 않고
-                    항목별 측정 신뢰도를 낮춰 반영 비중을 줄이며, 신뢰도가 낮은
-                    항목은 개인 기준선에 반영하지 않아요. 신뢰도 때문에
-                    점수를 직접 깎지는 않아요.
-                  </p>
-                  <p>
-                    <b>한계</b> — 검증용 사진 모음이 아직 없어 점수 기준과 측정 오차
-                    하한은 임시로 정한 값이라 결과는 실험 단계예요. 실제
-                    사진 반복 촬영 검증은 아직 수행되지 않았고, 점수 분포 목표
-                    (중앙값 70~75 등) 달성 여부도 미검증이에요. 자세 각도와 표정은
-                    얼굴 위치 측정으로 추정하고, 붓기·피로 지표는 사진에서 보이는
-                    모습으로 추정할 뿐 부종·피로·피부 질환을 진단하지 않아요. 붉은기·
-                    잡티 지표는 블러셔·혈색·조명 색상과 완전히 구분되지 않아요.
-                    측정 품질
-                    수치는 통계적 신뢰구간이나 정확도 확률이 아니에요.
-                  </p>
-                  <p>
-                    <b>반복 측정 검증</b> — 개발자 평가 화면에서 동일
-                    이미지 반복, 동일 환경 반복 촬영, 조명·거리·자세·표정
-                    변화, 날짜 비교, 사진 쌍 비교 실험을 세션 단위로
-                    저장하고 측정 오차와 산정 방식을 비교·분석할 수 있어요.
-                    실험 데이터는 일일 기록·기준선과 분리돼요.
-                  </p>
-                </div>
-              </details>
-            </section>
-        </div>
-        </div>
+          mySection
         )}
       </main>
 
-      {/* 카메라: Face ID식 가이드. 타원은 대략적인 위치 안내일 뿐
-          얼굴을 정확히 끼워 맞추는 틀이 아니다. */}
+      {/* 사진 입력은 탭과 무관하게 항상 마운트 (카메라 모달·결과에서도 사용) */}
+      <input
+        ref={galleryRef}
+        className="sr-only-input"
+        type="file"
+        accept="image/*"
+        aria-label="사진 선택"
+        onChange={(e) => {
+          handleFile(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={captureRef}
+        className="sr-only-input"
+        type="file"
+        accept="image/*"
+        capture="user"
+        aria-label="카메라 앱으로 촬영"
+        onChange={(e) => {
+          handleFile(e.target.files?.[0], "native-capture");
+          e.target.value = "";
+        }}
+      />
+
+      {/* 하단 네비: 홈 / 기록 / MY (촬영 중·개발자 화면에서는 숨김) */}
+      {!cameraOpen && !devRoute && (
+        <nav className="bottom-nav" aria-label="주요 화면">
+          {(
+            [
+              ["home", "홈"],
+              ["history", "기록"],
+              ["my", "MY"],
+            ] as [MainTab, string][]
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className={"bottom-nav-item" + (tab === value ? " active" : "")}
+              aria-current={tab === value ? "page" : undefined}
+              onClick={() => {
+                if (value !== "history") setViewingId(null);
+                setTab(value);
+                window.scrollTo({ top: 0 });
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+      )}
+
+      {/* 카메라: 프리뷰 대부분 + 타원 가이드 + 하단 촬영 */}
       {cameraOpen && (
         <div
-          className="modal pb-safe"
+          className="modal"
           role="dialog"
           aria-modal="true"
           aria-label="카메라 촬영"
         >
           <div className="modal-head">
             <p aria-live="polite">{guide.message}</p>
-            <button className="btn btn-dark btn-small" type="button" onClick={stopCamera}>
-              닫기
+            <button
+              className="modal-close"
+              type="button"
+              aria-label="카메라 닫기"
+              onClick={stopCamera}
+            >
+              ×
             </button>
           </div>
           <div
             className="video-box"
-            style={
-              videoAspect
-                ? { aspectRatio: String(videoAspect) }
-                : undefined
-            }
+            style={videoAspect ? { aspectRatio: String(videoAspect) } : undefined}
           >
             <video ref={videoRef} autoPlay playsInline muted />
             <div
               className={`face-guide guide-${guide.state}`}
               aria-hidden="true"
-            >
-              <span className="guide-corner tl" />
-              <span className="guide-corner tr" />
-              <span className="guide-corner bl" />
-              <span className="guide-corner br" />
-            </div>
+            />
             {flash && <div className="capture-flash" aria-hidden="true" />}
           </div>
           {previewError && (
@@ -3804,34 +4131,6 @@ export function App() {
               </div>
             </div>
           )}
-          <div className="modal-actions">
-            <button
-              className="btn btn-dark"
-              type="button"
-              aria-pressed={autoCapture}
-              onClick={toggleAutoCapture}
-            >
-              자동 촬영 {autoCapture ? "켜짐" : "꺼짐"}
-            </button>
-            <button
-              className="btn btn-white"
-              type="button"
-              disabled={!guide.captureAllowed && !manualFallback}
-              onClick={captureFrame}
-            >
-              지금 촬영
-            </button>
-          </div>
-          <button
-            className="modal-photo-link"
-            type="button"
-            onClick={() => {
-              stopCamera();
-              galleryRef.current?.click();
-            }}
-          >
-            카메라 대신 사진으로 check하기
-          </button>
           <p className="guide-note">
             {guide.state === "ready"
               ? autoCapture
@@ -3840,15 +4139,41 @@ export function App() {
               : manualFallback
                 ? "가이드와 관계없이 그대로 촬영할 수 있어요"
                 : "얼굴이 보이면 바로 촬영할 수 있어요"}
-            {guideReadyMs != null
-              ? ` · 촬영 준비 ${(guideReadyMs / 1000).toFixed(1)}초`
-              : ""}
           </p>
+          <div className="modal-actions">
+            <button
+              className="modal-side-btn"
+              type="button"
+              onClick={() => {
+                stopCamera();
+                galleryRef.current?.click();
+              }}
+            >
+              사진
+            </button>
+            <button
+              className="capture-btn"
+              type="button"
+              aria-label="지금 촬영"
+              disabled={!guide.captureAllowed && !manualFallback}
+              onClick={captureFrame}
+            >
+              <span aria-hidden="true" />
+            </button>
+            <button
+              className="modal-side-btn"
+              type="button"
+              aria-pressed={autoCapture}
+              onClick={toggleAutoCapture}
+            >
+              자동 {autoCapture ? "켜짐" : "꺼짐"}
+            </button>
+          </div>
         </div>
       )}
 
       <div
-        className={"toast bottom-safe-offset-5" + (toastMsg ? " show" : "")}
+        className={"toast" + (toastMsg ? " show" : "")}
         role="status"
         aria-live="polite"
       >

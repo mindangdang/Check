@@ -12,7 +12,11 @@
 //   VISION_TIMEOUT_MS            총시간 예산 (기본: Vercel 50초, 그 외 90초)
 //
 // 정책: 촬영 전 명시적 동의는 기존 액션 스키마(consent: literal true)가
-// 강제한다. 이미지는 ROI만 전송되고 서버에 저장하지 않는다. 제공자 측
+// 강제한다. 이미지는 ROI만 전송되고 서버에 저장하지 않는다.
+// 개인화 맥락(StylingContext: occasion/desiredVibe·선호/제외·메이크업
+// 선호·가용 시간)은 액션이 prompt 줄로 변환해 전달하며, 여기서
+// 추가 개인정보를 덧붙이지 않는다. 응답은 액션이 넘긴 zod schema로
+// 검증하고, measurementId 연결·중복 claim은 액션이 담당한다. 제공자 측
 // 보존 정책은 선택한 제공자 계약으로 확인해야 한다 (docs/MIGRATION.md).
 // measurementId 필수화와 동시 중복 claim은 액션이 담당하고, 여기서는
 // 비용 캡(분당/일일/전역, 재시도 포함 카운트)과 총시간 예산을 강제한다

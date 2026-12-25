@@ -60,6 +60,7 @@ import {
   RUBRIC_VERSION,
   VISION_MODEL_VERSION,
   VISION_PROMPT_VERSION,
+  buildStylingContextPromptLines,
   combineVisionScore,
   type VisionRubric,
 } from "./shared/vision";
@@ -69,7 +70,16 @@ import {
   evaluateCaptureGate,
   type CaptureConditions,
 } from "./shared/capture";
-import { ADVISOR_VERSION } from "./shared/advisor";
+import {
+  ADVISOR_VERSION,
+  STYLING_CATEGORY_KEYS,
+  applyRecommendationFeedback,
+  normalizeStylingProfile,
+  personalizeRecommendations,
+  resolveStylingContext,
+  type StylingContext,
+  type StylingProfile,
+} from "./shared/advisor";
 import {
   EXPERIMENT_TYPES,
   analyzeExperiments,
@@ -204,6 +214,106 @@ const settingsShape = z
     alarmSlot: z.enum(["morning", "day", "night"]),
   })
   .strict();
+/** 개인화 카테고리 키 (프론트 계약) */
+const stylingCategorySchema = z.enum(STYLING_CATEGORY_KEYS);
+const categoryFeedbackSchema = z
+  .record(z.string().max(20), z.number().finite().min(-1).max(1))
+  .refine(
+    (v) =>
+      Object.keys(v).every((k) =>
+        (STYLING_CATEGORY_KEYS as readonly string[]).includes(k),
+      ),
+    { message: "categoryFeedback 키는 스타일링 카테고리여야 해요." },
+  );
+/** 카테고리 키 배열. 계약 타입이 string[]이라 zod 타입도 string[]로
+ * 두되, 값은 카테고리 키만 허용한다. */
+const categoryListSchema = z
+  .array(z.string().max(20))
+  .max(7)
+  .refine(
+    (v) =>
+      v.every((k) =>
+        (STYLING_CATEGORY_KEYS as readonly string[]).includes(k),
+      ),
+    { message: "카테고리는 hair·skin·brow·makeup·lip·grooming·fashion 중 하나여야 해요." },
+  );
+/** 개인화 프로필 (프론트 계약 StylingProfile과 동일 형태) */
+const stylingProfileSchema = z
+  .object({
+    genderPreference: z.enum(["male", "female", "custom", "unspecified"]),
+    preferredVibes: z.array(z.string().trim().min(1).max(40)).max(10),
+    preferredCategories: categoryListSchema,
+    excludedCategories: categoryListSchema,
+    makeupPreference: z.enum(["none", "minimal", "regular", "unspecified"]),
+    availableTimeSeconds: z
+      .number()
+      .int()
+      .min(0)
+      .max(7200)
+      .nullable()
+      .optional(),
+    onboardingDone: z.boolean().optional(),
+    categoryFeedback: categoryFeedbackSchema.optional(),
+  })
+  .strict();
+/** Vision 요청에 선택적으로 실리는 개인화 맥락. 프로필 필드를 포함할
+ * 수 있으며, 알 수 없는 필드는 버린다 (불필요 개인정보 전달 방지). */
+const stylingContextSchema = z.object({
+  occasion: z.string().max(40).nullable().optional(),
+  desiredVibe: z.string().max(60).nullable().optional(),
+  genderPreference: z
+    .enum(["male", "female", "custom", "unspecified"])
+    .optional(),
+  preferredVibes: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
+  preferredCategories: categoryListSchema.optional(),
+  excludedCategories: categoryListSchema.optional(),
+  makeupPreference: z
+    .enum(["none", "minimal", "regular", "unspecified"])
+    .optional(),
+  availableTimeSeconds: z
+    .number()
+    .int()
+    .min(0)
+    .max(7200)
+    .nullable()
+    .optional(),
+  onboardingDone: z.boolean().optional(),
+  categoryFeedback: categoryFeedbackSchema.optional(),
+});
+type StylingContextInput = z.infer<typeof stylingContextSchema>;
+
+const adviceRecommendationSchema = z.object({
+  category: z.enum([...STYLING_CATEGORY_KEYS, "outfit"]),
+  title: z.string().max(120),
+  targetRegion: z.string().max(60),
+  reason: z.string().max(500),
+  instructions: z.array(z.string().max(300)).min(1).max(5),
+  expectedVisualEffect: z.string().max(400),
+  estimatedTimeSeconds: z.number().min(5).max(1800).nullable(),
+  confidence: z.number().min(0).max(1),
+  priority: z.number().min(0).max(1),
+  colorSwatches: z
+    .array(
+      z.object({
+        name: z.string().max(40),
+        hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+      }),
+    )
+    .max(4)
+    .optional(),
+  observation: z.string().max(500).optional(),
+  recommendation: z.string().max(500).optional(),
+  personalizationReason: z.string().max(500).optional(),
+  evidenceConfidence: z.number().min(0).max(1).optional(),
+});
+/** 개인화 추천: 기존 추천 확장 + 관찰/수정/개인화 이유/근거 신뢰도 필수 */
+const personalizedRecommendationSchema = adviceRecommendationSchema.extend({
+  category: stylingCategorySchema,
+  observation: z.string().max(500),
+  recommendation: z.string().max(500),
+  personalizationReason: z.string().max(500),
+  evidenceConfidence: z.number().min(0).max(1),
+});
 /** 스타일링 어드바이저 구조화 출력 (shared/advisor.ts AppearanceAdvice와 동일 계약) */
 const appearanceAdviceSchema = z.object({
   summary: z.string().max(500),
@@ -225,33 +335,14 @@ const appearanceAdviceSchema = z.object({
       }),
     )
     .max(12),
-  recommendations: z
-    .array(
-      z.object({
-        category: z.enum(["lip", "hair", "makeup", "outfit", "grooming"]),
-        title: z.string().max(120),
-        targetRegion: z.string().max(60),
-        reason: z.string().max(500),
-        instructions: z.array(z.string().max(300)).min(1).max(5),
-        expectedVisualEffect: z.string().max(400),
-        estimatedTimeSeconds: z.number().min(5).max(1800).nullable(),
-        confidence: z.number().min(0).max(1),
-        priority: z.number().min(0).max(1),
-        colorSwatches: z
-          .array(
-            z.object({
-              name: z.string().max(40),
-              hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
-            }),
-          )
-          .max(4)
-          .optional(),
-      }),
-    )
-    .max(8),
+  recommendations: z.array(adviceRecommendationSchema).max(8),
+  personalizedRecommendations: z
+    .array(personalizedRecommendationSchema)
+    .max(8)
+    .optional(),
   limitations: z.array(z.string().max(300)).max(6),
 });
-
+type AppearanceAdviceOut = z.infer<typeof appearanceAdviceSchema>;
 const anchorInfo = z
   .object({
     days: z.number(),
@@ -279,6 +370,78 @@ function requireOwner(ctx: Ctx): void {
 }
 function fail(code: string, message: string): never {
   throw new Error(`${code}: ${message}`);
+}
+
+/* ---------- 개인화 스타일링 프로필 저장 ----------
+ * settings 단일 행(id=1)의 styling_profile JSON 컬럼에 보관한다.
+ * 사용자 격리는 기존 구조(사용자별 DB 파일 + owner fail-closed)를
+ * 그대로 따른다. 미설정은 null이며, 삭제는 이 컬럼만 비워 알림
+ * 설정을 보존한다. */
+async function loadStylingProfile(ctx: Ctx): Promise<StylingProfile | null> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.settings)
+    .where(eq(schema.settings.id, 1));
+  if (!row?.stylingProfile) return null;
+  const parsed = parseJsonField<unknown>(row.stylingProfile, null);
+  if (!parsed.ok) {
+    console.error(JSON.stringify({ event: "corrupt_styling_profile" }));
+    return null;
+  }
+  return normalizeStylingProfile(parsed.value);
+}
+
+async function saveStylingProfile(
+  ctx: Ctx,
+  profile: StylingProfile | null,
+): Promise<StylingProfile | null> {
+  const db = ctx.db<typeof schema>();
+  const normalized = profile ? normalizeStylingProfile(profile) : null;
+  await db
+    .insert(schema.settings)
+    .values({
+      id: 1,
+      alarmEnabled: false,
+      alarmSlot: "morning",
+      stylingProfile: normalized ? JSON.stringify(normalized) : null,
+    })
+    .onConflictDoUpdate({
+      target: schema.settings.id,
+      set: { stylingProfile: normalized ? JSON.stringify(normalized) : null },
+    });
+  ctx.invalidateQueries();
+  return normalized;
+}
+
+/**
+ * Vision/저장 조언에 개인화 랭킹을 적용한다. 제외 영역과 메이크업
+ * 비선호 카테고리를 제거하고 priority를 개인화 공식으로 다시
+ * 계산한다. 점수(rubric·enhanced)는 건드리지 않으므로 소급 점수
+ * 변경이 없다.
+ */
+function personalizeAdvice(
+  advice: AppearanceAdviceOut,
+  profile: StylingProfile | null,
+  context: StylingContext | null | undefined,
+  legacy?: {
+    occasion?: string | null;
+    desiredStyle?: string | null;
+    makeup?: boolean | null;
+  },
+): AppearanceAdviceOut {
+  const resolved = resolveStylingContext(profile, context, legacy);
+  const personalized = personalizeRecommendations(
+    advice.recommendations,
+    resolved.profile,
+    resolved.context,
+    advice.observations,
+  );
+  return {
+    ...advice,
+    recommendations: personalized,
+    personalizedRecommendations: personalized,
+  };
 }
 
 /**
@@ -2457,6 +2620,8 @@ export const Actions = {
         occasion: z.string().max(40).nullable().optional(),
         desiredStyle: z.string().max(60).nullable().optional(),
         makeup: z.boolean().nullable().optional(),
+        /** 개인화 맥락 (occasion/desiredVibe·선호/제외·메이크업 선호·가용 시간) */
+        stylingContext: stylingContextSchema.nullable().optional(),
         scoreSummary: z.string().max(1500).optional(),
         /** 기록이 없는 세션(수정 후 재촬영 등) 표시용 로컬 카테고리.
          * 저장된 기록이 있으면 서버 재계산값이 우선한다. */
@@ -2527,6 +2692,7 @@ export const Actions = {
           occasion?: string | null;
           desiredStyle?: string | null;
           makeup?: boolean | null;
+          stylingContext?: StylingContextInput | null;
           scoreSummary?: string;
           localCategories?: {
             harmony: number | null;
@@ -2535,6 +2701,12 @@ export const Actions = {
         },
       ) {
       const db = ctx.db<typeof schema>();
+      const storedProfile = await loadStylingProfile(ctx);
+      const legacyContext = {
+        occasion: args.occasion ?? null,
+        desiredStyle: args.desiredStyle ?? null,
+        makeup: args.makeup ?? null,
+      };
 
       // 멱등성: 같은 measurementId로 이미 완료된 Vision 결과가 있으면
       // 모델을 다시 호출하지 않고 저장된 결과를 반환한다.
@@ -2565,7 +2737,12 @@ export const Actions = {
               rubricVersion: RUBRIC_VERSION,
               visionModelVersion: VISION_MODEL_VERSION,
               promptVersion: VISION_PROMPT_VERSION,
-              advice: v3.advice as z.infer<typeof appearanceAdviceSchema>,
+              advice: personalizeAdvice(
+                v3.advice as AppearanceAdviceOut,
+                storedProfile,
+                args.stylingContext,
+                legacyContext,
+              ),
               rubric: v3.rubric as VisionRubric,
               categoryScores: record.categoryScores ?? {
                 harmony: null, skin: null, hairFraming: null,
@@ -2685,8 +2862,11 @@ export const Actions = {
         pushImage(args.referenceImage, "사용자가 평소 잘 나왔다고 생각하는 참고 사진");
       }
       const contextLines = [
-        args.occasion ? `외출 목적: ${args.occasion}` : null,
-        args.desiredStyle ? `원하는 분위기: ${args.desiredStyle}` : null,
+        ...buildStylingContextPromptLines(
+          args.stylingContext,
+          storedProfile,
+          legacyContext,
+        ),
         args.makeup === true
           ? "사용자 신고: 현재 메이크업 한 상태"
           : args.makeup === false
@@ -2718,7 +2898,9 @@ export const Actions = {
           limitations: z.array(z.string().max(300)).max(4),
         });
       const visionOutputSchema = z.object({
-        advice: appearanceAdviceSchema,
+        advice: appearanceAdviceSchema.omit({
+          personalizedRecommendations: true,
+        }),
         rubric: z.object({
           harmony: rubricCategorySchema(RUBRIC_SUB_CRITERIA.harmony.map((c) => c.key)),
           skin: rubricCategorySchema(RUBRIC_SUB_CRITERIA.skin.map((c) => c.key)),
@@ -2766,6 +2948,8 @@ export const Actions = {
           "- 이미지에서 실제로 관찰되는 것만 말한다. 착장이 보이지 않으면 outfitVisible=false로 두고 옷 색상을 지어내지 않는다.",
           "- 부위별(눈썹, 눈매, 눈 밑, 볼, 입술, 턱·하관, 헤어스타일, 착장 조화)로 observation, visualEffect, evidence를 쓴다.",
           "- 추천은 지금 상태에서 최소 수정으로 가능한 것만: 립 컬러(스와치 hex 포함), 헤어(묶기/풀기/가르마/옆머리 등 현재 길이에서 가능한 것), 메이크업 조정, 착장 조화, 그루밍.",
+          "- 추천 category는 hair·skin·brow·makeup·lip·grooming·fashion 중 하나를 쓴다. 각 추천에 observation(관찰), reason(인상에 미치는 영향), recommendation(수정 행동), expectedVisualEffect(기대 효과), personalizationReason, evidenceConfidence를 채운다.",
+          "- 확인되지 않은 특징을 단정하지 말고, 기준선 정보가 없으면 평소 대비 변화를 만들지 마라. 제외 카테고리와 메이크업 관심 없음 설정은 반드시 지킨다.",
           "- 시술·성형·다이어트·장기 피부 관리·건강 상태 추정은 제안하지 않는다. 누구에게나 맞는 일반 조언을 피한다.",
           "- 조명·자동 노출·화이트밸런스 영향 가능성은 limitations에 적는다. 단일 사진으로 퍼스널 컬러를 확정하지 않는다.",
           "- 모든 텍스트는 한국어로, 부정적 외모 표현 없이 구체적으로 쓴다.",
@@ -2835,12 +3019,17 @@ export const Actions = {
           },
         ]),
       ) as VisionRubric;
-      const advice = {
-        ...output.advice,
-        recommendations: [...output.advice.recommendations].sort(
-          (a, b) => b.priority - a.priority,
-        ),
-      };
+      const advice = personalizeAdvice(
+        {
+          ...output.advice,
+          recommendations: [...output.advice.recommendations].sort(
+            (a, b) => b.priority - a.priority,
+          ),
+        },
+        storedProfile,
+        args.stylingContext,
+        legacyContext,
+      );
 
       // canonical 적용: 저장된 기록이 있으면 로컬 H·S를 서버가 snapshot
       // feature에서 재계산한다 (클라이언트가 보낸 점수를 신뢰하지 않음).
@@ -3051,6 +3240,61 @@ export const Actions = {
         .returning();
       if (updated.length) ctx.invalidateQueries();
       return { ok: true, applied: updated.length > 0 };
+    },
+  }),
+
+  getProfile: defineAction({
+    description:
+      "개인화 스타일링 프로필을 조회한다. 미설정이면 profile=null을 반환한다.",
+    request: z.object({}).strict(),
+    response: z.object({ profile: stylingProfileSchema.nullable() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      return { profile: await loadStylingProfile(ctx) };
+    },
+  }),
+
+  saveProfile: defineAction({
+    description:
+      "개인화 스타일링 프로필을 저장한다. 선호와 제외가 겹치면 제외가 우선한다.",
+    request: z.object({ profile: stylingProfileSchema }).strict(),
+    response: z.object({ profile: stylingProfileSchema }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const profile = await saveStylingProfile(ctx, args.profile);
+      // normalizeStylingProfile은 유효한 프로필 입력에 null을 반환하지 않는다.
+      return { profile: profile as StylingProfile };
+    },
+  }),
+
+  submitRecommendationFeedback: defineAction({
+    description:
+      "추천 피드백을 반영한다. exclude만 제외 카테고리에 반영하고, helpful/not_helpful은 카테고리 가중만 조정한다 (1회 거절로 영구 차단하지 않음).",
+    request: z
+      .object({
+        category: stylingCategorySchema,
+        kind: z.enum(["helpful", "not_helpful", "exclude"]),
+      })
+      .strict(),
+    response: z.object({ profile: stylingProfileSchema }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const current = await loadStylingProfile(ctx);
+      const next = applyRecommendationFeedback(current, args.category, args.kind);
+      const profile = await saveStylingProfile(ctx, next);
+      return { profile: profile as StylingProfile };
+    },
+  }),
+
+  deletePersonalization: defineAction({
+    description:
+      "개인화 프로필과 피드백 가중을 삭제한다. 알림 설정과 측정 기록은 보존한다.",
+    request: z.object({}).strict(),
+    response: z.object({ profile: z.null() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      await saveStylingProfile(ctx, null);
+      return { profile: null };
     },
   }),
 
