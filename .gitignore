@@ -5,6 +5,7 @@ dist/
 client/dist/
 server/dist/
 standalone/dist/
+.vercel/
 *.tsbuildinfo*
 
 # 개인 데이터 / secret — 절대 커밋하지 않는다

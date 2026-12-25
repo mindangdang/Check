@@ -9,7 +9,9 @@
 
 기존 React/TypeScript 클라이언트와 서버 액션을 수정 없이 재사용하고,
 플랫폼 종속 부분만 `standalone/` 런타임으로 대체한다. 자세한 종속성
-감사·배포·데이터 이전 절차는 [docs/MIGRATION.md](docs/MIGRATION.md) 참조.
+감사·배포·데이터 이전 절차는 [docs/MIGRATION.md](docs/MIGRATION.md),
+Vercel staging(Preview 실기기 테스트) 구성은
+[docs/VERCEL-STAGING.md](docs/VERCEL-STAGING.md) 참조.
 
 ```bash
 bun install

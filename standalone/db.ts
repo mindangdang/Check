@@ -10,7 +10,6 @@
 // 동시 사용자가 늘면 PostgreSQL 이전이 다음 단계다 (문서 참조).
 
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
@@ -24,9 +23,8 @@ export interface UserDb {
 
 const cache = new Map<string, UserDb>();
 
-export function userDbFileName(userId: string): string {
-  return `${createHash("sha256").update(userId).digest("hex")}.db`;
-}
+export { userDbFileName } from "./db-shared";
+import { userDbFileName } from "./db-shared";
 
 function applyMigrations(sqlite: Database, migrationsDir: string): void {
   sqlite.exec(

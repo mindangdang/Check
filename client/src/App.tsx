@@ -1816,10 +1816,22 @@ export function App() {
   const todayCondition = todayDisplay ? conditionLabel(todayDisplay) : null;
   const resultCondition = display ? conditionLabel(display) : null;
 
+  const runtimeConfig = (
+    globalThis as {
+      __OEMO_CONFIG__?: { staging?: boolean; persistentRecords?: boolean };
+    }
+  ).__OEMO_CONFIG__;
+
   return (
     <div className="min-h-screen bg-[var(--bg)] pb-safe">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="wrap">
+        {runtimeConfig?.staging ? (
+          <p className="hint" role="note" style={{ marginBottom: 12 }}>
+            staging 테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시
+            사라질 수 있어요.
+          </p>
+        ) : null}
         <h1 className="page-title">
           오늘 얼굴,
           <br />

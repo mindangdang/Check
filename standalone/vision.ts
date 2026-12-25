@@ -106,7 +106,8 @@ export function createInference(config: VisionConfig, userId: string) {
           return options.schema.parse(parsed);
         } catch (e) {
           lastError = e;
-          if (attempt < 2) await Bun.sleep(500 * (attempt + 1));
+          if (attempt < 2)
+            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
         }
       }
       throw new Error(
