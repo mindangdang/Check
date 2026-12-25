@@ -238,12 +238,11 @@ function fromRecord(c: CheckRecord): DisplayResult {
 }
 
 /** 점수대별 반응 짤 (무채색 UI, 색·웃음은 짤에서만) */
-function memeForScore(score: number): { src: string; caption: string } {
-  if (score >= 85)
-    return { src: memeShrekUrl, caption: "자신감 생겨서 셀카 찍으려는 나" };
-  if (score >= 50)
-    return { src: memeMirrorUrl, caption: "pov: 외모정병 왔을 때의 나" };
-  return { src: memeScreamUrl, caption: "외모정병 온 친구에게 보내줘야 하는 짤" };
+/** 기록 썸네일용. 홈 히어로 밈(memeMirror)은 홈 맨 위에서만 쓴다. */
+function memeForScore(score: number): { src: string | null } {
+  if (score >= 85) return { src: memeShrekUrl };
+  if (score >= 50) return { src: null };
+  return { src: memeScreamUrl };
 }
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
@@ -2722,50 +2721,12 @@ export function App() {
         </div>
       ) : (
         <>
-          {/* L1 느좋력 + 문구 + 변화 */}
-          <div className="score-row">
-            <span className="score-num">
-              <CountUp target={display.score ?? 0} />
-            </span>
-            <span className="score-unit">점</span>
-            {scoreDelta != null && scoreDelta !== 0 && (
-              <span className="delta">
-                지난 기록보다 {scoreDelta > 0 ? "+" : ""}
-                {scoreDelta}점
-              </span>
-            )}
-            {resultCondition && <span className="delta">{resultCondition}</span>}
-          </div>
-          <p className="verdict">{verdictOf(display)}</p>
-          {forecastFor(display) && (
-            <section className="selfie-forecast" aria-label="셀카 예상">
-              <span className="selfie-forecast-label">지금 찍으면?</span>
-              <b>{forecastFor(display)?.headline}</b>
-              <p>{forecastFor(display)?.evidence}</p>
-              <p className="selfie-forecast-tip">
-                팁: {forecastFor(display)?.tip}
-              </p>
-            </section>
-          )}
-          <figure className="meme-result">
-            <img src={memeForScore(display.score ?? 0).src} alt="점수대별 반응 밈" />
-            <figcaption>{memeForScore(display.score ?? 0).caption}</figcaption>
-          </figure>
-          <p className="verdict-sub">
-            {display.scoreKind === "enhanced"
-              ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
-              : display.scoreKind === "legacy"
-                ? "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."
-                : "얼굴 조화와 피부 표현으로 본 기본 점수예요."}
-            {!viewingRecord &&
-            vision.phase === "VISION_READY" &&
-            display.localScore != null
-              ? ` (기본 ${display.localScore}점 → AI 맞춤 포함)`
-              : ""}
-          </p>
+          {/* 1. 사진 */}
           {displayImg && (
-            <div className="photo-box photo-box-small">
-              <img src={displayImg} alt="분석한 얼굴 사진" />
+            <div className="glass-card photo-card">
+              <div className="photo-box">
+                <img src={displayImg} alt="분석한 얼굴 사진" />
+              </div>
             </div>
           )}
           {!viewingRecord && session?.awaitingSaveConfirm && (
@@ -2808,6 +2769,46 @@ export function App() {
             </div>
           )}
 
+          {/* 2. 오늘 사진 찍으면? */}
+          {forecastFor(display) && (
+            <section className="selfie-forecast glass-card" aria-label="셀카 예상">
+              <span className="selfie-forecast-label">오늘 사진 찍으면?</span>
+              <b>{forecastFor(display)?.headline}</b>
+              <p>{forecastFor(display)?.evidence}</p>
+              <p className="selfie-forecast-tip">
+                팁: {forecastFor(display)?.tip}
+              </p>
+            </section>
+          )}
+
+          {/* 3. 점수 + 점수 자세히 보기 */}
+          <section className="glass-card score-card" aria-label="느좋력 점수">
+            <div className="score-row">
+              <span className="score-num">
+                <CountUp target={display.score ?? 0} />
+              </span>
+              <span className="score-unit">점</span>
+              {scoreDelta != null && scoreDelta !== 0 && (
+                <span className="delta">
+                  지난 기록보다 {scoreDelta > 0 ? "+" : ""}
+                  {scoreDelta}점
+                </span>
+              )}
+              {resultCondition && <span className="delta">{resultCondition}</span>}
+            </div>
+            <p className="verdict">{verdictOf(display)}</p>
+            {display.scoreKind !== "basic" && (
+              <p className="verdict-sub">
+                {display.scoreKind === "enhanced"
+                  ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
+                  : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
+                {!viewingRecord &&
+                vision.phase === "VISION_READY" &&
+                display.localScore != null
+                  ? ` (기본 ${display.localScore}점 → AI 맞춤 포함)`
+                  : ""}
+              </p>
+            )}
           {/* L2 오늘의 인상 */}
           {impressionSummary && (
             <div className="impression">
@@ -2827,104 +2828,6 @@ export function App() {
                     </li>
                   ))}
                 </ul>
-              )}
-            </div>
-          )}
-
-          {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
-          {!viewingRecord && session?.advice && (
-            <AdvisorPanel
-              localAdvice={session.advice}
-              vision={vision}
-              consent={visionConsent}
-              onOptInVision={optInVision}
-              onRetryVision={retryVision}
-              onCancelVision={cancelVision}
-              onRecapture={recaptureAfterFix}
-              stylingOnly={session.stylingOnly}
-              onFeedback={submitFeedback}
-              visionConfigured={visionConfigured}
-            />
-          )}
-          {viewingRecord && (
-            <p className="evidence" style={{ marginTop: 12 }}>
-              저장된 기록에는 사진이 없어 스타일링 추천은 만들 수 없어요.
-              새로 check하면 오늘 모습 기준 추천을 받을 수 있어요.
-            </p>
-          )}
-
-          {/* before / after */}
-          {!viewingRecord && stylingBefore && session?.stylingOnly && (
-            <div className="before-after">
-              <h4 className="advisor-h4">고치기 전후</h4>
-              <div className="ba-grid">
-                <figure>
-                  <img src={stylingBefore.imgUrl} alt="수정 전 사진" />
-                  <figcaption>
-                    전 {stylingBefore.score != null ? `${stylingBefore.score}점` : ""}
-                  </figcaption>
-                </figure>
-                <figure>
-                  <img src={session.imgUrl} alt="수정 후 사진" />
-                  <figcaption>
-                    후 {display.score != null ? `${display.score}점` : ""}
-                    {stylingBefore.score != null && display.score != null
-                      ? ` (${display.score - stylingBefore.score >= 0 ? "+" : ""}${display.score - stylingBefore.score}점)`
-                      : ""}
-                  </figcaption>
-                </figure>
-              </div>
-              <p className="evidence">
-                점수 차이는 조명·자세 차이의 영향도 받아요. 같은 자리, 같은
-                각도에서 찍을수록 비교가 정확해요.
-              </p>
-              {satisfaction ? (
-                <p className="status" role="status">
-                  {satisfaction}
-                </p>
-              ) : (
-                <div className="row" role="group" aria-label="수정 결과 만족도">
-                  {(
-                    [
-                      ["b", "후가 더 마음에 들어요"],
-                      ["tie", "비슷해요"],
-                      ["a", "전이 나아요"],
-                    ] as const
-                  ).map(([choice, label]) => (
-                    <button
-                      key={choice}
-                      className="btn btn-ghost btn-small"
-                      type="button"
-                      onClick={() => {
-                        setSatisfaction(
-                          "의견 고마워요. 이 비교는 기기 안에서만 유지돼요.",
-                        );
-                        if (
-                          Object.keys(stylingBefore.featureValues).length > 0 &&
-                          Object.keys(session.featureValues).length > 0
-                        ) {
-                          void api
-                            .savePreferencePair({
-                              consent: true,
-                              choice,
-                              featuresA: stylingBefore.featureValues,
-                              featuresB: session.featureValues,
-                              algorithmVersion: ALGORITHM_VERSION,
-                              featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-                            })
-                            .then(() =>
-                              setSatisfaction(
-                                "의견 고마워요. 파생 측정값과 선택만 저장했어요 (사진은 저장 안 해요).",
-                              ),
-                            )
-                            .catch(() => undefined);
-                        }
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
               )}
             </div>
           )}
@@ -3007,7 +2910,31 @@ export function App() {
                 })}
               </div>
             )}
-            <h4 className="advisor-h4">평소와 비교</h4>
+            <p className="evidence" style={{ marginTop: 8 }}>
+              {statusLabel(display)}
+              {!viewingRecord && session?.saved
+                ? " · 기록 저장 완료"
+                : !viewingRecord && session?.pendingSave
+                  ? " · 기록은 아직 저장 안 됨"
+                  : ""}
+              {display.qualityOk === false
+                ? " · 촬영 조건 때문에 개인 기준선에는 반영되지 않아요"
+                : ""}
+            </p>
+            <p className="exp-note">
+              아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나 타인의
+              호감을 보장하는 점수가 아니에요.
+              {neujohEngine !== "legacy"
+                ? ` 실험 엔진(${neujohEngine})이 설정돼 있지만, 활성 모델 점수가 없으면 기본 분석 점수를 그대로 써요.`
+                : ""}
+            </p>
+          </details>
+
+          </section>
+
+          {/* 4. 평소와 비교 */}
+          <section className="glass-card compare-card" aria-label="평소와 비교">
+            <h3 className="glass-card-title">평소와 비교</h3>
             {isNum(display.conditionScore) ? (
               <>
                 <p className="evidence">
@@ -3043,36 +2970,107 @@ export function App() {
                 {CONFIG.baseline.requiredDays}일).
               </p>
             )}
-            <p className="evidence" style={{ marginTop: 8 }}>
-              {statusLabel(display)}
-              {!viewingRecord && session?.saved
-                ? " · 기록 저장 완료"
-                : !viewingRecord && session?.pendingSave
-                  ? " · 기록은 아직 저장 안 됨"
-                  : ""}
-              {display.qualityOk === false
-                ? " · 촬영 조건 때문에 개인 기준선에는 반영되지 않아요"
-                : ""}
-            </p>
-            <p className="exp-note">
-              아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나 타인의
-              호감을 보장하는 점수가 아니에요.
-              {neujohEngine !== "legacy"
-                ? ` 실험 엔진(${neujohEngine})이 설정돼 있지만, 활성 모델 점수가 없으면 기본 분석 점수를 그대로 써요.`
-                : ""}
-            </p>
-          </details>
+          </section>
 
-          {/* L5 다시 체크 / 공유 / 기록 */}
+          {/* 5. 바로 바꿔볼 부분 TOP 3 */}
+          {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
+          {!viewingRecord && session?.advice && (
+            <AdvisorPanel
+              localAdvice={session.advice}
+              vision={vision}
+              consent={visionConsent}
+              onRetryVision={retryVision}
+              onCancelVision={cancelVision}
+              stylingOnly={session.stylingOnly}
+              onFeedback={submitFeedback}
+              visionConfigured={visionConfigured}
+            />
+          )}
+          {viewingRecord && (
+            <p className="evidence" style={{ marginTop: 12 }}>
+              저장된 기록에는 사진이 없어 스타일링 추천은 만들 수 없어요.
+              새로 check하면 오늘 모습 기준 추천을 받을 수 있어요.
+            </p>
+          )}
+
+          {/* before / after */}
+          {!viewingRecord && stylingBefore && session?.stylingOnly && (
+            <div className="before-after glass-card">
+              <h4 className="advisor-h4">고치기 전후</h4>
+              <div className="ba-grid">
+                <figure>
+                  <img src={stylingBefore.imgUrl} alt="수정 전 사진" />
+                  <figcaption>
+                    전 {stylingBefore.score != null ? `${stylingBefore.score}점` : ""}
+                  </figcaption>
+                </figure>
+                <figure>
+                  <img src={session.imgUrl} alt="수정 후 사진" />
+                  <figcaption>
+                    후 {display.score != null ? `${display.score}점` : ""}
+                    {stylingBefore.score != null && display.score != null
+                      ? ` (${display.score - stylingBefore.score >= 0 ? "+" : ""}${display.score - stylingBefore.score}점)`
+                      : ""}
+                  </figcaption>
+                </figure>
+              </div>
+              <p className="evidence">
+                점수 차이는 조명·자세 차이의 영향도 받아요. 같은 자리, 같은
+                각도에서 찍을수록 비교가 정확해요.
+              </p>
+              {satisfaction ? (
+                <p className="status" role="status">
+                  {satisfaction}
+                </p>
+              ) : (
+                <div className="row" role="group" aria-label="수정 결과 만족도">
+                  {(
+                    [
+                      ["b", "후가 더 마음에 들어요"],
+                      ["tie", "비슷해요"],
+                      ["a", "전이 나아요"],
+                    ] as const
+                  ).map(([choice, label]) => (
+                    <button
+                      key={choice}
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      onClick={() => {
+                        setSatisfaction(
+                          "의견 고마워요. 이 비교는 기기 안에서만 유지돼요.",
+                        );
+                        if (
+                          Object.keys(stylingBefore.featureValues).length > 0 &&
+                          Object.keys(session.featureValues).length > 0
+                        ) {
+                          void api
+                            .savePreferencePair({
+                              consent: true,
+                              choice,
+                              featuresA: stylingBefore.featureValues,
+                              featuresB: session.featureValues,
+                              algorithmVersion: ALGORITHM_VERSION,
+                              featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+                            })
+                            .then(() =>
+                              setSatisfaction(
+                                "의견 고마워요. 파생 측정값과 선택만 저장했어요 (사진은 저장 안 해요).",
+                              ),
+                            )
+                            .catch(() => undefined);
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 공유 / 기록 */}
           <div className="result-actions">
-            <button
-              className="btn btn-primary btn-small"
-              type="button"
-              disabled={busy || cameraOpening}
-              onClick={() => requireGender(() => void openCamera())}
-            >
-              다시 체크
-            </button>
             <button
               className="btn btn-ghost btn-small"
               type="button"
@@ -3164,6 +3162,18 @@ export function App() {
               </div>
             </div>
           )}
+          <button
+            className="btn btn-primary btn-recheck"
+            type="button"
+            disabled={busy || cameraOpening}
+            onClick={() =>
+              requireGender(() =>
+                viewingRecord ? void openCamera() : recaptureAfterFix(),
+              )
+            }
+          >
+            고치고 다시 체크
+          </button>
         </>
       )}
     </section>
@@ -3409,9 +3419,7 @@ export function App() {
   const homeSection = (
     <div className="screen">
       <header className="home-head">
-        <p className="logo" aria-label="외모체크">
-          외모체크
-        </p>
+        <p className="logo">외모정병러를 위한 외모체크 앱. 외출전, 셀카전 언제든</p>
         <h1 className="home-title">오늘 나 좀 느좋?</h1>
         <p className="home-sub">
           사진 한 장으로 오늘 인상과 바로 바꿀 스타일링을 확인해요.
@@ -3420,7 +3428,6 @@ export function App() {
 
       <figure className="meme-hero">
         <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
-        <figcaption>pov: 외모정병 왔을 때의 나 — 이제 숫자로 확인함</figcaption>
       </figure>
 
       {runtimeConfig?.staging ? (
@@ -3465,6 +3472,7 @@ export function App() {
       >
         {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
       </button>
+      <div className="photo-ai-row">
       <button
         className="btn btn-ghost btn-photo"
         type="button"
@@ -3476,6 +3484,9 @@ export function App() {
       >
         사진으로 check
       </button>
+        <div className="ai-box ai-box-compact">{aiToggle}</div>
+      </div>
+      {aiDetails}
 
       {cameraOpening && (
         <div className="notice" role="status">
@@ -3637,11 +3648,6 @@ export function App() {
       )}
 
       {!viewingRecord && resultSection}
-
-      <div className="ai-box">
-        {aiToggle}
-        {aiDetails}
-      </div>
 
       {todayDisplay?.score != null && !session && (
         <button
@@ -3806,7 +3812,11 @@ export function App() {
                       );
                     }}
                   >
-                    <img className="hist-thumb" src={memeForScore(c.score).src} alt="" aria-hidden="true" />
+                    {memeForScore(c.score).src ? (
+                      <img className="hist-thumb" src={memeForScore(c.score).src ?? undefined} alt="" aria-hidden="true" />
+                    ) : (
+                      <span className="hist-thumb hist-thumb-empty" aria-hidden="true" />
+                    )}
                     <span className="hist-date">
                       {dateLabel(c.dateKey)} {fmtTime(new Date(c.updatedAt))}
                       {c.scoreKind === "basic"
