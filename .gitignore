@@ -37,3 +37,7 @@ training/data/
 training/embeddings*.json
 model-artifact/
 *.npy
+
+# CLIP 모델/venv — 대용량, 커밋 금지
+training/models/
+training/.venv/

@@ -1,8 +1,8 @@
 // 학습형 느좋력 엔진 (neujoh-learned-1.0.0) — 순수 함수 모듈.
 //
 // 구조: Frozen Vision Encoder(CLIP ViT-B/32, 512d) embedding +
-// MediaPipe 저차원 feature 8 + validity mask 8 = 528d fusion 위에
-// Prototype / Linear pairwise head / 경량 MLP head를 비교한다.
+// 512d embedding 단독 입력 위에 Prototype / Linear / MLP head를 비교한다.
+// 하드코딩 외모 feature는 채점 입력에서 제외 (Advisor 용도로만 유지).
 // 채점에 유료 VLM 호출은 없다. VLM은 Advisor 전용이다.
 //
 // 이 모듈은 학습·추론·평가·calibration의 수학만 담당한다. 실제
@@ -28,7 +28,7 @@ export const LOCAL_FEATURE_KEYS = [
 ] as const;
 export type LocalFeatureKey = (typeof LOCAL_FEATURE_KEYS)[number];
 export const LOCAL_FEATURE_DIM = LOCAL_FEATURE_KEYS.length; // 8
-export const FUSION_DIM = ENCODER_DIM + LOCAL_FEATURE_DIM * 2; // 528
+export const FUSION_DIM = ENCODER_DIM; // 512 — embedding 단독 (구 528 fusion 폐기)
 
 export interface MeasuredFeature {
   value: number | null;
@@ -161,26 +161,8 @@ export function buildFusionVector(
       `embedding must be ${ENCODER_DIM}d finite, got ${embedding.length}`,
     );
   }
-  const emb = l2Normalize(embedding);
-  if (opts.embeddingOnly) {
-    return [...emb, ...new Array(LOCAL_FEATURE_DIM * 2).fill(0)];
-  }
-  const local: number[] = [];
-  const mask: number[] = [];
-  LOCAL_FEATURE_KEYS.forEach((key, j) => {
-    const f = features[key];
-    const usable =
-      f != null && f.valid && f.value != null && Number.isFinite(f.value);
-    if (usable) {
-      const z = (f.value! - (stats.mean[j] ?? 0)) / (stats.std[j] || 1);
-      local.push(Math.max(-5, Math.min(5, z)) * clamp01(f.reliability));
-      mask.push(1);
-    } else {
-      local.push(0);
-      mask.push(0);
-    }
-  });
-  const x = [...emb, ...local, ...mask];
+  void features; void stats; void opts;
+  const x = l2Normalize(embedding);
   if (!isFiniteVec(x)) throw new Error("fusion vector contains non-finite");
   return x;
 }

@@ -37,7 +37,7 @@ function synthEmbedding(rand: () => number, signal: number): number[] {
 }
 
 describe("learned engine fusion", () => {
-  test("528d fusion, 결측 mask, NaN 차단", () => {
+  test("512d embedding 단독, NaN 차단", () => {
     const rand = mulberry32(1);
     const stats = computeNormalization([[1, null, 2, 1, 0.1, 0.02, 0.5, 0.1]]);
     const x = buildFusionVector(
@@ -50,8 +50,7 @@ describe("learned engine fusion", () => {
     );
     expect(x.length).toBe(FUSION_DIM);
     expect(x.every(Number.isFinite)).toBe(true);
-    expect(x[ENCODER_DIM + 8]).toBe(1); // faceAspectRatio mask
-    expect(x[ENCODER_DIM + 8 + 4]).toBe(0); // redness mask
+    expect(FUSION_DIM).toBe(ENCODER_DIM); // local feature는 채점 입력 제외
     expect(() => buildFusionVector([1, 2], {}, stats)).toThrow();
     expect(() =>
       buildFusionVector(new Array(ENCODER_DIM).fill(NaN), {}, stats),
