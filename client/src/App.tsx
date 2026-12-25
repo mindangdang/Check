@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memeMirrorUrl, memeScreamUrl, memeShrekUrl } from "./assets/memes";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -204,6 +205,15 @@ function fromRecord(c: CheckRecord): DisplayResult {
     skinSubScores: c.skinSubScores,
     visionStatus: c.visionStatus,
   };
+}
+
+/** 점수대별 반응 짤 (무채색 UI, 색·웃음은 짤에서만) */
+function memeForScore(score: number): { src: string; caption: string } {
+  if (score >= 85)
+    return { src: memeShrekUrl, caption: "자신감 생겨서 셀카 찍으려는 나" };
+  if (score >= 50)
+    return { src: memeMirrorUrl, caption: "pov: 외모정병 왔을 때의 나" };
+  return { src: memeScreamUrl, caption: "외모정병 온 친구에게 보내줘야 하는 짤" };
 }
 
 function verdictFor(score: number): string {
@@ -2321,6 +2331,10 @@ export function App() {
             {resultCondition && <span className="delta">{resultCondition}</span>}
           </div>
           <p className="verdict">{verdictFor(display.score ?? 0)}</p>
+          <figure className="meme-result">
+            <img src={memeForScore(display.score ?? 0).src} alt="점수대별 반응 밈" />
+            <figcaption>{memeForScore(display.score ?? 0).caption}</figcaption>
+          </figure>
           <p className="verdict-sub">
             {display.scoreKind === "enhanced"
               ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
@@ -2824,6 +2838,11 @@ export function App() {
         </p>
       </header>
 
+      <figure className="meme-hero">
+        <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
+        <figcaption>pov: 외모정병 왔을 때의 나 — 이제 숫자로 확인함</figcaption>
+      </figure>
+
       {runtimeConfig?.staging ? (
         <p className="hint" role="note">
           테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시 사라질 수
@@ -3260,6 +3279,7 @@ export function App() {
           <div className="empty">저장된 기록을 불러오는 중이에요…</div>
         ) : checks.length === 0 ? (
           <div className="empty">
+            <img className="meme-empty" src={memeScreamUrl} alt="외모정병 짤" />
             <p>아직 기록이 없어요.</p>
             <button
               type="button"
@@ -3325,6 +3345,7 @@ export function App() {
                       );
                     }}
                   >
+                    <img className="hist-thumb" src={memeForScore(c.score).src} alt="" aria-hidden="true" />
                     <span className="hist-date">
                       {dateLabel(c.dateKey)} {fmtTime(new Date(c.updatedAt))}
                       {c.scoreKind === "basic"

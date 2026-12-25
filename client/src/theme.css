@@ -33,13 +33,13 @@
   --dim: #6f6a66;
   --line: #e7e2dc;
   --border: #e7e2dc;
-  --red: #e5322d;
-  --accent: #e5322d;
+  --red: #161414;
+  --accent: #161414;
   --on-accent: #ffffff;
-  --red-soft: #fdeceb;
-  --red-ink: #b91f1a;
-  --amber: #d97706;
-  --good: #b45309;
+  --red-soft: #f3f1ee;
+  --red-ink: #161414;
+  --amber: #161414;
+  --good: #161414;
   --shadow: 0 10px 30px rgba(22, 20, 20, 0.07);
   --radius: 20px;
   --space-surface: var(--surface);
@@ -60,13 +60,13 @@
     --dim: #a89f98;
     --line: #332f2c;
     --border: #332f2c;
-    --red: #ff5148;
-    --accent: #ff5148;
+    --red: #f5f2ef;
+    --accent: #f5f2ef;
     --on-accent: #ffffff;
-    --red-soft: #3a1d1b;
-    --red-ink: #ff8a83;
-    --amber: #f5a524;
-    --good: #f5a524;
+    --red-soft: #262322;
+    --red-ink: #f5f2ef;
+    --amber: #f5f2ef;
+    --good: #f5f2ef;
     --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   }
 }
@@ -268,8 +268,8 @@ h1.page-title {
   }
 }
 .btn-primary {
-  background: var(--red);
-  color: #fff;
+  background: var(--ink);
+  color: var(--bg);
 }
 .btn-primary:active {
   transform: scale(0.99);
@@ -2131,4 +2131,23 @@ svg {
   .result-actions .btn {
     flex: 1 1 40%;
   }
+}
+
+
+/* 짤 (무채색 UI, 색·웃음은 사진에서만) */
+.meme-hero, .meme-result { margin: 16px 0 4px; }
+.meme-hero img, .meme-result img {
+  width: 100%; display: block; border-radius: 16px;
+  aspect-ratio: 4 / 3; object-fit: cover; background: var(--surface2);
+}
+.meme-hero figcaption, .meme-result figcaption {
+  color: var(--sub); font-size: 13px; margin-top: 8px; font-weight: 600;
+}
+.meme-empty {
+  width: 100%; max-width: 320px; display: block; margin: 0 auto 12px;
+  border-radius: 16px; aspect-ratio: 4 / 3; object-fit: cover;
+}
+.hist-thumb {
+  width: 44px; height: 44px; border-radius: 10px; object-fit: cover;
+  flex: none; background: var(--surface2);
 }
