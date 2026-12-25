@@ -11,31 +11,50 @@ import {
 } from "../standalone/runtime-config";
 
 describe("runtime auth resolution", () => {
-  test("Supabase env가 있으면 staging 플래그보다 JWT가 우선한다", () => {
-    const auth = resolveRuntimeAuth({
+  test("Supabase env만 있으면 JWT, staging과 동시 설정은 거부한다 (SEC-02)", () => {
+    const jwt = {
       AUTH_JWKS_URL: "https://example.supabase.co/auth/v1/.well-known/jwks.json",
       AUTH_ISSUER: "https://example.supabase.co/auth/v1",
-      STAGING_MODE: "1",
-      VERCEL_ENV: "production",
-    });
+    };
+    const auth = resolveRuntimeAuth(jwt);
     expect(auth.mode).toBe("jwt");
     expect(auth.authConfig?.mode).toBe("jwt");
+    expect(
+      resolveRuntimeAuth({
+        ...jwt,
+        STAGING_MODE: "1",
+        STAGING_ACCESS_TOKEN: "test-staging-token-0123456789",
+        VERCEL_ENV: "preview",
+      }).mode,
+    ).toBe("unconfigured");
   });
 
   test("STAGING_MODE=1은 Preview에서만 staging으로 열린다", () => {
+    const token = { STAGING_ACCESS_TOKEN: "test-staging-token-0123456789" };
     expect(
-      resolveRuntimeAuth({ STAGING_MODE: "1", VERCEL_ENV: "preview" }).mode,
+      resolveRuntimeAuth({ STAGING_MODE: "1", ...token, VERCEL_ENV: "preview" })
+        .mode,
     ).toBe("staging");
     expect(
-      resolveRuntimeAuth({ STAGING_MODE: "1", VERCEL_ENV: "development" })
-        .stagingUserId,
+      resolveRuntimeAuth({
+        STAGING_MODE: "1",
+        ...token,
+        VERCEL_ENV: "development",
+      }).stagingUserId,
     ).toBe("staging-user");
-    expect(resolveRuntimeAuth({ STAGING_MODE: "1" }).mode).toBe("staging");
+    expect(resolveRuntimeAuth({ STAGING_MODE: "1", ...token }).mode).toBe(
+      "staging",
+    );
+    // 토큰 없으면 staging이 열리지 않는다 (SEC-01)
+    expect(
+      resolveRuntimeAuth({ STAGING_MODE: "1", VERCEL_ENV: "preview" }).mode,
+    ).toBe("unconfigured");
   });
 
   test("production 배포에서는 staging을 거부한다 (fail-closed)", () => {
     const auth = resolveRuntimeAuth({
       STAGING_MODE: "1",
+      STAGING_ACCESS_TOKEN: "test-staging-token-0123456789",
       VERCEL_ENV: "production",
     });
     expect(auth.mode).toBe("unconfigured");
@@ -51,9 +70,9 @@ describe("runtime auth resolution", () => {
 
   test("AUTH_MODE=dev는 로컬에서만, production NODE_ENV에서는 거부", () => {
     expect(resolveRuntimeAuth({ AUTH_MODE: "dev" }).mode).toBe("dev");
-    expect(() =>
-      resolveRuntimeAuth({ AUTH_MODE: "dev", NODE_ENV: "production" }),
-    ).toThrow();
+    expect(
+      resolveRuntimeAuth({ AUTH_MODE: "dev", NODE_ENV: "production" }).mode,
+    ).toBe("unconfigured");
   });
 });
 
