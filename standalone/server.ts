@@ -19,6 +19,13 @@ import {
   openUserDb,
 } from "./db";
 import { dbOptionsFromEnv } from "./db-shared";
+import {
+  openUsageStore,
+  unavailableUsageStore,
+  usageConfigForVision,
+  type UsageStore,
+} from "./usage";
+import { visionConfigFromEnv } from "./vision";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DATA_DIR = process.env.DATA_DIR ?? join(process.cwd(), "data");
@@ -27,10 +34,29 @@ const CLIENT_DIR = process.env.CLIENT_DIR ?? join(process.cwd(), "standalone", "
 const LOGIN_HTML = process.env.LOGIN_HTML ?? join(process.cwd(), "standalone", "public", "login.html");
 
 const dbOptions = dbOptionsFromEnv(process.env);
+// 영속 usage store: Vision 일일 상한·kill switch가 재시작 후에도 유지된다.
+// 열 수 없으면 fail-closed stub으로 Vision만 막고 로컬 분석은 계속 서빙한다.
+let usageStore: UsageStore;
+try {
+  usageStore = openUsageStore(
+    DATA_DIR,
+    usageConfigForVision(process.env, visionConfigFromEnv(process.env)),
+  );
+  usageStore.prune();
+} catch (e) {
+  console.error(
+    JSON.stringify({
+      event: "usage_store_unavailable",
+      message: e instanceof Error ? e.message : String(e),
+    }),
+  );
+  usageStore = unavailableUsageStore();
+}
 const app = createApp({
   env: process.env,
   openDb: (userId) => openUserDb(DATA_DIR, MIGRATIONS_DIR, userId, dbOptions),
   checkDbReady: () => checkDbReady(DATA_DIR, MIGRATIONS_DIR),
+  usageStore,
 });
 
 // 기동 거부 조건 (fail-closed): env 검증 실패 또는 기존 DB migration
@@ -157,6 +183,7 @@ for (const signal of ["SIGTERM", "SIGINT"] as const) {
   process.on(signal, () => {
     console.log(JSON.stringify({ event: "shutdown", signal }));
     server.stop(true);
+    usageStore.close();
     closeAllUserDbs();
     process.exit(0);
   });

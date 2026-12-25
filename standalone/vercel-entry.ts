@@ -9,13 +9,21 @@
 // 기록은 비영속이다 (staging 한계, docs/VERCEL-STAGING.md).
 // migration 파일은 함수 디렉터리에 함께 번들된다.
 
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app";
 import { checkDbReadyNode, openUserDbNode } from "./db-node";
 import { dbOptionsFromEnv } from "./db-shared";
+import {
+  unavailableUsageStore,
+  usageConfigForVision,
+  usageStoreFromNodeSqlite,
+  type UsageStore,
+} from "./usage";
+import { visionConfigFromEnv } from "./vision";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -39,10 +47,34 @@ const DATA_DIR =
 const MIGRATIONS_DIR = resolveMigrationsDir();
 
 const dbOptions = dbOptionsFromEnv(process.env);
+// 영속 usage store (node:sqlite). Vercel에서는 DATA_DIR이 /tmp라 인스턴스
+// 재시작 시 카운터가 사라지는 staging 한계가 있지만, kill switch env와
+// 인스턴스 내 일일 상한은 그대로 동작한다.
+let usageStore: UsageStore;
+try {
+  mkdirSync(DATA_DIR, { recursive: true });
+  const usageDb = new DatabaseSync(join(DATA_DIR, "usage.db"));
+  usageDb.exec(
+    "PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;",
+  );
+  usageStore = usageStoreFromNodeSqlite(
+    usageDb,
+    usageConfigForVision(process.env, visionConfigFromEnv(process.env)),
+  );
+} catch (e) {
+  console.error(
+    JSON.stringify({
+      event: "usage_store_unavailable",
+      message: e instanceof Error ? e.message : String(e),
+    }),
+  );
+  usageStore = unavailableUsageStore();
+}
 const app = createApp({
   env: process.env,
   openDb: (userId) => openUserDbNode(DATA_DIR, MIGRATIONS_DIR, userId, dbOptions),
   checkDbReady: () => checkDbReadyNode(DATA_DIR, MIGRATIONS_DIR),
+  usageStore,
 });
 if (app.envIssues.length > 0) {
   console.error(

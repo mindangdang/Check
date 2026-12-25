@@ -162,6 +162,15 @@ export function evaluationEnabled(
   return env.ENABLE_EVALUATION === "1";
 }
 
+/** 관리자 user id 목록 (Training Studio). 비어 있으면 production에서 관리자 액션 차단. */
+export function adminUserIds(
+  env: Record<string, string | undefined>,
+): Set<string> {
+  const raw = (env.ADMIN_USER_IDS ?? "").trim();
+  if (!raw) return new Set();
+  return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
 /** 가입 allowlist (쉼표 구분 user id/sub). 비어 있으면 제한 없음. */
 export function allowedUserIds(
   env: Record<string, string | undefined>,

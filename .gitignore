@@ -31,3 +31,9 @@ AGENTS.md
 
 .DS_Store
 *.tar.gz
+
+# 학습 데이터 / embedding cache / 모델 artifact — 공개 레포 커밋 금지
+training/data/
+training/embeddings*.json
+model-artifact/
+*.npy

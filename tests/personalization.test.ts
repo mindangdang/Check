@@ -627,6 +627,9 @@ describe("Vision StylingContext", () => {
           dailyLimit: 100,
           globalDailyLimit: 1000,
           totalTimeoutMs: 30_000,
+        engine: "legacy" as const,
+        monthlyCostLimitUsd: 0,
+        priceOverride: null,
         },
         `standalone-ctx-${Math.random()}`,
       );

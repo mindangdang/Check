@@ -2,6 +2,7 @@
 // Function(vercel-entry.ts)이 같은 액션 API를 노출한다.
 //
 //   POST /api/actions/:name   body { args }  ->  { result } | { error, code, requestId }
+//   POST /api/analytics       sanitize된 이벤트만 구조화 로그 (PII 금지)
 //   GET  /healthz             liveness (프로세스 생존만)
 //   GET  /readyz              readiness (인증·env·DB/migration 상태)
 //   GET  /config.js           공개 런타임 설정 (Supabase URL/anon key,
@@ -26,6 +27,7 @@ import {
   readBodyWithLimit,
 } from "./limits";
 import {
+  adminUserIds,
   allowedUserIds,
   evaluationEnabled,
   recordsArePersistent,
@@ -35,6 +37,12 @@ import {
   type RuntimeAuth,
 } from "./runtime-config";
 import { createInference, visionConfigFromEnv, type VisionConfig } from "./vision";
+import type { UsageStore } from "./usage";
+import {
+  resolveEngineMode,
+  type EngineMode,
+} from "../server/src/shared/learnedEngine";
+import { sanitizeAnalyticsEvent } from "../server/src/shared/production";
 import type { ActionDef, Ctx } from "./shims/space-sdk";
 import type { z } from "zod";
 
@@ -45,11 +53,19 @@ export interface AppDeps {
   openDb: (userId: string) => { db: any };
   /** readiness용 DB/migration probe. 없으면 env 검증까지만 본다. */
   checkDbReady?: () => boolean;
+  /**
+   * 영속 usage store (Vision 일일 상한·kill switch). 진입점이 런타임별
+   * SQLite(Bun/Node)로 열어 주입한다. 없으면 인메모리 캡만 동작한다.
+   */
+  usageStore?: UsageStore | null;
 }
 
 export interface App {
   auth: RuntimeAuth;
   visionConfig: VisionConfig;
+  /** NEUJOH_ENGINE으로 선택된 채점 엔진 (기본 legacy) */
+  neujohEngine: EngineMode;
+  usageStore: UsageStore | null;
   /** env 검증 문제 목록 (비어 있으면 정상) */
   envIssues: string[];
   /** 처리한 경로면 Response, 아니면 null (정적 서빙으로 fallthrough) */
@@ -67,6 +83,18 @@ export const EVALUATION_ACTIONS = new Set([
   "listExperimentConfigs",
   "deleteExperimentConfig",
   "listPreferencePairs",
+]);
+
+/** 관리자 전용 Training Studio 액션. scoreLearned는 일반 채점이라 제외. */
+export const TRAINING_ACTIONS = new Set([
+  "listTrainingSamples",
+  "registerTrainingSample",
+  "deleteTrainingSample",
+  "saveTrainingPair",
+  "listTrainingPairs",
+  "trainLearnedModel",
+  "listLearnedModels",
+  "activateLearnedModel",
 ]);
 
 const ERROR_STATUS: Record<string, number> = {
@@ -123,6 +151,12 @@ export function createApp(deps: AppDeps): App {
   const auth = resolveRuntimeAuth(env);
   const envIssues = validateRuntimeEnv(env, auth);
   const visionConfig = visionConfigFromEnv(env);
+  // 채점 엔진 선택: 기본 legacy. learned/prototype이어도 활성 모델이
+  // 없으면 scoreLearned가 score null을 반환해 legacy 점수를 그대로 쓴다
+  // (가짜 점수 금지). config.js로 클라이언트에도 노출한다.
+  const neujohEngine = resolveEngineMode(env.NEUJOH_ENGINE);
+  const usageStore = deps.usageStore ?? null;
+  const analyticsEnabled = env.ANALYTICS_ENABLED !== "0";
   const corsOrigins = (env.CORS_ORIGINS ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -130,6 +164,7 @@ export function createApp(deps: AppDeps): App {
   const persistent = recordsArePersistent(env);
   const allowlist = allowedUserIds(env);
   const evalEnabled = evaluationEnabled(env);
+  const admins = adminUserIds(env);
 
   // 버킷별 rate limiter (사용자/IP 분리). Vision은 더 엄격하다.
   const userLimiters = new Map<string, SlidingWindowLimiter>();
@@ -270,6 +305,17 @@ export function createApp(deps: AppDeps): App {
     if (!userId) {
       return errorJson(req, requestId, 401, "UNAUTHORIZED", "로그인이 필요해요.");
     }
+    if (TRAINING_ACTIONS.has(name)) {
+      // 관리자 게이트: production에서는 ADMIN_USER_IDS에 있는 사용자만.
+      // staging(토큰 보유=관리자)·dev 로컬은 허용한다.
+      const isAdmin =
+        auth.mode === "staging" ||
+        auth.mode === "dev" ||
+        admins.has(userId);
+      if (!isAdmin) {
+        return errorJson(req, requestId, 403, "FORBIDDEN", "관리자 전용 기능이에요.");
+      }
+    }
     if (allowlist && !allowlist.has(userId)) {
       logEvent({ event: "action_rejected_allowlist", action: name, requestId });
       return errorJson(req, requestId, 403, "FORBIDDEN", "아직 초대된 사용자만 이용할 수 있어요.");
@@ -332,7 +378,8 @@ export function createApp(deps: AppDeps): App {
       viewer: { isOwner: true, museId: userId },
       db: () => db as never,
       invalidateQueries: () => {},
-      inference: createInference(visionConfig, userId),
+      inference: createInference(visionConfig, userId, usageStore),
+      neujohEngine,
     };
     try {
       const result = await action.handler(ctx, parsedArgs.data);
@@ -381,6 +428,72 @@ export function createApp(deps: AppDeps): App {
     }
   }
 
+  /**
+   * Analytics sink (최소 구현): sanitizeAnalyticsEvent allowlist를 통과한
+   * 이벤트만 구조화 로그로 남긴다. PII·자유 텍스트·사용자 id·IP는 어떤
+   * 경로로도 로그에 들어가지 않는다. 게스트 이벤트를 받기 위해 인증은
+   * 요구하지 않되, IP rate limit·본문 상한·origin 검사는 액션과 같다.
+   * ANALYTICS_ENABLED=0이면 수집 없이 202로 응답한다.
+   */
+  async function handleAnalytics(
+    req: Request,
+    requestId: string,
+  ): Promise<Response> {
+    if (!analyticsEnabled) {
+      return json({ accepted: false }, 202, req, requestId);
+    }
+    const contentType = req.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().startsWith("application/json")) {
+      return errorJson(req, requestId, 415, "UNSUPPORTED_MEDIA_TYPE", "application/json 요청만 허용돼요.");
+    }
+    const origin = req.headers.get("origin");
+    if (origin) {
+      const selfOrigin = new URL(req.url).origin;
+      if (origin !== selfOrigin && !corsOrigins.includes(origin)) {
+        return errorJson(req, requestId, 403, "FORBIDDEN_ORIGIN", "허용되지 않은 origin이에요.");
+      }
+    }
+    const ip = clientIp(req, env);
+    const ipResult = limiter(ipLimiters, "analytics", 60).check(ip);
+    if (!ipResult.allowed) {
+      return errorJson(req, requestId, 429, "RATE_LIMITED", "요청이 많아요. 잠시 후 다시 시도해주세요.", {
+        "retry-after": String(ipResult.retryAfterSeconds),
+      });
+    }
+    const rawBody = await readBodyWithLimit(req, 16 * 1024);
+    if (rawBody === null) {
+      return errorJson(req, requestId, 413, "PAYLOAD_TOO_LARGE", "요청 본문이 너무 커요.");
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return errorJson(req, requestId, 400, "INVALID_JSON", "요청 형식이 올바르지 않아요.");
+    }
+    const inputs =
+      body !== null &&
+      typeof body === "object" &&
+      Array.isArray((body as { events?: unknown }).events)
+        ? ((body as { events: unknown[] }).events.slice(0, 20))
+        : [body];
+    let accepted = 0;
+    for (const input of inputs) {
+      const sanitized = sanitizeAnalyticsEvent(input);
+      if (!sanitized) continue;
+      accepted += 1;
+      logEvent({
+        event: "analytics",
+        analyticsEvent: sanitized.event,
+        occurredAtMinute: sanitized.occurredAtMinute,
+        props: sanitized.props,
+      });
+    }
+    if (accepted === 0) {
+      return errorJson(req, requestId, 400, "INVALID_EVENT", "허용되지 않은 이벤트예요.");
+    }
+    return json({ accepted: true, count: accepted }, 202, req, requestId);
+  }
+
   async function handle(req: Request): Promise<Response | null> {
     const url = new URL(req.url);
     const requestId = newRequestId(req);
@@ -403,7 +516,11 @@ export function createApp(deps: AppDeps): App {
           authMode: auth.mode,
           staging: auth.mode === "staging",
           persistentRecords: persistent,
-          visionConfigured: visionConfig.apiKey !== null,
+          visionConfigured: visionConfig.apiKey !== null && !visionConfig.usageKillSwitch,
+          visionEngine: visionConfig.engine,
+          neujohEngine,
+          usageKillSwitch: visionConfig.usageKillSwitch,
+          analyticsEnabled,
           evaluationEnabled: evalEnabled,
           dbReady,
           ...(envIssues.length > 0 ? { issues: envIssues } : {}),
@@ -421,7 +538,10 @@ export function createApp(deps: AppDeps): App {
         staging: auth.mode === "staging",
         persistentRecords: persistent,
         evaluationEnabled: evalEnabled,
-        visionConfigured: visionConfig.apiKey !== null,
+        visionConfigured: visionConfig.apiKey !== null && !visionConfig.usageKillSwitch,
+        visionEngine: visionConfig.engine,
+        neujohEngine,
+        analyticsEnabled,
         apiBaseUrl: "",
       };
       return new Response(
@@ -436,6 +556,9 @@ export function createApp(deps: AppDeps): App {
         },
       );
     }
+    if (url.pathname === "/api/analytics" && req.method === "POST") {
+      return handleAnalytics(req, requestId);
+    }
     const actionMatch = url.pathname.match(/^\/api\/actions\/([A-Za-z0-9_]+)$/);
     if (actionMatch && req.method === "POST") {
       return handleAction(req, actionMatch[1]!, requestId);
@@ -446,5 +569,5 @@ export function createApp(deps: AppDeps): App {
     return null;
   }
 
-  return { auth, visionConfig, envIssues, handle };
+  return { auth, visionConfig, neujohEngine, usageStore, envIssues, handle };
 }

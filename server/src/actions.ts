@@ -65,6 +65,14 @@ import {
   type VisionRubric,
 } from "./shared/vision";
 import {
+  VLM_ALGORITHM_VERSION,
+  VLM_PROMPT_VERSION,
+  VLM_RUBRIC_VERSION,
+  buildVlmPrompt,
+  computeVlmScore,
+  normalizeVisionEvaluation,
+} from "./shared/vlmEngine";
+import {
   CAPTURE_CONFIG_VERSION,
   baselineEligibleFeatures,
   evaluateCaptureGate,
@@ -88,6 +96,105 @@ import {
   type ExperimentPair,
   type ExperimentType,
 } from "./shared/evaluation";
+import {
+  ENCODER_DIM as LEARNED_ENCODER_DIM,
+  ENCODER_ID as LEARNED_ENCODER_ID,
+  FEATURE_SCHEMA_VERSION as LEARNED_FEATURE_SCHEMA_VERSION,
+  LEARNED_ENGINE_VERSION,
+  LOCAL_FEATURE_KEYS as LEARNED_LOCAL_FEATURE_KEYS,
+  PREPROCESSING_VERSION as LEARNED_PREPROCESSING_VERSION,
+  buildFusionVector,
+  buildPrototype,
+  computeNormalization as computeLearnedNormalization,
+  fitSigmoidCalibration,
+  headRawScore,
+  pairwiseAccuracy as learnedPairwiseAccuracy,
+  prototypeRawScore,
+  scoreWithArtifact,
+  sealArtifact,
+  suggestPairs as suggestLearnedPairs,
+  trainLinearHead,
+  trainMlpHead,
+  verifyArtifact,
+  type MeasuredFeature as MeasuredFeatureLike,
+  type ModelArtifact as LearnedModelArtifact,
+} from "./shared/learnedEngine";
+
+
+// ---- 학습형 엔진 헬퍼 ----
+function safeJsonArray(raw: string): string[] {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function safeJsonNumberArray(raw: string | null): number[] | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) && v.every((x) => typeof x === "number" && Number.isFinite(x))
+      ? (v as number[])
+      : null;
+  } catch {
+    return null;
+  }
+}
+function safeJsonRecord(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return v != null && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+function safeParseArtifact(raw: string): LearnedModelArtifact | null {
+  try {
+    return JSON.parse(raw) as LearnedModelArtifact;
+  } catch {
+    return null;
+  }
+}
+async function activeLearnedArtifact(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db: any,
+): Promise<LearnedModelArtifact | null> {
+  const [row] = await db
+    .select()
+    .from(schema.learnedModels)
+    .where(eq(schema.learnedModels.active, 1));
+  if (!row) return null;
+  const artifact = safeParseArtifact(row.artifact);
+  return artifact && verifyArtifact(artifact) ? artifact : null;
+}
+function learnedManifest(
+  modelVersion: string,
+  headArchitecture: "prototype" | "linear" | "mlp",
+  embeddingOnly: boolean,
+  accuracy: number | null,
+): LearnedModelArtifact["manifest"] {
+  return {
+    modelVersion,
+    encoderId: LEARNED_ENCODER_ID,
+    encoderRevision: "unverified-local",
+    encoderChecksum: "unverified-local",
+    featureSchemaVersion: LEARNED_FEATURE_SCHEMA_VERSION,
+    preprocessingVersion: LEARNED_PREPROCESSING_VERSION,
+    headArchitecture,
+    embeddingOnly,
+    datasetVersion: `training-samples-${new Date().toISOString().slice(0, 10)}`,
+    calibrationVersion: "calibration-fit-1.0.0",
+    trainConfig: null,
+    evaluation: { pairwiseAccuracyTrain: accuracy },
+    createdAt: new Date().toISOString(),
+    // 실제 학습 데이터 품질 검증 전에는 활성화 준비 상태로 표시하지 않는다.
+    status: "MODEL_TRAINED",
+  };
+}
 
 const categoryScores = z.object({
   puffiness: z.number().min(0).max(100).nullable(),
@@ -3205,6 +3312,206 @@ export const Actions = {
     },
   }),
 
+
+  analyzeStyleVisionLite: defineAction({
+    description:
+      "경량 VLM 단일 호출 엔진(neujoh-vlm-1.0.0, feature flag). 이미지 1장으로 카테고리 rubric 평가와 스타일링 추천을 한 번에 받아 서버가 점수를 계산한다. 기존 기록의 대표 점수는 덮어쓰지 않고 snapshot.vlm에 버전과 함께 보관한다. 촬영 전 명시적 동의 필수, 사진은 저장하지 않는다.",
+    request: z
+      .object({
+        consent: z.literal(true),
+        measurementId: z.string().min(8).max(80),
+        image: z.object({
+          dataBase64: z.string().min(100).max(2_000_000),
+          mimeType: z.string(),
+        }),
+        gender: z.enum(["male", "female"]),
+        occasion: z.string().max(40).nullable().optional(),
+        desiredStyle: z.string().max(60).nullable().optional(),
+        stylingContext: stylingContextSchema.nullable().optional(),
+      })
+      .strict(),
+    response: z.object({
+      algorithmVersion: z.string(),
+      promptVersion: z.string(),
+      rubricVersion: z.string(),
+      assessable: z.boolean(),
+      complete: z.boolean(),
+      /** 완전한 VLM 느좋력 (4영역 모두 평가 시에만) */
+      score: z.number().nullable(),
+      /** 부분 평가 참고값 — 완전한 점수와 구분 표시 */
+      partialScore: z.number().nullable(),
+      categoryScores: z.object({
+        harmony: z.number().nullable(),
+        skin: z.number().nullable(),
+        styling: z.number().nullable(),
+        vibe: z.number().nullable(),
+      }),
+      strongestPoint: z.string(),
+      improvementPoint: z.string().nullable(),
+      recommendations: z.array(
+        z.object({
+          category: z.string(),
+          observation: z.string(),
+          action: z.string(),
+          reason: z.string(),
+          estimatedSeconds: z.number().nullable(),
+          colorHex: z.string().optional(),
+        }),
+      ),
+      limitations: z.array(z.string()),
+      persisted: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png") {
+        fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
+      }
+      const claimKey = `${ctx.viewer?.museId ?? ""}:vlm:${args.measurementId}`;
+      const claimedAt = visionInFlight.get(claimKey);
+      if (claimedAt && Date.now() - claimedAt < VISION_CLAIM_STALE_MS) {
+        fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
+      }
+      visionInFlight.set(claimKey, Date.now());
+      try {
+        const db = ctx.db<typeof schema>();
+        const storedProfile = await loadStylingProfile(ctx);
+        // 멱등성: 같은 measurementId의 완료된 VLM 결과가 있으면 재호출하지 않는다.
+        const [prior] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        const priorSnap = prior
+          ? parseJsonField<Record<string, unknown> | null>(prior.snapshot, null).value
+          : null;
+        const priorVlm =
+          priorSnap && typeof priorSnap.vlm === "object" && priorSnap.vlm
+            ? (priorSnap.vlm as Record<string, unknown>)
+            : null;
+        if (priorVlm && priorVlm.status === "ready" && priorVlm.result) {
+          return priorVlm.result as {
+            algorithmVersion: string; promptVersion: string; rubricVersion: string;
+            assessable: boolean; complete: boolean; score: number | null;
+            partialScore: number | null;
+            categoryScores: { harmony: number | null; skin: number | null; styling: number | null; vibe: number | null };
+            strongestPoint: string; improvementPoint: string | null;
+            recommendations: { category: string; observation: string; action: string; reason: string; estimatedSeconds: number | null; colorHex?: string }[];
+            limitations: string[]; persisted: boolean;
+          };
+        }
+        if (priorVlm && priorVlm.status === "cancelled") {
+          fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+        }
+        const resolved = resolveStylingContext(storedProfile, args.stylingContext, {
+          occasion: args.occasion ?? null,
+          desiredStyle: args.desiredStyle ?? null,
+          makeup: null,
+        });
+        const { system, prompt } = buildVlmPrompt({
+          gender: args.gender,
+          preferredCategories: resolved.context.preferredCategories,
+          excludedCategories: resolved.context.excludedCategories,
+          occasion: resolved.context.occasion ?? args.occasion ?? null,
+          desiredVibe: resolved.context.desiredVibe ?? args.desiredStyle ?? null,
+          makeupPreference: resolved.context.makeupPreference ?? null,
+        });
+        const scoreSchema = z.number().min(0).max(10).nullable();
+        const outputSchema = z.object({
+          assessable: z.boolean(),
+          scores: z.object({
+            harmony: scoreSchema,
+            skin: scoreSchema,
+            styling: scoreSchema,
+            vibe: scoreSchema,
+          }),
+          observations: z.object({
+            strongestPoint: z.string().max(300),
+            improvementPoint: z.string().max(300).nullable(),
+          }),
+          recommendations: z
+            .array(
+              z.object({
+                category: z.string().max(40),
+                observation: z.string().max(300),
+                action: z.string().max(300),
+                reason: z.string().max(300),
+                estimatedSeconds: z.number().min(0).max(3600).nullable(),
+                colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+              }),
+            )
+            .max(3),
+          limitations: z.array(z.string().max(300)).max(4),
+        });
+        const raw = await ctx.inference.complete(prompt, {
+          schema: outputSchema,
+          system,
+          images: [
+            {
+              dataBase64: args.image.dataBase64,
+              mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+              caption: "현재 모습 (얼굴·헤어·상의 포함)",
+            },
+          ],
+          timeout_secs: 30,
+        });
+        const evaluation = normalizeVisionEvaluation(raw);
+        if (!evaluation) fail("VISION_FAILED", "AI 맞춤 분석 결과를 해석하지 못했어요.");
+        const scored = computeVlmScore(evaluation);
+        const result = {
+          algorithmVersion: VLM_ALGORITHM_VERSION,
+          promptVersion: VLM_PROMPT_VERSION,
+          rubricVersion: VLM_RUBRIC_VERSION,
+          assessable: evaluation.assessable,
+          complete: scored.complete,
+          score: scored.score,
+          partialScore: scored.partialScore,
+          categoryScores: scored.categoryScores,
+          strongestPoint: evaluation.observations.strongestPoint,
+          improvementPoint: evaluation.observations.improvementPoint,
+          recommendations: evaluation.recommendations,
+          limitations: evaluation.limitations,
+          persisted: false,
+        };
+        // 저장된 기록이 있으면 snapshot.vlm에만 보관한다. 대표 점수와
+        // 기준선은 건드리지 않는다 (버전 간 점수 혼합 방지, rollback 가능).
+        if (prior && priorSnap) {
+          const nextSnap = {
+            ...priorSnap,
+            vlm: {
+              status: "ready",
+              algorithmVersion: VLM_ALGORITHM_VERSION,
+              promptVersion: VLM_PROMPT_VERSION,
+              rubricVersion: VLM_RUBRIC_VERSION,
+              evaluation,
+              result: { ...result, persisted: true },
+              completedAt: Date.now(),
+            },
+          };
+          const updated = await db
+            .update(schema.checks)
+            .set({
+              snapshot: JSON.stringify(nextSnap),
+              revision: sql`${schema.checks.revision} + 1`,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(schema.checks.id, prior.id),
+                eq(schema.checks.revision, prior.revision),
+              ),
+            )
+            .returning();
+          if (updated.length) {
+            result.persisted = true;
+            ctx.invalidateQueries();
+          }
+        }
+        return result;
+      } finally {
+        visionInFlight.delete(claimKey);
+      }
+    },
+  }),
+
   cancelVisionAnalysis: defineAction({
     description:
       "Vision 분석 동의를 철회한다. 아직 완료되지 않은 분석은 기록에 적용되지 않도록 cancelled 상태로 표시한다.",
@@ -3327,6 +3634,486 @@ export const Actions = {
           alarmEnabled: row?.alarmEnabled ?? args.alarmEnabled,
           alarmSlot: row?.alarmSlot ?? args.alarmSlot,
         },
+      };
+    },
+  }),
+  // ---- 학습형 엔진 관리자 (Training Studio) ----
+  // 서버측 관리자 게이트는 standalone/app.ts의 TRAINING_ACTIONS가 담당한다
+  // (ADMIN_USER_IDS 또는 staging/dev). 여기서는 owner 검증 + 입력 검증.
+  // 원본 이미지는 받지 않는다: imageRef 참조 + embedding 파생 벡터만.
+
+  listTrainingSamples: defineAction({
+    description: "관리자 학습 샘플 목록 (embedding 제외 요약).",
+    request: z.object({}).strict(),
+    response: z.object({
+      samples: z.array(
+        z.object({
+          id: z.string(),
+          imageRef: z.string(),
+          subjectGroupId: z.string(),
+          gender: z.enum(["male", "female"]),
+          aestheticTier: z.string(),
+          styleTags: z.array(z.string()),
+          sourceType: z.string(),
+          usagePermission: z.string(),
+          hasEmbedding: z.boolean(),
+          createdAt: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.trainingSamples)
+        .orderBy(asc(schema.trainingSamples.createdAt));
+      return {
+        samples: rows.map((r) => ({
+          id: r.id,
+          imageRef: r.imageRef,
+          subjectGroupId: r.subjectGroupId,
+          gender: r.gender,
+          aestheticTier: r.aestheticTier,
+          styleTags: safeJsonArray(r.styleTags),
+          sourceType: r.sourceType,
+          usagePermission: r.usagePermission,
+          hasEmbedding: r.embedding != null,
+          createdAt: r.createdAt,
+        })),
+      };
+    },
+  }),
+
+  registerTrainingSample: defineAction({
+    description:
+      "학습 샘플 등록. 학습 이용 권한이 확보된 사진만 허용하며 권한 근거를 필수로 기록한다.",
+    request: z
+      .object({
+        id: z.string().trim().min(1).max(120),
+        imageRef: z.string().trim().min(1).max(500),
+        subjectGroupId: z.string().trim().min(1).max(120),
+        gender: z.enum(["male", "female"]),
+        aestheticTier: z.enum([
+          "exceptional",
+          "high",
+          "ordinary",
+          "needs_styling",
+          "unlabeled",
+        ]),
+        styleTags: z.array(z.string().trim().min(1).max(40)).max(20),
+        sourceType: z.string().trim().min(1).max(80),
+        usagePermission: z.string().trim().min(1).max(300),
+        embedding: z
+          .array(z.number().finite())
+          .length(LEARNED_ENCODER_DIM)
+          .nullable(),
+        localFeatures: z
+          .record(z.string().max(40), z.number().finite().nullable())
+          .nullable(),
+      })
+      .strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.trainingSamples)
+        .values({
+          id: args.id,
+          imageRef: args.imageRef,
+          subjectGroupId: args.subjectGroupId,
+          gender: args.gender,
+          aestheticTier: args.aestheticTier,
+          styleTags: JSON.stringify(args.styleTags),
+          sourceType: args.sourceType,
+          usagePermission: args.usagePermission,
+          embedding: args.embedding ? JSON.stringify(args.embedding) : null,
+          localFeatures: args.localFeatures
+            ? JSON.stringify(args.localFeatures)
+            : null,
+          embeddingVersion: args.embedding ? LEARNED_ENCODER_ID : null,
+          featureVersion: args.localFeatures
+            ? LEARNED_FEATURE_SCHEMA_VERSION
+            : null,
+          createdAt: Date.now(),
+        })
+        .onConflictDoUpdate({
+          target: schema.trainingSamples.id,
+          set: {
+            imageRef: args.imageRef,
+            subjectGroupId: args.subjectGroupId,
+            gender: args.gender,
+            aestheticTier: args.aestheticTier,
+            styleTags: JSON.stringify(args.styleTags),
+            sourceType: args.sourceType,
+            usagePermission: args.usagePermission,
+            embedding: args.embedding ? JSON.stringify(args.embedding) : null,
+            localFeatures: args.localFeatures
+              ? JSON.stringify(args.localFeatures)
+              : null,
+          },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteTrainingSample: defineAction({
+    description: "학습 샘플과 관련 pairwise 라벨 삭제.",
+    request: z.object({ id: z.string().min(1).max(120) }).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.trainingPairs)
+        .where(eq(schema.trainingPairs.sampleAId, args.id));
+      await db
+        .delete(schema.trainingPairs)
+        .where(eq(schema.trainingPairs.sampleBId, args.id));
+      await db
+        .delete(schema.trainingSamples)
+        .where(eq(schema.trainingSamples.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveTrainingPair: defineAction({
+    description: "관리자 pairwise 라벨 저장 (1=A, 0.5=비슷, 0=B).",
+    request: z
+      .object({
+        sampleAId: z.string().min(1).max(120),
+        sampleBId: z.string().min(1).max(120),
+        label: z.union([z.literal(0), z.literal(0.5), z.literal(1)]),
+      })
+      .strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      if (args.sampleAId === args.sampleBId)
+        throw new Error("INVALID_INPUT: 같은 샘플끼리는 비교할 수 없어요.");
+      const db = ctx.db<typeof schema>();
+      await db.insert(schema.trainingPairs).values({
+        sampleAId: args.sampleAId,
+        sampleBId: args.sampleBId,
+        label: args.label,
+        createdAt: Date.now(),
+      });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listTrainingPairs: defineAction({
+    description: "pairwise 라벨 목록과 active learning 제안 쌍.",
+    request: z.object({}).strict(),
+    response: z.object({
+      pairs: z.array(
+        z.object({
+          sampleAId: z.string(),
+          sampleBId: z.string(),
+          label: z.number(),
+        }),
+      ),
+      suggested: z.array(
+        z.object({ aId: z.string(), bId: z.string(), gap: z.number() }),
+      ),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const pairs = await db.select().from(schema.trainingPairs);
+      const samples = await db.select().from(schema.trainingSamples);
+      const active = await activeLearnedArtifact(db);
+      const scored = samples
+        .filter((s) => s.embedding != null)
+        .map((s) => {
+          const emb = safeJsonNumberArray(s.embedding);
+          const z = active && emb
+            ? (scoreWithArtifact(active, emb, {}, s.gender)?.z ?? 0)
+            : 0;
+          return { id: s.id, z };
+        });
+      const existing = new Set(
+        pairs.map((p) => `${p.sampleAId}|${p.sampleBId}`),
+      );
+      return {
+        pairs: pairs.map((p) => ({
+          sampleAId: p.sampleAId,
+          sampleBId: p.sampleBId,
+          label: p.label,
+        })),
+        suggested: suggestLearnedPairs(scored, existing, 20),
+      };
+    },
+  }),
+
+  trainLearnedModel: defineAction({
+    description:
+      "등록된 embedding+라벨로 prototype/linear/mlp 학습해 artifact를 registry에 저장한다. 활성화는 별도 액션.",
+    request: z
+      .object({
+        architecture: z.enum(["prototype", "linear", "mlp"]),
+        embeddingOnly: z.boolean(),
+      })
+      .strict(),
+    response: z.object({
+      modelVersion: z.string(),
+      status: z.string(),
+      sampleCount: z.number(),
+      pairCount: z.number(),
+      pairwiseAccuracy: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const samples = (await db.select().from(schema.trainingSamples)).filter(
+        (s) => s.embedding != null,
+      );
+      const pairs = await db.select().from(schema.trainingPairs);
+      const byId = new Map(samples.map((s) => [s.id, s]));
+      const embOf = (id: string) =>
+        safeJsonNumberArray(byId.get(id)?.embedding ?? null);
+      const featureRows = samples.map((s) =>
+        LEARNED_LOCAL_FEATURE_KEYS.map((k) => {
+          const lf = safeJsonRecord(s.localFeatures);
+          const v = lf?.[k];
+          return typeof v === "number" && Number.isFinite(v) ? v : null;
+        }),
+      );
+      const normalization = computeLearnedNormalization(featureRows);
+      const fusionOf = (s: (typeof samples)[number]) => {
+        const lf = safeJsonRecord(s.localFeatures) ?? {};
+        const features: Record<string, MeasuredFeatureLike> = {};
+        for (const k of LEARNED_LOCAL_FEATURE_KEYS) {
+          const v = lf[k];
+          features[k] = {
+            value: typeof v === "number" && Number.isFinite(v) ? v : null,
+            reliability: 1,
+            valid: typeof v === "number" && Number.isFinite(v),
+            reasons: [],
+          };
+        }
+        return buildFusionVector(
+          embOf(s.id)!,
+          features as never,
+          normalization,
+          { embeddingOnly: args.embeddingOnly },
+        );
+      };
+
+      const modelVersion = `${LEARNED_ENGINE_VERSION}-${args.architecture}-${Date.now()}`;
+      let artifact: LearnedModelArtifact;
+      let accuracy: number | null = null;
+      const calibrationRows: { z: number; tier: never }[] = [];
+
+      if (args.architecture === "prototype") {
+        const prototype = buildPrototype(
+          samples.map((s) => ({
+            gender: s.gender,
+            tier: s.aestheticTier,
+            embedding: embOf(s.id)!,
+          })),
+        );
+        for (const s of samples) {
+          const z = prototypeRawScore(prototype, embOf(s.id)!, s.gender);
+          if (z != null)
+            calibrationRows.push({ z, tier: s.aestheticTier as never });
+        }
+        const calibration = fitSigmoidCalibration(calibrationRows);
+        accuracy = learnedPairwiseAccuracy(
+          pairs.flatMap((p) => {
+            const a = byId.get(p.sampleAId);
+            const b = byId.get(p.sampleBId);
+            if (!a || !b) return [];
+            const zA = prototypeRawScore(prototype, embOf(a.id)!, a.gender);
+            const zB = prototypeRawScore(prototype, embOf(b.id)!, b.gender);
+            return zA == null || zB == null
+              ? []
+              : [{ zA, zB, label: p.label }];
+          }),
+        );
+        artifact = sealArtifact({
+          manifest: learnedManifest(modelVersion, "prototype", args.embeddingOnly, accuracy),
+          prototype,
+          calibration,
+          normalization,
+        });
+      } else {
+        const pairExamples = pairs.flatMap((p) => {
+          const a = byId.get(p.sampleAId);
+          const b = byId.get(p.sampleBId);
+          if (!a || !b) return [];
+          return [{ xA: fusionOf(a), xB: fusionOf(b), label: p.label }];
+        });
+        const anchors = samples.map((s) => ({
+          x: fusionOf(s),
+          tier: s.aestheticTier as never,
+        }));
+        const preCalibration = fitSigmoidCalibration([]);
+        const trained =
+          args.architecture === "linear"
+            ? trainLinearHead(pairExamples, anchors, preCalibration)
+            : trainMlpHead(pairExamples);
+        for (const s of samples)
+          calibrationRows.push({
+            z: headRawScore(trained.head, fusionOf(s)),
+            tier: s.aestheticTier as never,
+          });
+        const calibration = fitSigmoidCalibration(calibrationRows);
+        accuracy = learnedPairwiseAccuracy(
+          pairExamples.map((p) => ({
+            zA: headRawScore(trained.head, p.xA),
+            zB: headRawScore(trained.head, p.xB),
+            label: p.label,
+          })),
+        );
+        artifact = sealArtifact({
+          manifest: learnedManifest(modelVersion, args.architecture, args.embeddingOnly, accuracy),
+          head: trained.head,
+          calibration,
+          normalization,
+        });
+      }
+
+      await db.insert(schema.learnedModels).values({
+        modelVersion,
+        artifact: JSON.stringify(artifact),
+        status: artifact.manifest.status,
+        active: 0,
+        createdAt: Date.now(),
+      });
+      ctx.invalidateQueries();
+      return {
+        modelVersion,
+        status: artifact.manifest.status,
+        sampleCount: samples.length,
+        pairCount: pairs.length,
+        pairwiseAccuracy: accuracy,
+      };
+    },
+  }),
+
+  listLearnedModels: defineAction({
+    description: "모델 registry 목록 (artifact 본문 제외).",
+    request: z.object({}).strict(),
+    response: z.object({
+      models: z.array(
+        z.object({
+          modelVersion: z.string(),
+          status: z.string(),
+          active: z.boolean(),
+          createdAt: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.learnedModels)
+        .orderBy(desc(schema.learnedModels.createdAt));
+      return {
+        models: rows.map((r) => ({
+          modelVersion: r.modelVersion,
+          status: r.status,
+          active: r.active === 1,
+          createdAt: r.createdAt,
+        })),
+      };
+    },
+  }),
+
+  activateLearnedModel: defineAction({
+    description:
+      "모델 활성화 (원자 교체). modelVersion이 null이면 비활성화=legacy rollback.",
+    request: z
+      .object({ modelVersion: z.string().min(1).max(200).nullable() })
+      .strict(),
+    response: z.object({ activeModelVersion: z.string().nullable() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      if (args.modelVersion != null) {
+        const [row] = await db
+          .select()
+          .from(schema.learnedModels)
+          .where(eq(schema.learnedModels.modelVersion, args.modelVersion));
+        if (!row) throw new Error("INVALID_INPUT: 모델을 찾을 수 없어요.");
+        const artifact = safeParseArtifact(row.artifact);
+        if (!artifact || !verifyArtifact(artifact))
+          throw new Error("INVALID_INPUT: artifact 무결성 검증에 실패했어요.");
+      }
+      await db.update(schema.learnedModels).set({ active: 0 });
+      if (args.modelVersion != null) {
+        await db
+          .update(schema.learnedModels)
+          .set({ active: 1 })
+          .where(eq(schema.learnedModels.modelVersion, args.modelVersion));
+      }
+      ctx.invalidateQueries();
+      return { activeModelVersion: args.modelVersion };
+    },
+  }),
+
+  scoreLearned: defineAction({
+    description:
+      "활성 학습 모델로 채점 (유료 VLM 호출 없음). NEUJOH_ENGINE이 legacy(기본)이거나 활성 모델이 없거나 엔진-아키텍처가 맞지 않으면 score null + fallback=true — 호출자는 legacy 점수를 그대로 쓰고 가짜 점수를 만들지 않는다.",
+    request: z
+      .object({
+        embedding: z.array(z.number().finite()).length(LEARNED_ENCODER_DIM),
+        gender: z.enum(["male", "female"]),
+        localFeatures: z
+          .record(z.string().max(40), z.number().finite().nullable())
+          .nullable(),
+      })
+      .strict(),
+    response: z.object({
+      score: z.number().nullable(),
+      modelVersion: z.string().nullable(),
+      engine: z.enum(["legacy", "prototype", "learned"]),
+      fallback: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const engine = ctx.neujohEngine ?? "legacy";
+      if (engine === "legacy") {
+        return { score: null, modelVersion: null, engine, fallback: true };
+      }
+      const db = ctx.db<typeof schema>();
+      const artifact = await activeLearnedArtifact(db);
+      // prototype 모드는 prototype artifact만, learned 모드는 head(linear/mlp)
+      // artifact만 쓴다. 활성 모델이 없거나 종류가 다르면 legacy fallback.
+      const arch = artifact?.manifest.headArchitecture;
+      const archMatches =
+        engine === "prototype" ? arch === "prototype" : arch === "linear" || arch === "mlp";
+      if (!artifact || !archMatches) {
+        return { score: null, modelVersion: null, engine, fallback: true };
+      }
+      const features: Record<string, MeasuredFeatureLike> = {};
+      for (const k of LEARNED_LOCAL_FEATURE_KEYS) {
+        const v = args.localFeatures?.[k];
+        features[k] = {
+          value: typeof v === "number" ? v : null,
+          reliability: 1,
+          valid: typeof v === "number",
+          reasons: [],
+        };
+      }
+      const scored = scoreWithArtifact(
+        artifact,
+        args.embedding,
+        features as never,
+        args.gender,
+      );
+      return {
+        score: scored?.score ?? null,
+        modelVersion: scored?.modelVersion ?? null,
+        engine,
+        fallback: scored == null,
       };
     },
   }),

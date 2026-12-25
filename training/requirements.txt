@@ -1,0 +1,11 @@
+# 느좋력 학습 파이프라인 의존성
+# core: head 학습 / dataset / 평가 / smoke — CPU만으로 동작
+numpy>=1.26,<3
+Pillow>=10.0
+
+# --- 선택: embedding 추출 (GPU 서버 권장) ---
+# 아래 중 하나를 골라 주석 해제. 버전은 설치 환경 CUDA에 맞춰 고정할 것.
+# torch>=2.2
+# open-clip-torch>=2.24   # CLIP ViT-B/32, MobileCLIP 후보
+# transformers>=4.40      # CLIP / DINOv2 후보
+# huggingface_hub>=0.23   # pipeline download 단계
