@@ -80,6 +80,7 @@ import {
   verdictTextFor,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
+import { selfieForecast } from "../../server/src/shared/selfieForecast";
 import {
   CAMERA_ATTEMPTS,
   CAMERA_HINT_MS,
@@ -143,6 +144,9 @@ interface DisplayResult {
   visionStatus: string;
   /** 문구 고정 키. 구 기록은 null (점수·구간으로 고정) */
   measurementId: string | null;
+  /** 셀카 예상 근거. 기록 재조회에서는 당시 값이 없어 null */
+  lightingQuality: number | null;
+  poseQuality: number | null;
 }
 
 function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string): DisplayResult {
@@ -179,6 +183,8 @@ function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string)
     skinSubScores: r.skinSubScores,
     visionStatus: "pending",
     measurementId,
+    lightingQuality: r.qualitySummary.lightingQuality,
+    poseQuality: r.qualitySummary.poseQuality,
   };
 }
 
@@ -212,6 +218,8 @@ function fromRecord(c: CheckRecord): DisplayResult {
     skinSubScores: c.skinSubScores,
     visionStatus: c.visionStatus,
     measurementId: c.measurementId ?? null,
+    lightingQuality: null,
+    poseQuality: null,
   };
 }
 
@@ -237,6 +245,17 @@ function verdictFor(
     gender,
     measurementId: r.measurementId,
     previousText,
+  });
+}
+
+/** 지금 사진 찍으면 얼마나 잘 나올지 예상 (측정 근거 기반, 보장 아님) */
+function forecastFor(r: DisplayResult) {
+  return selfieForecast({
+    score: r.score,
+    conditionScore: r.conditionScore,
+    lightingQuality: r.lightingQuality,
+    poseQuality: r.poseQuality,
+    confidence: r.confidence,
   });
 }
 
@@ -1040,6 +1059,8 @@ export function App() {
           skinSubScores: null,
           visionStatus: "pending",
           measurementId,
+          lightingQuality: null,
+          poseQuality: null,
         },
         extraction: null,
         imgUrl,
@@ -2123,6 +2144,10 @@ export function App() {
         ctx.fillStyle = sub;
         ctx.font = "500 34px sans-serif";
         ctx.fillText(summaryLine(r), W / 2, 1140 + base, W - 120);
+        const forecast = forecastFor(r);
+        if (forecast) {
+          ctx.fillText(forecast.headline, W / 2, 1195 + base, W - 120);
+        }
         ctx.fillStyle = "#e5322d";
         ctx.font = "700 32px sans-serif";
         ctx.fillText("외모체크", W / 2, 1260 + base);
@@ -2223,7 +2248,8 @@ export function App() {
   };
   const copyResult = async () => {
     if (!display || display.status === "retake" || display.score == null) return;
-    const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}\n${summaryLine(display)}\n${punchlineFor(display)}`;
+    const forecast = forecastFor(display);
+    const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}${forecast ? `\n${forecast.headline}` : ""}\n${summaryLine(display)}\n${punchlineFor(display)}`;
     try {
       await navigator.clipboard.writeText(text);
       toast("문구를 복사했어요");
@@ -2551,6 +2577,16 @@ export function App() {
             {resultCondition && <span className="delta">{resultCondition}</span>}
           </div>
           <p className="verdict">{verdictOf(display)}</p>
+          {forecastFor(display) && (
+            <section className="selfie-forecast" aria-label="셀카 예상">
+              <span className="selfie-forecast-label">지금 찍으면?</span>
+              <b>{forecastFor(display)?.headline}</b>
+              <p>{forecastFor(display)?.evidence}</p>
+              <p className="selfie-forecast-tip">
+                팁: {forecastFor(display)?.tip}
+              </p>
+            </section>
+          )}
           <figure className="meme-result">
             <img src={memeForScore(display.score ?? 0).src} alt="점수대별 반응 밈" />
             <figcaption>{memeForScore(display.score ?? 0).caption}</figcaption>
@@ -3433,6 +3469,9 @@ export function App() {
             <b>오늘 느좋력 {todayDisplay.score}점</b>
             <span className="today-recent-sub">
               {verdictOf(todayDisplay)}
+              {forecastFor(todayDisplay)
+                ? ` · ${forecastFor(todayDisplay)?.headline}`
+                : ""}
             </span>
           </span>
           <span aria-hidden="true">기록 보기 ›</span>

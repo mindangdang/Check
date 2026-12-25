@@ -206,6 +206,35 @@ h1.page-title {
   font-size: 14px;
   margin: 0;
 }
+.selfie-forecast {
+  margin: 14px 0 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--line, rgba(0, 0, 0, 0.08));
+  border-radius: 16px;
+  background: var(--surface2);
+}
+.selfie-forecast-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sub);
+  margin-bottom: 2px;
+}
+.selfie-forecast b {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+.selfie-forecast p {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  color: var(--sub);
+  line-height: 1.45;
+}
+.selfie-forecast .selfie-forecast-tip {
+  color: inherit;
+  font-weight: 600;
+}
 .badge {
   display: inline-block;
   margin-top: 10px;
