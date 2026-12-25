@@ -20,11 +20,16 @@
 // 보존 정책은 선택한 제공자 계약으로 확인해야 한다 (docs/MIGRATION.md).
 // measurementId 필수화와 동시 중복 claim은 액션이 담당하고, 여기서는
 // 비용 캡(분당/일일/전역, 재시도 포함 카운트)과 총시간 예산을 강제한다
-// (SEC-05/RT-03). 카운터는 인메모리라 단일 프로세스(Railway primary)
-// 기준 전역이며, Vercel staging에서는 인스턴스별로 느슨해진다.
+// (SEC-05/RT-03). 일일/전역 캡은 인메모리 sliding window와 영속 usage
+// store(usage.ts, DATA_DIR/usage.db)를 병행한다: 둘 다 통과해야 시도할
+// 수 있어 재시작 후에도 일일 상한이 유지되고, kill switch
+// (USAGE_KILL_SWITCH=1 또는 usage DB 플래그)가 켜지면 즉시 거부한다.
+// store가 주입되지 않은 환경(테스트 등)은 인메모리 캡만으로 동작한다.
+// Vercel staging의 usage.db는 /tmp라 인스턴스별로 느슨해지는 한계가 있다.
 
 import { z } from "zod";
 import { SlidingWindowLimiter } from "./limits";
+import type { UsageStore } from "./usage";
 import type { InferenceOptions } from "./shims/space-sdk";
 import {
   estimateCostUsd,
@@ -50,6 +55,8 @@ export interface VisionConfig {
   monthlyCostLimitUsd: number;
   /** 모델 가격 override (가격표 변경 시). null이면 내장 표 사용. */
   priceOverride: ModelPrice | null;
+  /** USAGE_KILL_SWITCH=1. store 주입 여부와 무관하게 Vision을 즉시 막는다. */
+  usageKillSwitch?: boolean;
 }
 
 function envInt(
@@ -87,6 +94,7 @@ export function visionConfigFromEnv(
       (env.VISION_PRICE_INPUT_USD_PER_1M || env.VISION_PRICE_OUTPUT_USD_PER_1M)
         ? { inputUsdPer1M: priceIn, outputUsdPer1M: priceOut }
         : null,
+    usageKillSwitch: env.USAGE_KILL_SWITCH === "1",
   };
 }
 
@@ -151,15 +159,7 @@ export function checkVisionRateLimit(
   return minuteLimiter.check(userId, now).allowed;
 }
 
-/**
- * 제공자 시도 1회를 캡에 기록한다. 분당/일일/전역 중 하나라도
- * 초과하면 false. 재시도도 각각 기록되므로 재시도로 캡을 우회할 수 없다.
- */
-export function consumeVisionAttempt(
-  config: VisionConfig,
-  userId: string,
-  now = Date.now(),
-): boolean {
+function visionLimiters(config: VisionConfig) {
   minuteLimiter = limiterFor(minuteLimiter, minuteLimitValue, config.perMinuteLimit, 60_000);
   minuteLimitValue = config.perMinuteLimit;
   dailyLimiter = limiterFor(dailyLimiter, dailyLimitValue, config.dailyLimit, 24 * 60 * 60_000);
@@ -171,18 +171,59 @@ export function consumeVisionAttempt(
     24 * 60 * 60_000,
   );
   globalDailyLimitValue = config.globalDailyLimit;
-  // 전부 허용될 때만 기록한다 (부분 기록으로 캡이 새지 않게 peek 후 check).
-  if (
-    !minuteLimiter.peek(userId, now).allowed ||
-    !dailyLimiter.peek(userId, now).allowed ||
-    !globalDailyLimiter.peek("__global__", now).allowed
-  ) {
-    return false;
-  }
+  return { minuteLimiter, dailyLimiter, globalDailyLimiter };
+}
+
+/** 인메모리 캡 허용 여부만 본다 (기록 없음). 영속 캡과 순서 조율용. */
+export function peekVisionAttempt(
+  config: VisionConfig,
+  userId: string,
+  now = Date.now(),
+): boolean {
+  const { minuteLimiter, dailyLimiter, globalDailyLimiter } = visionLimiters(config);
+  return (
+    minuteLimiter.peek(userId, now).allowed &&
+    dailyLimiter.peek(userId, now).allowed &&
+    globalDailyLimiter.peek("__global__", now).allowed
+  );
+}
+
+/**
+ * 제공자 시도 1회를 캡에 기록한다. 분당/일일/전역 중 하나라도
+ * 초과하면 false. 재시도도 각각 기록되므로 재시도로 캡을 우회할 수 없다.
+ */
+export function consumeVisionAttempt(
+  config: VisionConfig,
+  userId: string,
+  now = Date.now(),
+): boolean {
+  if (!peekVisionAttempt(config, userId, now)) return false;
+  const { minuteLimiter, dailyLimiter, globalDailyLimiter } = visionLimiters(config);
   minuteLimiter.check(userId, now);
   dailyLimiter.check(userId, now);
   globalDailyLimiter.check("__global__", now);
   return true;
+}
+
+/**
+ * 시도 1회의 최종 게이트: 인메모리 캡 peek → 영속 usage 캡 consume →
+ * 인메모리 캡 consume. 전부 동기 구간이라 사이에 끼어들 수 없고,
+ * 어느 쪽이 거부해도 반대쪽 카운터가 헛되이 오르지 않는다.
+ * 거부 사유 문자열을, 허용이면 null을 반환한다.
+ */
+export function consumeVisionAttemptWithUsage(
+  config: VisionConfig,
+  userId: string,
+  usageStore?: UsageStore | null,
+): string | null {
+  if (config.usageKillSwitch) return "kill_switch";
+  if (!peekVisionAttempt(config, userId)) return "in_memory_limit";
+  if (usageStore) {
+    const decision = usageStore.tryConsume({ bucket: "vision", subjectId: userId });
+    if (!decision.allowed) return decision.reason ?? "usage_limit";
+  }
+  // peek 직후 동기 consume이라 실패할 수 없지만, 방어적으로 사유를 남긴다.
+  return consumeVisionAttempt(config, userId) ? null : "in_memory_limit";
 }
 
 // 동시 실행 캡: 사용자 2, 전역 8. 초과는 큐잉하지 않고 즉시 거부한다.
@@ -191,7 +232,11 @@ let inFlightGlobal = 0;
 const MAX_CONCURRENT_PER_USER = 2;
 const MAX_CONCURRENT_GLOBAL = 8;
 
-export function createInference(config: VisionConfig, userId: string) {
+export function createInference(
+  config: VisionConfig,
+  userId: string,
+  usageStore?: UsageStore | null,
+) {
   return {
     async complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T> {
       if (!config.apiKey) {
@@ -208,7 +253,7 @@ export function createInference(config: VisionConfig, userId: string) {
       inFlightByUser.set(userId, userInFlight + 1);
       inFlightGlobal += 1;
       try {
-        return await completeWithinBudget(config, userId, prompt, options);
+        return await completeWithinBudget(config, userId, prompt, options, usageStore);
       } finally {
         const remaining = (inFlightByUser.get(userId) ?? 1) - 1;
         if (remaining <= 0) inFlightByUser.delete(userId);
@@ -224,6 +269,7 @@ async function completeWithinBudget<T>(
   userId: string,
   prompt: string,
   options: InferenceOptions<T>,
+  usageStore?: UsageStore | null,
 ): Promise<T> {
   const jsonSchema = z.toJSONSchema(options.schema as z.ZodType);
   // 액션이 요청한 timeout과 서버 총예산 중 작은 쪽이 전체 상한이다.
@@ -257,9 +303,15 @@ async function completeWithinBudget<T>(
   for (let attempt = 0; attempt < 3; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) break;
-    if (!consumeVisionAttempt(config, userId)) {
+    const denyReason = consumeVisionAttemptWithUsage(config, userId, usageStore);
+    if (denyReason) {
+      console.info(
+        JSON.stringify({ event: "vision_usage_denied", reason: denyReason }),
+      );
       throw new Error(
-        "VISION_RATE_LIMITED: Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요.",
+        denyReason === "kill_switch"
+          ? "VISION_RATE_LIMITED: AI 맞춤 분석이 일시 중단됐어요. 기본 분석은 그대로예요."
+          : "VISION_RATE_LIMITED: Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요.",
       );
     }
     try {
@@ -316,6 +368,14 @@ async function completeWithinBudget<T>(
             : null,
       };
       const costUsd = recordVisionUsage(config, usage);
+      // 영속 전역 비용 카운터에도 실제 추정 비용을 쌓는다 (일일 비용 상한용).
+      if (usageStore && costUsd != null && costUsd > 0) {
+        try {
+          usageStore.recordCost({ bucket: "vision", costUsd });
+        } catch {
+          /* 비용 기록 실패가 분석 결과를 버리게 하지 않는다 */
+        }
+      }
       console.info(
         JSON.stringify({
           event: "vision_usage",

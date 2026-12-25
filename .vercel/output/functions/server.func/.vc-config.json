@@ -1,0 +1,7 @@
+{
+  "runtime": "nodejs24.x",
+  "handler": "index.mjs",
+  "launcherType": "Nodejs",
+  "shouldAddHelpers": false,
+  "maxDuration": 60
+}

@@ -4061,7 +4061,7 @@ export const Actions = {
 
   scoreLearned: defineAction({
     description:
-      "활성 학습 모델로 채점 (유료 VLM 호출 없음). 활성 모델이 없으면 score null — legacy 경로 유지.",
+      "활성 학습 모델로 채점 (유료 VLM 호출 없음). NEUJOH_ENGINE이 legacy(기본)이거나 활성 모델이 없거나 엔진-아키텍처가 맞지 않으면 score null + fallback=true — 호출자는 legacy 점수를 그대로 쓰고 가짜 점수를 만들지 않는다.",
     request: z
       .object({
         embedding: z.array(z.number().finite()).length(LEARNED_ENCODER_DIM),
@@ -4074,12 +4074,25 @@ export const Actions = {
     response: z.object({
       score: z.number().nullable(),
       modelVersion: z.string().nullable(),
+      engine: z.enum(["legacy", "prototype", "learned"]),
+      fallback: z.boolean(),
     }),
     async handler(ctx, args) {
       requireOwner(ctx);
+      const engine = ctx.neujohEngine ?? "legacy";
+      if (engine === "legacy") {
+        return { score: null, modelVersion: null, engine, fallback: true };
+      }
       const db = ctx.db<typeof schema>();
       const artifact = await activeLearnedArtifact(db);
-      if (!artifact) return { score: null, modelVersion: null };
+      // prototype 모드는 prototype artifact만, learned 모드는 head(linear/mlp)
+      // artifact만 쓴다. 활성 모델이 없거나 종류가 다르면 legacy fallback.
+      const arch = artifact?.manifest.headArchitecture;
+      const archMatches =
+        engine === "prototype" ? arch === "prototype" : arch === "linear" || arch === "mlp";
+      if (!artifact || !archMatches) {
+        return { score: null, modelVersion: null, engine, fallback: true };
+      }
       const features: Record<string, MeasuredFeatureLike> = {};
       for (const k of LEARNED_LOCAL_FEATURE_KEYS) {
         const v = args.localFeatures?.[k];
@@ -4099,6 +4112,8 @@ export const Actions = {
       return {
         score: scored?.score ?? null,
         modelVersion: scored?.modelVersion ?? null,
+        engine,
+        fallback: scored == null,
       };
     },
   }),

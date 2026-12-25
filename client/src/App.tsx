@@ -82,6 +82,13 @@ import {
 } from "../../server/src/shared/verdict";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
 import {
+  GUEST_USAGE_STORAGE_KEY,
+  evaluateGuestAccess,
+  isGuestSession,
+  parseGuestUsageState,
+  recordGuestAnalysis,
+} from "../../server/src/shared/production";
+import {
   CAMERA_ATTEMPTS,
   CAMERA_HINT_MS,
   CAMERA_TIMEOUT_MS,
@@ -99,6 +106,12 @@ import {
   type CameraState,
 } from "./camera";
 import { Evaluation } from "./Evaluation";
+import {
+  downloadShareCard,
+  shareShareCard,
+  type ShareCardFormat,
+} from "./shareCard";
+import { trackAnalytics } from "./analytics";
 import { TrainingStudio } from "./TrainingStudio";
 import {
   ModelLoadError,
@@ -427,9 +440,25 @@ type MainTab = "home" | "history" | "my";
 export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<MainTab>("home");
+  /* 게스트 체험: jwt 모드에서 토큰이 없으면 가입 없이 로컬 분석만 허용한다
+   * (shared/production.ts 정책). 서버 쿼리를 발사하면 401로 /login에
+   * 강제 이동해 첫 분석 자체가 막히므로, 게스트에서는 쿼리를 끈다.
+   * 토큰 키는 standalone/shims/client.tsx의 ACCESS_TOKEN_KEY와 같다. */
+  const guestSession = isGuestSession(
+    (globalThis as { __OEMO_CONFIG__?: { authMode?: string; staging?: boolean } })
+      .__OEMO_CONFIG__ ?? null,
+    (() => {
+      try {
+        return Boolean(window.localStorage.getItem("oemocekeu.accessToken"));
+      } catch {
+        return false;
+      }
+    })(),
+  );
   const data = useQuery({
     queryKey: ["checks"],
     queryFn: () => api.listChecks({ limit: 60 }),
+    enabled: !guestSession,
   });
   const [extraChecks, setExtraChecks] = useState<CheckRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -452,6 +481,12 @@ export function App() {
     setToastMsg(msg);
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToastMsg(""), 3400);
+  }, []);
+
+  useEffect(() => {
+    trackAnalytics("app_open", { guest: guestSession });
+    // 최초 1회만 (guest 판정은 마운트 시점 고정)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const loadMore = useCallback(async () => {
@@ -513,6 +548,17 @@ export function App() {
       .__OEMO_CONFIG__?.visionEngine === "vlm-lite"
       ? "vlm-lite"
       : "legacy";
+  // 채점 엔진 (NEUJOH_ENGINE, config.js 노출). 기본 legacy이며,
+  // learned/prototype이어도 활성 모델 점수가 없으면 legacy 점수를 그대로
+  // 쓴다 (가짜 점수 금지 — scoreLearned가 fallback=true로 알려준다).
+  const neujohEngine =
+    (globalThis as { __OEMO_CONFIG__?: { neujohEngine?: string } })
+      .__OEMO_CONFIG__?.neujohEngine === "learned"
+      ? "learned"
+      : (globalThis as { __OEMO_CONFIG__?: { neujohEngine?: string } })
+            .__OEMO_CONFIG__?.neujohEngine === "prototype"
+        ? "prototype"
+        : "legacy";
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -560,6 +606,8 @@ export function App() {
   // 공유 미리보기: 얼굴 사진 포함 여부를 사용자가 고른 뒤에만 공유한다
   const [shareOpen, setShareOpen] = useState(false);
   const [shareIncludePhoto, setShareIncludePhoto] = useState(false);
+  // 공유 카드 포맷: 9:16 스토리(기본) / 1:1 피드 (shareCard.ts spec)
+  const [shareFormat, setShareFormat] = useState<ShareCardFormat>("story-9x16");
   // 선택적 스타일 맥락 (필수 아님)
   const [occasion, setOccasion] = useState<string | null>(null);
   const [makeupState, setMakeupState] = useState<boolean | null>(null);
@@ -577,12 +625,14 @@ export function App() {
   const prefModel = useQuery({
     queryKey: ["preferenceModel"],
     queryFn: () => api.getPreferenceModel({}),
+    enabled: !guestSession,
   });
   /* ---------- 개인화 프로필 / 온보딩 ---------- */
   const profileQuery = useQuery({
     queryKey: ["stylingProfile"],
     queryFn: () => profileApi.getProfile(),
     retry: false,
+    enabled: !guestSession,
   });
   const profile = profileQuery.data?.profile ?? null;
   const profileRef = useRef<StylingProfile | null>(null);
@@ -611,18 +661,34 @@ export function App() {
   const pendingCheckRef = useRef<(() => void) | null>(null);
   const requireGender = useCallback(
     (action: () => void) => {
+      if (guestSession) {
+        const todayKey = dateKeyOf(new Date());
+        let stored: string | null = null;
+        try {
+          stored = window.localStorage.getItem(GUEST_USAGE_STORAGE_KEY);
+        } catch { /* 기기 저장 불가 시 세션 내 체험으로만 동작 */ }
+        const access = evaluateGuestAccess(
+          parseGuestUsageState(stored, todayKey),
+          "local_analysis",
+          todayKey,
+        );
+        if (!access.allowed) {
+          toast("오늘 게스트 체험을 다 썼어요. 로그인하면 계속 분석할 수 있어요");
+          return;
+        }
+      }
       if (genderRef.current) {
         action();
         return;
       }
-      if (profileQuery.isPending) {
+      if (profileQuery.isPending && !guestSession) {
         toast("잠시만요, 설정을 불러오는 중이에요");
         return;
       }
       pendingCheckRef.current = action;
       setGenderSheetOpen(true);
     },
-    [profileQuery.isPending, toast],
+    [guestSession, profileQuery.isPending, toast],
   );
   /* 문구 고정: 기록 목록에서 직전 기록 문구를 재귀 계산해
    * 반복 방지까지 포함해 재조회 시에도 같은 문구가 나온다. */
@@ -694,14 +760,16 @@ export function App() {
         onboardingDone: true,
       };
       queryClient.setQueryData(["stylingProfile"], { profile: next });
-      silentProfileSaveRef.current = true;
-      saveProfileMutation.mutate(next);
+      if (!guestSession) {
+        silentProfileSaveRef.current = true;
+        saveProfileMutation.mutate(next);
+      }
       setGenderSheetOpen(false);
       const pending = pendingCheckRef.current;
       pendingCheckRef.current = null;
       pending?.();
     },
-    [queryClient, saveProfileMutation],
+    [guestSession, queryClient, saveProfileMutation],
   );
   const submitFeedback = useCallback(
     async (category: string, kind: RecommendationFeedbackKind) => {
@@ -803,7 +871,7 @@ export function App() {
 
   const dispatchVision = useCallback(
     async (attempt: number): Promise<void> => {
-      if (!visionConfigured) return;
+      if (!visionConfigured || guestSession) return;
       const payload = visionPayloadRef.current;
       if (!payload) return;
       // 발사 직전 동의 재확인: 분석 중 철회했으면 전송하지 않는다
@@ -1051,7 +1119,7 @@ export function App() {
         }));
       }
     },
-    [dispatchVisionJob, toast, visionConfigured, visionEngine],
+    [dispatchVisionJob, guestSession, toast, visionConfigured, visionEngine],
   );
 
   const retryVision = useCallback(() => {
@@ -1092,11 +1160,14 @@ export function App() {
     });
     setVision((prev) => ({ ...prev, phase: "VISION_CANCELLED", error: null }));
     // 서버에도 철회를 알려 완료된 결과가 기록에 적용되지 않게 한다
-    void api
-      .cancelVisionAnalysis({ measurementId: payload.measurementId })
-      .catch(() => undefined);
+    // (게스트는 서버에 보낸 적이 없으므로 호출하지 않는다)
+    if (!guestSession) {
+      void api
+        .cancelVisionAnalysis({ measurementId: payload.measurementId })
+        .catch(() => undefined);
+    }
     toast("Vision 동의를 철회했어요. 다음 촬영부터 전송되지 않아요");
-  }, [dispatchVisionJob, toast, toggleVisionConsent]);
+  }, [dispatchVisionJob, guestSession, toast, toggleVisionConsent]);
 
   type CheckSource = "camera" | "native-capture" | "photo-library";
   const [multiFace, setMultiFace] = useState<{
@@ -1136,7 +1207,8 @@ export function App() {
         typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const consentAtCapture = visionConfigured && visionConsentRef.current;
+      const consentAtCapture =
+        visionConfigured && visionConsentRef.current && !guestSession;
       visionPayloadRef.current = null; // 이전 촬영 payload 잔류 방지
       const contextAtCapture = { ...contextRef.current };
       dispatchVisionJob({ type: "local_started", measurementId });
@@ -1452,6 +1524,31 @@ export function App() {
           return;
         }
         if (result.score == null) return;
+        if (guestSession) {
+          try {
+            const stored = window.localStorage.getItem(GUEST_USAGE_STORAGE_KEY);
+            window.localStorage.setItem(
+              GUEST_USAGE_STORAGE_KEY,
+              JSON.stringify(
+                recordGuestAnalysis(
+                  parseGuestUsageState(stored, todayKey),
+                  todayKey,
+                ),
+              ),
+            );
+          } catch { /* 저장 불가 환경에서는 횟수 제한 없이 체험만 제공 */ }
+          setSession((prev) =>
+            prev && prev.measurementId === measurementId
+              ? {
+                  ...prev,
+                  saveError:
+                    "게스트 체험 결과예요. 기록 저장과 AI 맞춤 분석은 로그인 후 이용할 수 있어요.",
+                }
+              : prev,
+          );
+          toast(`기본 분석 ${display.score}점 · 게스트 체험 결과예요`);
+          return;
+        }
         const pendingSave: Parameters<typeof api.saveCheck>[0] = {
           dateKey: todayKey,
           slot: slotOf(now),
@@ -1549,7 +1646,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, dispatchVision, dispatchVisionJob, saveMutation, toast],
+    [checks, data.data, dispatchVision, dispatchVisionJob, guestSession, saveMutation, toast],
   );
 
   const retryingSaveRef = useRef(false);
@@ -2228,85 +2325,25 @@ export function App() {
     return "이전 방식으로 계산된 기록";
   };
 
-  const makeShareCard = (r: DisplayResult, imgUrl: string | null, verdictText: string): Promise<Blob | null> =>
-    new Promise((resolve) => {
-      const W = 1080;
-      const H = 1350;
-      const c = document.createElement("canvas");
-      c.width = W;
-      c.height = H;
-      const ctx = c.getContext("2d");
-      if (!ctx) {
-        resolve(null);
-        return;
-      }
-      const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-      ctx.fillStyle = dark ? "#161414" : "#faf9f7";
-      ctx.fillRect(0, 0, W, H);
-      const drawText = (hasPhoto: boolean) => {
-        const ink = dark ? "#f5f2ef" : "#161414";
-        const sub = dark ? "#a89f98" : "#6f6a66";
-        const base = hasPhoto ? 0 : 260;
-        ctx.textAlign = "center";
-        ctx.fillStyle = sub;
-        ctx.font = "600 34px sans-serif";
-        ctx.fillText("오늘 느좋력", W / 2, 820 + base);
-        ctx.fillStyle = ink;
-        ctx.font = "800 190px sans-serif";
-        ctx.fillText(`${r.score}점`, W / 2, 985 + base);
-        ctx.font = "800 52px sans-serif";
-        const verdict = verdictText;
-        ctx.fillText(verdict, W / 2, 1065 + base, W - 120);
-        ctx.fillStyle = sub;
-        ctx.font = "500 34px sans-serif";
-        ctx.fillText(summaryLine(r), W / 2, 1140 + base, W - 120);
-        const forecast = forecastFor(r);
-        if (forecast) {
-          ctx.fillText(forecast.headline, W / 2, 1195 + base, W - 120);
+  // 공유 카드는 shareCard.ts(9:16/1:1 spec)가 만든다. 얼굴 사진은
+  // 토글을 켰을 때만 포함되고, 사진 원본은 기기 안에서만 그려진다.
+  const shareCardInput = () =>
+    display && display.score != null
+      ? {
+          score: display.score,
+          verdict: verdictOf(display),
+          summary: summaryLine(display),
+          forecastHeadline: forecastFor(display)?.headline ?? null,
+          includePhoto: shareIncludePhoto && Boolean(displayImg),
         }
-        ctx.fillStyle = "#e5322d";
-        ctx.font = "700 32px sans-serif";
-        ctx.fillText("외모체크", W / 2, 1260 + base);
-        c.toBlob((blob) => resolve(blob), "image/png");
-      };
-      if (!imgUrl) {
-        drawText(false);
-        return;
-      }
-      const img = new Image();
-      img.onload = () => {
-        const size = 880;
-        const x = (W - size) / 2;
-        const y = 70;
-        ctx.save();
-        ctx.beginPath();
-        if (typeof ctx.roundRect === "function") ctx.roundRect(x, y, size, size * 0.72, 36);
-        else ctx.rect(x, y, size, size * 0.72);
-        ctx.clip();
-        const scale = Math.max(size / img.width, (size * 0.72) / img.height);
-        ctx.drawImage(
-          img,
-          x + (size - img.width * scale) / 2,
-          y + (size * 0.72 - img.height * scale) / 2,
-          img.width * scale,
-          img.height * scale,
-        );
-        ctx.restore();
-        drawText(true);
-      };
-      img.onerror = () => drawText(false);
-      img.src = imgUrl;
-    });
-
-  const downloadBlob = (blob: Blob) => {
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "oemo-check.png";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-  };
+      : null;
+  const shareCardOptions = () => ({
+    format: shareFormat,
+    photoUrl: shareIncludePhoto ? displayImg : null,
+    theme: window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? ("dark" as const)
+      : ("light" as const),
+  });
 
   const sharingRef = useRef(false);
   const shareResult = async () => {
@@ -2314,52 +2351,55 @@ export function App() {
     if (sharingRef.current) return;
     sharingRef.current = true;
     try {
-      await shareResultInner();
+      const input = shareCardInput();
+      if (!input) return;
+      trackAnalytics("share_card_created", {
+        score: input.score,
+        shareFormat,
+        photoIncluded: input.includePhoto,
+        guest: guestSession,
+      });
+      const result = await shareShareCard(input, shareCardOptions());
+      if (result.outcome === "shared") {
+        trackAnalytics("share_completed", {
+          shareFormat: result.format,
+          photoIncluded: result.photoIncluded,
+          guest: guestSession,
+        });
+      } else if (result.outcome === "downloaded") {
+        trackAnalytics("share_downloaded", {
+          shareFormat: result.format,
+          photoIncluded: result.photoIncluded,
+          guest: guestSession,
+        });
+        toast("공유가 안 되는 환경이라 이미지로 저장했어요");
+      } else if (result.outcome === "cancelled") {
+        trackAnalytics("share_cancelled", {
+          shareFormat: result.format,
+          photoIncluded: result.photoIncluded,
+          guest: guestSession,
+        });
+      } else {
+        toast("공유 이미지를 만들지 못했어요. 다시 시도해주세요");
+      }
     } finally {
       sharingRef.current = false;
     }
   };
-  const shareResultInner = async () => {
-    if (!display || display.status === "retake" || display.score == null) return;
-    const blob = await makeShareCard(
-      display,
-      shareIncludePhoto ? displayImg : null,
-      verdictOf(display),
-    );
-    if (!blob) {
-      toast("공유 이미지를 만들지 못했어요. 다시 시도해주세요");
-      return;
-    }
-    const file = new File([blob], "oemo-check.png", { type: "image/png" });
-    if (navigator.canShare?.({ files: [file] })) {
-      try {
-        await navigator.share({
-          files: [file],
-          title: `오늘 느좋력 ${display.score}점`,
-          text: verdictOf(display),
-        });
-      } catch (e) {
-        // 사용자 취소(AbortError)만 조용히, 그 외 실패는 저장으로 폴백
-        if (!(e instanceof DOMException && e.name === "AbortError")) {
-          downloadBlob(blob);
-          toast("공유에 실패해 이미지로 저장했어요");
-        }
-      }
-    } else {
-      downloadBlob(blob);
-      toast("공유가 안 되는 환경이라 이미지로 저장했어요");
-    }
-  };
   const downloadResult = async () => {
     if (!display || display.status === "retake") return;
-    const blob = await makeShareCard(
-      display,
-      shareIncludePhoto ? displayImg : null,
-      verdictOf(display),
-    );
-    if (blob) {
-      downloadBlob(blob);
+    const input = shareCardInput();
+    if (!input) return;
+    const result = await downloadShareCard(input, shareCardOptions());
+    if (result.outcome === "downloaded") {
+      trackAnalytics("share_downloaded", {
+        shareFormat: result.format,
+        photoIncluded: result.photoIncluded,
+        guest: guestSession,
+      });
       toast("결과 카드를 저장했어요");
+    } else {
+      toast("공유 이미지를 만들지 못했어요. 다시 시도해주세요");
     }
   };
   const copyResult = async () => {
@@ -2523,6 +2563,10 @@ export function App() {
     updateDraft(patch as Partial<StylingProfile>);
   };
   const handleAiToggle = (next: boolean) => {
+    if (guestSession && next) {
+      toast("AI 맞춤 분석은 로그인 후 이용할 수 있어요. 기본 분석은 지금 바로 가능해요");
+      return;
+    }
     if (!visionConfigured) {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
       return;
@@ -2751,14 +2795,16 @@ export function App() {
           {!viewingRecord && session?.saveError && (
             <div className="notice" role="alert">
               {session.saveError}{" "}
-              <button
-                type="button"
-                className="link-btn"
-                disabled={saveMutation.isPending}
-                onClick={() => void retrySave()}
-              >
-                {saveMutation.isPending ? "저장 중…" : "다시 저장"}
-              </button>
+              {!guestSession && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={saveMutation.isPending}
+                  onClick={() => void retrySave()}
+                >
+                  {saveMutation.isPending ? "저장 중…" : "다시 저장"}
+                </button>
+              )}
             </div>
           )}
 
@@ -3011,6 +3057,9 @@ export function App() {
             <p className="exp-note">
               아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나 타인의
               호감을 보장하는 점수가 아니에요.
+              {neujohEngine !== "legacy"
+                ? ` 실험 엔진(${neujohEngine})이 설정돼 있지만, 활성 모델 점수가 없으면 기본 분석 점수를 그대로 써요.`
+                : ""}
             </p>
           </details>
 
@@ -3061,10 +3110,29 @@ export function App() {
               <b>이렇게 공유돼요</b>
               <p className="evidence">
                 오늘 느좋력 {display.score}점 · {verdictOf(display)}
+                {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
                 {shareIncludePhoto && displayImg
                   ? " · 얼굴 사진 포함"
                   : " · 사진 없이 점수만"}
               </p>
+              <div className="chips" role="group" aria-label="공유 카드 포맷">
+                <button
+                  type="button"
+                  className="chip"
+                  aria-pressed={shareFormat === "story-9x16"}
+                  onClick={() => setShareFormat("story-9x16")}
+                >
+                  9:16 스토리
+                </button>
+                <button
+                  type="button"
+                  className="chip"
+                  aria-pressed={shareFormat === "square-1x1"}
+                  onClick={() => setShareFormat("square-1x1")}
+                >
+                  1:1 피드
+                </button>
+              </div>
               {displayImg && (
                 <label className="eval-consent">
                   <input
@@ -3668,7 +3736,7 @@ export function App() {
         </div>
 
         )}
-        {data.isPending ? (
+        {data.isPending && !guestSession ? (
           <div className="empty">저장된 기록을 불러오는 중이에요…</div>
         ) : checks.length === 0 ? (
           <div className="empty">
