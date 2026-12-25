@@ -221,8 +221,19 @@ async function completeWithinBudget<T>(
         // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
         await res.text().catch(() => "");
         lastErrorKind = `provider_${res.status}`;
-        // 4xx(인증/요청 오류)는 재시도해도 같으므로 중단한다.
-        if (res.status < 500 && res.status !== 429) break;
+        // 인증 실패는 재시도해도 같으므로 즉시 구분해 중단한다.
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(
+            "VISION_AUTH_FAILED: AI 맞춤 분석 연결에 문제가 있어요.",
+          );
+        }
+        if (res.status === 429) {
+          throw new Error(
+            "VISION_RATE_LIMITED: Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요.",
+          );
+        }
+        // 그 외 4xx(요청 오류)는 재시도해도 같으므로 중단한다.
+        if (res.status < 500) break;
         continue;
       }
       const body = (await res.json()) as {
@@ -236,6 +247,14 @@ async function completeWithinBudget<T>(
       const parsed: unknown = JSON.parse(raw);
       return options.schema.parse(parsed);
     } catch (e) {
+      // 구분된 오류(인증/요청 상한)는 재시도 없이 그대로 전파한다.
+      if (
+        e instanceof Error &&
+        (e.message.includes("VISION_AUTH_FAILED") ||
+          e.message.includes("VISION_RATE_LIMITED"))
+      ) {
+        throw e;
+      }
       lastErrorKind =
         e instanceof Error && e.name === "TimeoutError"
           ? "timeout"
@@ -251,6 +270,11 @@ async function completeWithinBudget<T>(
   console.error(
     JSON.stringify({ event: "vision_failed", kind: lastErrorKind, model: config.model }),
   );
+  if (lastErrorKind === "timeout") {
+    throw new Error(
+      "VISION_TIMEOUT: Vision 분석이 오래 걸려 중단했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+    );
+  }
   throw new Error(
     "VISION_FAILED: Vision 분석에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
   );

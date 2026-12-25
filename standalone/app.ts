@@ -80,6 +80,8 @@ const ERROR_STATUS: Record<string, number> = {
   VISION_UNAVAILABLE: 503,
   USER_DB_LIMIT: 503,
   VISION_FAILED: 502,
+  VISION_AUTH_FAILED: 502,
+  VISION_TIMEOUT: 504,
   PAYLOAD_TOO_LARGE: 413,
 };
 
@@ -419,6 +421,7 @@ export function createApp(deps: AppDeps): App {
         staging: auth.mode === "staging",
         persistentRecords: persistent,
         evaluationEnabled: evalEnabled,
+        visionConfigured: visionConfig.apiKey !== null,
         apiBaseUrl: "",
       };
       return new Response(
