@@ -19,6 +19,7 @@ import {
   buildLocateFile,
   classifyModelFailure,
   createSingleFlight,
+  normalizeBundledAssetUrl,
   stageForFile,
   stateForFailure,
   stateForStage,
@@ -67,18 +68,18 @@ function bundledAssets(): Record<string, string> {
       "face_mesh_solution_packed_assets_loader.js",
       packedLoaderText,
     ),
-    "face_mesh_solution_packed_assets.data": packedDataUrl,
+    "face_mesh_solution_packed_assets.data": normalizeBundledAssetUrl(packedDataUrl),
     "face_mesh_solution_simd_wasm_bin.js": blobUrlFor(
       "face_mesh_solution_simd_wasm_bin.js",
       simdLoaderText,
     ),
-    "face_mesh_solution_simd_wasm_bin.wasm": simdWasmUrl,
+    "face_mesh_solution_simd_wasm_bin.wasm": normalizeBundledAssetUrl(simdWasmUrl),
     "face_mesh_solution_wasm_bin.js": blobUrlFor(
       "face_mesh_solution_wasm_bin.js",
       wasmLoaderText,
     ),
-    "face_mesh_solution_wasm_bin.wasm": wasmUrl,
-    "face_mesh.binarypb": graphUrl,
+    "face_mesh_solution_wasm_bin.wasm": normalizeBundledAssetUrl(wasmUrl),
+    "face_mesh.binarypb": normalizeBundledAssetUrl(graphUrl),
   };
 }
 

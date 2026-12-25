@@ -1537,7 +1537,7 @@ export function App() {
           // 재분석하거나 사진 경로로 빠질 수 있게 원인을 보여준다.
           setGuide({
             state: "searching",
-            message: `${guidanceForFailure(e.kind, e.stage).title} 가이드 없이 촬영할 수 있어요.`,
+            message: `${guidanceForFailure(e.kind, e.stage).title} 가이드 없이 촬영할 수 있어요. (${e.kind}·${e.stage}: ${e.message.slice(0, 160)})`,
             captureAllowed: false,
             inPreferredZone: false,
           });

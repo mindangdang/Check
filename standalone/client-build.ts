@@ -2,9 +2,10 @@
 // standalone/build-vercel.ts가 공유). 기존 client/server 소스를 수정
 // 없이 번들하고 @hatch/space-sdk import만 standalone/shims/*로 alias한다.
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import tailwind from "bun-plugin-tailwind";
+import { normalizeBundledAssetUrl } from "../client/src/face/modelCore";
 
 export const repoRoot = join(import.meta.dir, "..");
 
@@ -43,7 +44,7 @@ export async function buildClient(clientOut: string): Promise<string[]> {
     target: "browser",
     minify: true,
     define: { "process.env.NODE_ENV": '"production"' },
-    naming: { entry: "assets/[name]-[hash].[ext]", asset: "assets/[name]-[hash].[ext]" },
+    naming: { entry: "assets/[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
     // file import 자산 URL(MediaPipe wasm/data/graph)은 locateFile을 거쳐
     // 문서 기준 fetch로 쓰인다. 기본값 "./<파일명>"은 루트에서
     // /<파일명>으로 풀려 SPA fallback HTML을 받아 WASM magic word
@@ -56,6 +57,36 @@ export async function buildClient(clientOut: string): Promise<string[]> {
     throw new Error("client build failed");
   }
   const entry = clientBuild.outputs.find((o) => o.kind === "entry-point");
+  // 번들 내 모델 자산 URL이 실제 배포 파일과 일치하는지 검증한다.
+  // Bun 버전에 따라 file import URL이 "/<파일명>"으로 생성돼 SPA
+  // fallback HTML을 받는 사고가 있었다 (2026-12-25). 런타임
+  // 정규화(normalizeBundledAssetUrl) 적용 후 경로에 파일이 없으면
+  // 빌드를 실패시켜 CI/Vercel 빌드에서 잡는다.
+  if (entry) {
+    const bundle = readFileSync(entry.path, "utf8");
+    const assetUrls = bundle.match(
+      /"\/?(?:assets\/)?face_mesh[^"]*-[a-z0-9]+\.(?:wasm|data|binarypb)"/g,
+    ) ?? [];
+    if (assetUrls.length === 0) {
+      throw new Error("model asset URLs not found in client bundle");
+    }
+    for (const quoted of assetUrls) {
+      const url = normalizeBundledAssetUrl(quoted.slice(1, -1));
+      const target = join(clientOut, url.replace(/^\//, ""));
+      if (!existsSync(target)) {
+        // Bun 버전에 따라 자산 파일이 루트/와 assets/ 중 한쪽에
+        // 놓인다. 정규화된 URL 위치로 복사해 배포 배치를 고정한다.
+        const base = url.split("/").pop() ?? "";
+        const found = [join(clientOut, base), join(clientOut, "assets", base)]
+          .find((candidate) => existsSync(candidate));
+        if (!found) {
+          throw new Error(`model asset URL ${url} has no file in build output`);
+        }
+        mkdirSync(join(clientOut, "assets"), { recursive: true });
+        copyFileSync(found, target);
+      }
+    }
+  }
   const css = clientBuild.outputs.find((o) => o.path.endsWith(".css"));
   if (!entry) throw new Error("client entry output missing");
   const rel = (p: string) => p.replace(`${clientOut}/`, "");
