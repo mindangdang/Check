@@ -243,7 +243,7 @@ export type VisionJobEvent =
   | { type: "vision_dispatched"; measurementId: string }
   | { type: "vision_ready"; measurementId: string; complete: boolean }
   | { type: "vision_failed"; measurementId: string }
-  | { type: "vision_retry"; measurementId: string }
+  | { type: "vision_retry"; measurementId: string; manual?: boolean }
   | { type: "vision_cancelled"; measurementId: string };
 
 /** 최대 자동 재시도 포함 시도 횟수 (bounded retry) */
@@ -297,9 +297,11 @@ export function visionJobReducer(
       if (state.phase !== "VISION_FAILED" && state.phase !== "VISION_PARTIAL") {
         return state;
       }
-      if (state.attempts >= VISION_MAX_ATTEMPTS) return state;
+      // 자동 재시도는 상한을 지키되, 사용자가 직접 누른 재시도는 허용한다
+      if (state.attempts >= VISION_MAX_ATTEMPTS && !event.manual) return state;
       return {
         ...state,
+        attempts: event.manual ? 0 : state.attempts,
         phase: "VISION_PENDING",
         dispatchedIds: state.dispatchedIds.filter((id) => id !== event.measurementId),
       };
