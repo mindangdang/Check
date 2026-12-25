@@ -39,6 +39,7 @@ import {
 } from "./face/scoring";
 import {
   VISION_MAX_ATTEMPTS,
+  classifyVisionFailure,
   initialVisionJobState,
   visionJobReducer,
   type VisionJobEvent,
@@ -458,6 +459,10 @@ export function App() {
   } | null>(null);
   const sessionRef = useRef<typeof session>(null);
   sessionRef.current = session;
+  // 서버 AI 맞춤 설정 여부. config가 없는 환경(플랫폼 내장 분석)은 설정된 것으로 본다.
+  const visionConfigured =
+    (globalThis as { __OEMO_CONFIG__?: { visionConfigured?: boolean } })
+      .__OEMO_CONFIG__?.visionConfigured !== false;
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -668,6 +673,7 @@ export function App() {
 
   const dispatchVision = useCallback(
     async (attempt: number): Promise<void> => {
+      if (!visionConfigured) return;
       const payload = visionPayloadRef.current;
       if (!payload) return;
       const { measurementId } = payload;
@@ -781,12 +787,10 @@ export function App() {
         if (visionJobRef.current.measurementId !== measurementId) return;
         if (visionJobRef.current.phase === "VISION_CANCELLED") return;
         const message = e instanceof Error ? e.message : "";
-        // 일시적 실패는 한 번만 자동 재시도 (bounded retry)
-        if (
-          attempt < VISION_MAX_ATTEMPTS &&
-          !message.includes("FORBIDDEN") &&
-          !message.includes("VISION_CANCELLED")
-        ) {
+        const failure = classifyVisionFailure(message);
+        // 재시도 가능한 일시적 실패만 한 번 자동 재시도 (bounded retry).
+        // 미설정/인증 실패는 재시도해도 같으므로 즉시 종료한다.
+        if (attempt < VISION_MAX_ATTEMPTS && failure.retryable) {
           dispatchVisionJob({ type: "vision_failed", measurementId });
           dispatchVisionJob({ type: "vision_retry", measurementId });
           await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -798,25 +802,24 @@ export function App() {
         setVision((prev) => ({
           ...prev,
           phase: "VISION_FAILED",
-          error: message.includes("FORBIDDEN")
-            ? "소유자만 Vision 분석을 쓸 수 있어요. 기본 분석 점수는 그대로예요."
-            : message.includes("VISION_TIMEOUT")
-              ? "Vision 분석이 오래 걸려 중단했어요. 기본 분석 점수는 그대로예요."
-              : "Vision 분석에 실패했어요. 기본 분석 점수와 로컬 조언은 그대로예요.",
+          error: failure.userMessage,
+          retryable: failure.retryable,
         }));
       }
     },
-    [dispatchVisionJob, toast],
+    [dispatchVisionJob, toast, visionConfigured],
   );
 
   const retryVision = useCallback(() => {
+    if (!visionConfigured) return;
     const payload = visionPayloadRef.current;
     if (!payload) return;
     dispatchVisionJob({ type: "vision_retry", measurementId: payload.measurementId });
     void dispatchVision(1);
-  }, [dispatchVision, dispatchVisionJob]);
+  }, [dispatchVision, dispatchVisionJob, visionConfigured]);
 
   const optInVision = useCallback(() => {
+    if (!visionConfigured) return;
     // 촬영 후 동의한 경우에도 같은 사진으로 Vision을 시작할 수 있다
     toggleVisionConsent(true);
     const payload = visionPayloadRef.current;
@@ -829,7 +832,7 @@ export function App() {
       setVisionJob(visionJobRef.current);
     }
     void dispatchVision(1);
-  }, [dispatchVision, toggleVisionConsent]);
+  }, [dispatchVision, toggleVisionConsent, visionConfigured]);
 
   const cancelVision = useCallback(() => {
     const payload = visionPayloadRef.current;
@@ -865,7 +868,7 @@ export function App() {
         typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const consentAtCapture = visionConsentRef.current;
+      const consentAtCapture = visionConfigured && visionConsentRef.current;
       dispatchVisionJob({ type: "local_started", measurementId });
       const imgUrl = canvas.toDataURL("image/jpeg", 0.85);
       setScanning(true);
@@ -2145,6 +2148,10 @@ export function App() {
     } as Partial<StylingProfile>);
   };
   const handleAiToggle = (next: boolean) => {
+    if (!visionConfigured) {
+      toast("지금은 AI 맞춤 분석을 준비 중이에요");
+      return;
+    }
     if (!next) {
       // 철회는 즉시: 진행 중 분석 중단 + 서버 취소 + 다음 촬영부터 미전송
       if (visionPayloadRef.current) cancelVision();
@@ -2166,17 +2173,20 @@ export function App() {
       <div className="ai-toggle-text">
         <b>AI 맞춤 스타일링</b>
         <span>
-          {visionConsent
-            ? "켜짐 · 헤어·메이크업·분위기까지 봐요"
-            : "꺼짐 · 기본 분석만 기기 안에서 해요"}
+          {!visionConfigured
+            ? "지금은 AI 맞춤 분석을 준비 중이에요"
+            : visionConsent
+              ? "켜짐 · 헤어·메이크업·분위기까지 봐요"
+              : "꺼짐 · 기본 분석만 기기 안에서 해요"}
         </span>
       </div>
       <button
         type="button"
         role="switch"
-        aria-checked={visionConsent}
+        aria-checked={visionConfigured && visionConsent}
         aria-label="AI 맞춤 스타일링"
-        className={"switch" + (visionConsent ? " on" : "")}
+        disabled={!visionConfigured}
+        className={"switch" + (visionConfigured && visionConsent ? " on" : "")}
         onClick={() => handleAiToggle(!visionConsent)}
       >
         <span className="switch-knob" aria-hidden="true" />
@@ -2383,6 +2393,7 @@ export function App() {
               onRecapture={recaptureAfterFix}
               stylingOnly={session.stylingOnly}
               onFeedback={submitFeedback}
+              visionConfigured={visionConfigured}
             />
           )}
           {viewingRecord && (

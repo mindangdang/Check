@@ -185,6 +185,8 @@ export interface VisionState {
   complete: boolean;
   persisted: boolean;
   error: string | null;
+  /** 재시도해도 결과가 달라질 수 있는 실패인지 (미설정/인증 실패는 false) */
+  retryable?: boolean;
 }
 
 const RUBRIC_LEVEL_LABEL = [
@@ -205,6 +207,7 @@ export function AdvisorPanel({
   onRecapture,
   stylingOnly,
   onFeedback,
+  visionConfigured = true,
 }: {
   localAdvice: AppearanceAdvice;
   vision: VisionState;
@@ -218,6 +221,8 @@ export function AdvisorPanel({
     category: string,
     kind: RecommendationFeedbackKind,
   ) => Promise<boolean>;
+  /** 서버에 AI 맞춤 분석이 설정됐는지. false면 동의/재시도를 노출하지 않는다. */
+  visionConfigured?: boolean;
 }) {
   const [consent, setConsent] = useState(false);
   const [optingIn, setOptingIn] = useState(false);
@@ -378,13 +383,15 @@ export function AdvisorPanel({
               "기본 결과와 위 추천은 그대로예요. 같은 사진으로 AI 맞춤 분석만 다시 시도할 수 있어요."}
           </p>
           <div className="row">
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              onClick={onRetryVision}
-            >
-              AI 맞춤만 다시 시도
-            </button>
+            {visionConfigured && vision.retryable !== false && (
+              <button
+                className="btn btn-ghost btn-small"
+                type="button"
+                onClick={onRetryVision}
+              >
+                AI 맞춤만 다시 시도
+              </button>
+            )}
             <button
               className="btn btn-ghost btn-small"
               type="button"
@@ -403,7 +410,13 @@ export function AdvisorPanel({
         </p>
       )}
 
-      {vision.phase === "VISION_SKIPPED" && !vision.advice && (
+      {vision.phase === "VISION_SKIPPED" && !vision.advice && !visionConfigured && (
+        <div className="vision-consent">
+          <b>AI 맞춤 스타일링</b>
+          <p>지금은 AI 맞춤 분석을 준비 중이에요. 기본 분석과 위 추천은 그대로 쓸 수 있어요.</p>
+        </div>
+      )}
+      {vision.phase === "VISION_SKIPPED" && !vision.advice && visionConfigured && (
         <div className="vision-consent">
           <b>AI 맞춤 스타일링까지 받아보기</b>
           <p>

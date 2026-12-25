@@ -1704,6 +1704,10 @@ svg {
   border: 1px solid var(--line);
   transition: transform 0.18s ease;
 }
+.switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .switch.on {
   background: var(--ink);
   border-color: var(--ink);
