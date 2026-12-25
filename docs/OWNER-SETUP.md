@@ -100,58 +100,34 @@ AUTH_MODE=dev bun run dev   # 또는 production에서 ADMIN_USER_IDS에 본인 i
 클라이언트 채점 경로도 embedding 입력 전제라 일반 사용자 여정에
 연결되어 있지 않다 ([PRODUCTION.md](PRODUCTION.md) §2).
 
-## 5. Encoder 다운로드 (Hugging Face) 와 GPU
+## 5. CLIP 다운로드와 학습 (CPU-only, GPU 불필요)
 
-embedding 추출은 Python 파이프라인이 한다. 모델 가중치는 첫 실행 시
-자동 다운로드된다 (open_clip `pretrained="openai"` 또는 transformers
-`openai/clip-vit-base-patch32`). 미리 받아 두려면:
+상세: [CLIP-ENGINE.md](CLIP-ENGINE.md). Owner GPU 없음 전제.
 
 ```bash
-pip install open-clip-torch pillow numpy        # 또는 transformers torch pillow
-huggingface-cli download openai/clip-vit-base-patch32   # 선택, 캐시 선다운로드
-python3 training/encoder.py --images a.jpg b.jpg --out training/data/embeddings.json
+python3 -m venv training/.venv
+training/.venv/bin/pip install -r training/requirements.txt
+training/.venv/bin/python training/clip_pipeline.py download  # checksum 검증
+training/.venv/bin/python training/clip_pipeline.py bench
+training/.venv/bin/python training/clip_pipeline.py smoke     # fixture 기능 검증
 ```
 
-- 다운로드 위치는 기본 HF 캐시(`~/.cache/huggingface`)다. 레포에
-  가중치를 커밋하지 않는다.
-- **revision 고정과 checksum 기록이 아직 없다.** manifest의
-  `encoderRevision`/`encoderChecksum`은 `unverified-local`로 남는다.
-  CLIP 라이선스/상업 이용 조건도 배포 전 공식 확인이 필요하다.
-- **GPU 주의:** 현재 `training/encoder.py`는 device 선택 코드가 없어
-  GPU 서버에서도 CPU로 돈다. head 학습(`train.py`, numpy)은 CPU로
-  충분하다. GPU를 실제로 쓰려면 encoder에 device 배선이 먼저 필요하고,
-  그 전까지 GPU 서버 비용을 지출할 이유가 없다. 확인 명령:
-
-```bash
-python3 -c "import torch; print(torch.cuda.is_available())"  # True여도 현 코드는 CPU 실행
-```
+주의: openai/clip-vit-base-patch32 모델 카드는 배포 사용을
+out-of-scope로 명시한다. 연구용으로만 쓰고, production 전환 시
+Owner 승인 후 호환 Encoder(LAION CLIP 등)로 교체한다.
 
 ## 6. 학습 / 평가 / export
 
 ```bash
-# 기능 점검 (합성 데이터 — 품질 검증 아님)
-python3 training/train.py --synthetic-smoke --out /tmp/model-artifact
-
-# 실데이터 학습
-python3 training/train.py --data training/data/dataset.json --arch linear --out model-artifact/
-python3 training/train.py --data training/data/dataset.json --arch mlp --embedding-only --out model-artifact-mlp/
+training/.venv/bin/python training/clip_pipeline.py validate
+training/.venv/bin/python training/clip_pipeline.py embed --out training/data/embeddings.json
+training/.venv/bin/python training/clip_pipeline.py train-linear --embeddings training/data/embeddings.json
+training/.venv/bin/python training/clip_pipeline.py evaluate --embeddings training/data/embeddings.json
+training/.venv/bin/python training/clip_pipeline.py verify
 ```
 
-`dataset.json` 형식은 `training/train.py` docstring 참조:
-`samples[{id, subjectGroupId, gender, aestheticTier, embedding[512],
-localFeatures|null}]`, `pairs[{aId, bId, label: 1|0.5|0}]`.
-**embeddings.json + 라벨을 dataset.json으로 합치는 변환 스크립트는
-아직 없다** — 수작업 또는 신규 스크립트가 필요하다.
-
-export 산출물 (`model-artifact/`): `manifest.json`, `head.json`,
-`calibration.json`, `feature-schema.json`, `normalization.json`,
-`evaluation.json`, `checksum.txt`. 단, **이 artifact를 앱에 import하는
-경로가 아직 없다.** 앱 내 활성화는 Training Studio 학습 결과만
-가능하다. Python artifact는 오프라인 비교·보관용이다.
-
-평가 지표는 현재 train pairwise accuracy뿐이다 (독립 검증 아님).
-held-out 평가는 [BENCHMARK-REPORT.md](BENCHMARK-REPORT.md) 기준을
-따르고, 실측 전에는 어떤 수치도 품질 근거로 쓰지 않는다.
+라벨 등록은 `clip_pipeline.py label add|pair|anchor|list`.
+권한 확보 사진만, 합성/실제 구분 필수.
 
 ## 7. 재학습 / 모델 교체 / rollback
 
