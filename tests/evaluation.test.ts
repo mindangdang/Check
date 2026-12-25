@@ -216,10 +216,14 @@ describe("알고리즘 비교 (동일 입력·동일 기준선)", () => {
     const results = compareConfigurations(rows, [], presetVariants());
     const current = results.find((r) => r.name.startsWith("Current"));
     const legacy = results.find((r) => r.name.startsWith("Legacy"));
-    const arithmetic = results.find((r) => r.name.startsWith("Arithmetic"));
     expect(current?.meanDiffVsCurrent).toBeCloseTo(0, 9);
     expect(legacy?.n).toBe(3);
-    expect(arithmetic?.n).toBe(3);
+    // preset은 현행 점수에 유효한 파라미터만 탐색한다 (SCORE-10)
+    const names = presetVariants().map((v) => v.name).join(" ");
+    expect(names).not.toContain("bonus");
+    expect(names).not.toContain("Arithmetic");
+    const exponent = results.find((r) => r.name.includes("Visual exponent 0.35"));
+    expect(exponent?.meanDiffVsCurrent).not.toBeCloseTo(0, 9);
     const ablation = compareConfigurations(rows, [], featureAblationVariants());
     expect(ablation).toHaveLength(FEATURE_KEYS.length);
     expect(ablation.every((r) => r.n >= 0)).toBe(true);
@@ -235,19 +239,20 @@ describe("알고리즘 비교 (동일 입력·동일 기준선)", () => {
 });
 
 describe("preference 지표와 최적화 게이트", () => {
-  function pairData(count: number) {
+  function pairData(count: number, sharedSession = false) {
     const measurements: ExperimentMeasurement[] = [];
     const pairs: ExperimentPair[] = [];
     for (let i = 0; i < count; i++) {
+      const sessionId = sharedSession ? "s-pair" : `s-pair-${i}`;
       // V3 기본 점수는 컨디션(눈밑·눈 뜨임)이 아니라 현재 피부 표현을
       // 반영하므로, 선호 쌍도 국소 피부 지표 차이로 구성한다.
-      const good = measurement("s-pair", "pairwise_preference", {
+      const good = measurement(sessionId, "pairwise_preference", {
         underEyeDiff: 1,
         eyeOpenness: 0.36,
         rednessAreaRatio: 0.01,
         blemishAreaRatio: 0.005,
       });
-      const bad = measurement("s-pair", "pairwise_preference", {
+      const bad = measurement(sessionId, "pairwise_preference", {
         underEyeDiff: 14,
         eyeOpenness: 0.22,
         rednessAreaRatio: 0.09,
@@ -256,7 +261,7 @@ describe("preference 지표와 최적화 게이트", () => {
       });
       measurements.push(good, bad);
       pairs.push({
-        sessionId: "s-pair",
+        sessionId,
         measurementIdA: good.measurementId,
         measurementIdB: bad.measurementId,
         choice: "a",
@@ -316,5 +321,91 @@ describe("export", () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]).toContain("feature.underEyeDiff");
     expect(lines[1]).toContain("same_environment_repeat");
+  });
+});
+
+describe("release readiness: evaluation 누수·무효 파라미터 (SCORE-10)", () => {
+  test("한 세션으로 연결된 쌍은 group split 불가로 최적화를 실행하지 않는다", () => {
+    const measurements: ExperimentMeasurement[] = [];
+    const pairs: ExperimentPair[] = [];
+    for (let i = 0; i < 25; i++) {
+      const good = measurement("s-shared", "pairwise_preference", {
+        rednessAreaRatio: 0.01, blemishAreaRatio: 0.005,
+      });
+      const bad = measurement("s-shared", "pairwise_preference", {
+        rednessAreaRatio: 0.09, rednessIntensity: 12, blemishAreaRatio: 0.05,
+      });
+      measurements.push(good, bad);
+      pairs.push({
+        sessionId: "s-shared",
+        measurementIdA: good.measurementId,
+        measurementIdB: bad.measurementId,
+        choice: "a",
+      });
+    }
+    const repeat: ExperimentMeasurement[] = [];
+    for (const session of ["s-leak-repeat-1", "s-leak-repeat-2"]) {
+      for (let i = 0; i < 6; i++) {
+        repeat.push(measurement(session, "same_environment_repeat", {}));
+      }
+    }
+    const result = optimizeParameters({
+      measurements: [...measurements, ...repeat],
+      pairs,
+    });
+    expect(result.ran).toBe(false);
+    expect(result.reason).toContain("분리");
+  });
+
+  test("최적화 후보 파라미터는 현행 점수 유효 항목만 바꾼다", () => {
+    const measurements: ExperimentMeasurement[] = [];
+    const pairs: ExperimentPair[] = [];
+    for (let i = 0; i < 30; i++) {
+      const good = measurement(`s-opt-${i}`, "pairwise_preference", {
+        rednessAreaRatio: 0.01, blemishAreaRatio: 0.005,
+      });
+      const bad = measurement(`s-opt-${i}`, "pairwise_preference", {
+        rednessAreaRatio: 0.09, rednessIntensity: 12, blemishAreaRatio: 0.05,
+      });
+      measurements.push(good, bad);
+      pairs.push({
+        sessionId: `s-opt-${i}`,
+        measurementIdA: good.measurementId,
+        measurementIdB: bad.measurementId,
+        choice: "a",
+      });
+    }
+    const repeat: ExperimentMeasurement[] = [];
+    for (const session of ["s-opt2-repeat-1", "s-opt2-repeat-2"]) {
+      for (let i = 0; i < 6; i++) {
+        repeat.push(measurement(session, "same_environment_repeat", {
+          underEyeDiff: 5 + (i % 3) * 0.3,
+        }));
+      }
+    }
+    const result = optimizeParameters({
+      measurements: [...measurements, ...repeat],
+      pairs,
+    });
+    expect(result.ran).toBe(true);
+    expect(result.counts.trainPairs).toBeGreaterThan(0);
+    expect(result.counts.heldOutPairs).toBeGreaterThan(0);
+    expect(result.counts.trainPairs + result.counts.heldOutPairs).toBe(30);
+    for (const diff of result.paramDiffs) {
+      expect(diff.name).not.toContain("componentWeights");
+      expect(diff.name).not.toContain("conditionWeights");
+      expect(diff.name).not.toContain("fusionParameter");
+      expect(diff.name).not.toContain("bonus");
+      expect(diff.name).not.toContain("mapping");
+      expect(diff.name).not.toContain("coverageThreshold");
+    }
+  });
+
+  test("CSV 수식 주입 셀은 텍스트로 고정된다", () => {
+    const rows = [
+      measurement("=2+5", "same_environment_repeat"),
+    ];
+    const csv = measurementsToCsv(rows);
+    expect(csv).toContain("'=2+5");
   });
 });

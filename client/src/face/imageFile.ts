@@ -85,6 +85,10 @@ export interface ImageInputInfo {
 }
 
 const MAX_EDGE = 900;
+/** 디코딩 전 파일 크기 상한. 고해상도 원본을 무제한 디코딩하면
+ * 모바일 브라우저 메모리를 소진하므로, 상한 초과는 디코딩하지 않는다. */
+export const MAX_IMAGE_FILE_BYTES = 32 * 1024 * 1024;
+const DECODE_TIMEOUT_MS = 20000;
 
 export function loadImageFileWithInfo(
   file: File,
@@ -102,9 +106,11 @@ export function loadImageFileWithInfo(
       normalizedHeight: null,
       inferenceOk: null,
     };
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const ok = (canvas: HTMLCanvasElement) => {
       if (!done) {
         done = true;
+        if (timer) clearTimeout(timer);
         info.decodeOk = true;
         info.normalizedWidth = canvas.width;
         info.normalizedHeight = canvas.height;
@@ -114,6 +120,7 @@ export function loadImageFileWithInfo(
     const fail = () => {
       if (!done) {
         done = true;
+        if (timer) clearTimeout(timer);
         reject(new ImageDecodeError(info.format));
       }
     };
@@ -136,14 +143,21 @@ export function loadImageFileWithInfo(
       ok(c);
     };
     const fallback = () => {
+      if (done) return;
       const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
+        // Image 요소는 EXIF 방향을 기본 적용하는 브라우저가 대부분이나
+        // 보장되지 않으므로, 주 경로는 createImageBitmap(from-image)다.
         draw(img, img.naturalWidth, img.naturalHeight);
         URL.revokeObjectURL(url);
+        img.onload = null;
+        img.onerror = null;
       };
       img.onerror = () => {
         URL.revokeObjectURL(url);
+        img.onload = null;
+        img.onerror = null;
         fail();
       };
       img.src = url;
@@ -159,6 +173,10 @@ export function loadImageFileWithInfo(
           .catch(fallback);
       } else fallback();
     };
+    if (!Number.isFinite(file.size) || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) {
+      fail();
+      return;
+    }
     // 형식 판별은 decode를 막지 않는다(실패 시 안내 문구 구분용)
     file
       .slice(0, 16)
@@ -167,8 +185,10 @@ export function loadImageFileWithInfo(
         info.format = sniffImageFormat(new Uint8Array(buf));
       })
       .catch(() => undefined)
-      .finally(decode);
-    setTimeout(fail, 20000);
+      .finally(() => {
+        if (!done) decode();
+      });
+    timer = setTimeout(fail, DECODE_TIMEOUT_MS);
   });
 }
 

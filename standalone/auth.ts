@@ -66,12 +66,17 @@ interface Jwk {
 
 let jwksCache: { url: string; keys: Jwk[]; fetchedAt: number } | null = null;
 
-async function fetchJwks(url: string): Promise<Jwk[]> {
+async function fetchJwks(url: string, force = false): Promise<Jwk[]> {
   const now = Date.now();
-  if (jwksCache && jwksCache.url === url && now - jwksCache.fetchedAt < 10 * 60_000) {
+  if (
+    !force &&
+    jwksCache &&
+    jwksCache.url === url &&
+    now - jwksCache.fetchedAt < 10 * 60_000
+  ) {
     return jwksCache.keys;
   }
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
   if (!res.ok) throw new Error(`JWKS fetch failed: ${res.status}`);
   const body = (await res.json()) as { keys?: Jwk[] };
   const keys = body.keys ?? [];
@@ -124,11 +129,20 @@ export async function verifyBearerToken(
   if (!audOk) return null;
   if (typeof payload.sub !== "string" || payload.sub.length === 0) return null;
 
-  const keys = await fetchJwks(config.jwksUrl).catch(() => [] as Jwk[]);
+  let keys = await fetchJwks(config.jwksUrl).catch(() => [] as Jwk[]);
   const kid = typeof header.kid === "string" ? header.kid : undefined;
+  // 키 로테이션: 캐시에 없는 kid면 한 번 강제 재조회한다.
+  if (kid && keys.length > 0 && !keys.some((k) => k.kid === kid)) {
+    keys = await fetchJwks(config.jwksUrl, true).catch(() => keys);
+  }
   const candidates = kid ? keys.filter((k) => k.kid === kid) : keys;
   const signed = new TextEncoder().encode(`${headerSeg}.${payloadSeg}`);
-  const signature = base64UrlToBytes(signatureSeg);
+  let signature: Uint8Array;
+  try {
+    signature = base64UrlToBytes(signatureSeg);
+  } catch {
+    return null;
+  }
   for (const jwk of candidates) {
     try {
       const key = await crypto.subtle.importKey(

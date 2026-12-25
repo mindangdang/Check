@@ -1,16 +1,44 @@
 #!/usr/bin/env bash
 # 사용자별 SQLite 데이터 백업. 실행 중인 서버의 WAL을 포함해
-# sqlite3 VACUUM INTO로 일관된 스냅샷을 만든다.
+# VACUUM INTO로 일관된 스냅샷을 만들고, integrity_check와
+# sha256 manifest를 함께 남긴다.
 # 사용법: DATA_DIR=/data bash standalone/scripts/backup-data.sh [출력디렉터리]
+# sqlite3 CLI가 없으면 bun:sqlite로 대체한다 (배포 이미지 기본).
 set -euo pipefail
 DATA_DIR="${DATA_DIR:-./data}"
 OUT_DIR="${1:-./backups/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$OUT_DIR"
 shopt -s nullglob
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+vacuum_into() {
+  local src="$1" dst="$2"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$src" "VACUUM INTO '$dst'"
+  else
+    bun "$SCRIPT_DIR/sqlite-tool.ts" vacuum "$src" "$dst"
+  fi
+}
+
+integrity_ok() {
+  local file="$1"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    [ "$(sqlite3 "$file" 'PRAGMA integrity_check;')" = "ok" ]
+  else
+    bun "$SCRIPT_DIR/sqlite-tool.ts" integrity "$file"
+  fi
+}
+
 count=0
+: > "$OUT_DIR/manifest.sha256"
 for db in "$DATA_DIR"/users/*.db; do
   name="$(basename "$db")"
-  sqlite3 "$db" "VACUUM INTO '$OUT_DIR/$name'"
+  vacuum_into "$db" "$OUT_DIR/$name"
+  if ! integrity_ok "$OUT_DIR/$name"; then
+    echo "integrity_check failed: $name" >&2
+    exit 1
+  fi
+  (cd "$OUT_DIR" && sha256sum "$name" >> manifest.sha256)
   count=$((count + 1))
 done
-echo "backed up $count user database(s) to $OUT_DIR"
+echo "backed up $count user database(s) to $OUT_DIR (integrity ok)"

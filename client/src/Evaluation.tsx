@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { isDeveloperToolsEnabled } from "./camera";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 
@@ -119,6 +120,27 @@ function ParamInput({
   );
 }
 
+/* production 분리 게이트: 실서비스에서는 평가 화면과 실험 데이터
+ * 조회 자체를 차단한다. staging·로컬·?dev=1 옵트인에서만 열린다.
+ * 페이지 로드 시 한 번만 계산하므로 렌더 간 값이 바뀌지 않는다. */
+const DEV_TOOLS_ENABLED = (() => {
+  try {
+    const config = (
+      globalThis as {
+        __OEMO_CONFIG__?: { staging?: boolean; authMode?: string };
+      }
+    ).__OEMO_CONFIG__;
+    return isDeveloperToolsEnabled({
+      config,
+      search: window.location.search,
+      hostname: window.location.hostname,
+      storedOptIn: window.localStorage.getItem("oemo-dev-tools") === "1",
+    });
+  } catch {
+    return false;
+  }
+})();
+
 export function Evaluation({
   checks,
   toast,
@@ -126,6 +148,16 @@ export function Evaluation({
   checks: DailyCheckLike[];
   toast: (msg: string) => void;
 }) {
+  if (!DEV_TOOLS_ENABLED) {
+    return (
+      <section className="card" aria-label="개발자 평가">
+        <h2>개발자 평가</h2>
+        <p className="hint">
+          이 화면은 테스트 환경에서만 사용할 수 있어요.
+        </p>
+      </section>
+    );
+  }
   const queryClient = useQueryClient();
   const experiments = useQuery({
     queryKey: ["experiments"],

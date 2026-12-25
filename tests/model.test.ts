@@ -12,7 +12,9 @@ import {
   stateForStage,
 } from "../client/src/face/modelCore";
 import {
+  MAX_IMAGE_FILE_BYTES,
   decodeFailureMessage,
+  loadImageFileWithInfo,
   sniffImageFormat,
 } from "../client/src/face/imageFile";
 import {
@@ -235,5 +237,46 @@ describe("camera/model independence", () => {
     );
     expect(info.state).toBe("PERMISSION_DENIED");
     expect(info.policyBlocked).toBe(false);
+  });
+});
+
+describe("release readiness: single-flight reset·이미지 상한", () => {
+  test("진행 중 reset은 병렬 초기화를 만들지 않는다", async () => {
+    let calls = 0;
+    let release: (v: number) => void = () => undefined;
+    const flight = createSingleFlight(() => {
+      calls++;
+      return new Promise<number>((resolve) => { release = resolve; });
+    });
+    const first = flight.run();
+    flight.reset();
+    const second = flight.run();
+    expect(calls).toBe(1);
+    release(7);
+    expect(await first).toBe(7);
+    expect(await second).toBe(7);
+    flight.reset();
+    const third = flight.run();
+    expect(calls).toBe(2);
+    release(8);
+    expect(await third).toBe(8);
+  });
+  test("factory 동기 throw도 재시도 가능한 rejection이다", async () => {
+    let calls = 0;
+    const flight = createSingleFlight(async () => {
+      calls++;
+      if (calls === 1) throw new Error("sync-ish failure");
+      return calls;
+    });
+    await expect(flight.run()).rejects.toThrow("sync-ish failure");
+    expect(await flight.run()).toBe(2);
+  });
+  test("상한 초과 파일은 디코딩 전에 거부된다", async () => {
+    const big = new File(
+      [new Uint8Array(MAX_IMAGE_FILE_BYTES + 1)],
+      "big.jpg",
+      { type: "image/jpeg" },
+    );
+    await expect(loadImageFileWithInfo(big)).rejects.toThrow("image decode failed");
   });
 });

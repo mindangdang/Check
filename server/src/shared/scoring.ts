@@ -569,6 +569,10 @@ function featureWeightMultiplier(
 export function configHash(): string {
   const s = JSON.stringify({
     v: CONFIG_VERSION,
+    // 결측 상한·reliability 가중 상한·붉은기 하한 등 점수 동작 변경을
+    // snapshot hash로 구분한다 (버전명 승격은 별도 결정).
+    scoringBehavior: "coverage-cap+bounded-reliability+redness-floor-1",
+    neujohWeights: NEUJOH_CATEGORY_WEIGHTS,
     captureVersion: CAPTURE_CONFIG_VERSION,
     capture: CAPTURE_CONFIG,
     visual: CONFIG.visual,
@@ -598,7 +602,30 @@ export function configHash(): string {
 
 /* ---------- 순수 수학 ---------- */
 export function clamp(v: number, lo: number, hi: number): number {
+  // NaN은 하한으로 fail-closed 한다. NaN이 점수·reliability로 전파돼
+  // 비교 연산(>= 하한 등)을 우회하는 것을 막기 위함이다.
+  if (Number.isNaN(v)) return lo;
   return Math.max(lo, Math.min(hi, v));
+}
+/** 결측·저신뢰 재정규화 상한 (SCORE-01): 측정되지 않은 가중치만큼은
+ * 점수를 얻을 수 없다. coverage=1이면 상한 100으로 기존 점수 불변,
+ * coverage<1이면 재정규화 점수가 100*coverage를 넘지 못한다.
+ * 낮은 점수를 추가로 깎는 페널티가 아니라 상한만 적용한다. */
+export function coverageCappedScore(score: number, coverage: number): number {
+  return clamp(Math.min(score, 100 * clamp(coverage, 0, 1)), 0, 100);
+}
+/** reliability 가중의 영향 상한 (SCORE-01/02): reliability는 검증된
+ * 역분산이 아닌 heuristic이므로, 나쁜 항목의 reliability를 낮추는
+ * 것만으로 그 항목이 사실상 제거되지 않게 가중 배율을 [0.5, 1]로
+ * 제한한다. 모든 항목 reliability가 같으면 재정규화 결과는 불변이다. */
+export function reliabilityWeight(reliability: number): number {
+  return 0.5 + 0.5 * clamp(reliability, 0, 1);
+}
+function validReliability(
+  m: MeasuredFeature | undefined,
+): m is MeasuredFeature & { value: number } {
+  return !!m && m.valid && isNum(m.value) && isNum(m.reliability) &&
+    m.reliability >= CONFIG.featureReliabilityMin;
 }
 export function isNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
@@ -607,7 +634,7 @@ function sigmoid(t: number): number {
   return 1 / (1 + Math.exp(-t));
 }
 export function median(arr: number[]): number {
-  const s = arr.slice().sort((a, b) => a - b);
+  const s = arr.filter(isNum).slice().sort((a, b) => a - b);
   const n = s.length;
   if (!n) return NaN;
   if (n % 2) return s[(n - 1) / 2] ?? NaN;
@@ -616,16 +643,25 @@ export function median(arr: number[]): number {
   return a != null && b != null ? (a + b) / 2 : NaN;
 }
 export function baselineStat(values: number[], noiseFloor: number): BaselineStat {
-  const mu = median(values);
-  const mad = median(values.map((v) => Math.abs(v - mu)));
-  return { median: mu, mad, sigma: Math.max(1.4826 * mad, noiseFloor), n: values.length };
+  const vals = values.filter(isNum);
+  const mu = median(vals);
+  const mad = median(vals.map((v) => Math.abs(v - mu)));
+  const floor = isNum(noiseFloor) && noiseFloor > 0 ? noiseFloor : 1e-9;
+  return {
+    median: mu,
+    mad,
+    sigma: Math.max(isNum(mad) ? 1.4826 * mad : 0, floor),
+    n: vals.length,
+  };
 }
 export function zOf(x: number, stat: BaselineStat, direction: number): number {
+  if (!isNum(x) || !isNum(stat.median) || !isNum(stat.sigma) || stat.sigma <= 0) return 0;
   return clamp((direction * (x - stat.median)) / stat.sigma, -3, 3);
 }
 export function featureScoreFromZ(z: number, params?: ScoringParams | null): number {
+  if (!isNum(z)) return 0;
   const p = resolveScoringParams(params);
-  return 100 * sigmoid(p.mappingSlope * clamp(z, -3, 3) + p.mappingCenter);
+  return clamp(100 * sigmoid(p.mappingSlope * clamp(z, -3, 3) + p.mappingCenter), 0, 100);
 }
 /** Monotonic mapping: s(x)=100·sigmoid(k·direction·(x−center)) */
 export function monotonicScore(
@@ -634,7 +670,8 @@ export function monotonicScore(
   k: number,
   direction: 1 | -1 = 1,
 ): number {
-  return 100 * sigmoid(k * direction * (x - center));
+  if (!isNum(x) || !isNum(center) || !isNum(k)) return 0;
+  return clamp(100 * sigmoid(k * direction * (x - center)), 0, 100);
 }
 /** Optimal-range mapping: s(x)=100·exp(−0.5·((x−optimalCenter)/tolerance)²) */
 export function optimalRangeScore(
@@ -642,12 +679,14 @@ export function optimalRangeScore(
   optimalCenter: number,
   tolerance: number,
 ): number {
+  if (!isNum(x) || !isNum(optimalCenter) || !isNum(tolerance)) return 0;
   const t = Math.max(1e-9, tolerance);
-  return 100 * Math.exp(-0.5 * ((x - optimalCenter) / t) ** 2);
+  return clamp(100 * Math.exp(-0.5 * ((x - optimalCenter) / t) ** 2), 0, 100);
 }
 /** Noise-aware soft threshold. delta 기본 0 (실측 오차 모델 없음). */
 export function noiseSuppressZ(z: number, delta: number): number {
-  if (delta <= 0) return z;
+  if (!isNum(z)) return 0;
+  if (!isNum(delta) || delta <= 0) return z;
   return Math.sign(z) * Math.max(Math.abs(z) - delta, 0);
 }
 /** Generalized mean 융합. 가중치 0인 unavailable score는 제외한다. */
@@ -655,17 +694,21 @@ export function generalizedMean(
   entries: { value: number; weight: number }[],
   p: number,
 ): number | null {
-  const usable = entries.filter((e) => e.weight > 0 && isNum(e.value));
+  if (!isNum(p) || p <= 0) return null;
+  const usable = entries
+    .filter((e) => isNum(e.weight) && e.weight > 0 && isNum(e.value))
+    .map((e) => ({ value: clamp(e.value, 0, 100), weight: e.weight }));
   if (!usable.length) return null;
   const wSum = usable.reduce((s, e) => s + e.weight, 0);
   if (p === 1) {
     return usable.reduce((s, e) => s + (e.weight / wSum) * e.value, 0);
   }
   const inner = usable.reduce(
-    (s, e) => s + (e.weight / wSum) * Math.pow(Math.max(0, e.value), p),
+    (s, e) => s + (e.weight / wSum) * Math.pow(e.value, p),
     0,
   );
-  return Math.pow(inner, 1 / p);
+  const out = Math.pow(inner, 1 / p);
+  return isNum(out) ? clamp(out, 0, 100) : null;
 }
 /** 단조 calibration (현재 identity). 구간 선형 보간. */
 export function calibrate(x: number): number {
@@ -853,7 +896,8 @@ export function computeVisualScore(
     const m = visual[k];
     const w = c.weight * featureWeightMultiplier(resolved, k);
     totalWeight += w;
-    if (!m || !m.valid || !isNum(m.value) || m.reliability < CONFIG.featureReliabilityMin) {
+    const range = VISUAL_RANGES[k];
+    if (!validReliability(m) || m.value < range[0] || m.value > range[1]) {
       indicators[k] = null;
       return;
     }
@@ -862,17 +906,17 @@ export function computeVisualScore(
       resolved.visualSigmaScale *
       (c.normalization === "optimal-range" ? resolved.optimalToleranceScale : 1);
     const p = sigmoid((m.value - (c.mu + resolved.visualCenterShift * c.sigma)) / sigma);
-    const s = 100 * Math.pow(p, resolved.visualExponent);
+    const s = clamp(100 * Math.pow(p, resolved.visualExponent), 0, 100);
     indicators[k] = s;
-    sum += w * m.reliability * s;
-    weight += w * m.reliability;
+    sum += w * reliabilityWeight(m.reliability) * s;
+    weight += w * reliabilityWeight(m.reliability);
     coverageWeight += w;
   });
   const coverage = totalWeight > 0 ? coverageWeight / totalWeight : 0;
   if (coverage < resolved.coverageThreshold || weight <= 0) {
     return { score: null, indicators, coverage };
   }
-  return { score: sum / weight, indicators, coverage };
+  return { score: coverageCappedScore(sum / weight, coverage), indicators, coverage };
 }
 
 /* ---------- Hybrid 컴포넌트 (Geometry / Appearance) ---------- */
@@ -900,7 +944,8 @@ export function computeComponentScore(
       const m = visual[k];
       const w = c.weight * featureWeightMultiplier(resolved, k);
       totalWeight += w;
-      if (!m || !m.valid || !isNum(m.value) || m.reliability < CONFIG.featureReliabilityMin) {
+      const range = VISUAL_RANGES[k];
+      if (!validReliability(m) || m.value < range[0] || m.value > range[1]) {
         indicators[k] = null;
         return;
       }
@@ -910,10 +955,10 @@ export function computeComponentScore(
         resolved.visualSigmaScale *
         (c.mapping === "optimal_range" ? resolved.optimalToleranceScale : 1);
       const p = sigmoid((m.value - (c.mu + resolved.visualCenterShift * c.sigma)) / sigma);
-      const s = 100 * Math.pow(p, resolved.visualExponent);
+      const s = clamp(100 * Math.pow(p, resolved.visualExponent), 0, 100);
       indicators[k] = s;
-      sum += w * m.reliability * s;
-      weight += w * m.reliability;
+      sum += w * reliabilityWeight(m.reliability) * s;
+      weight += w * reliabilityWeight(m.reliability);
       coverageWeight += w;
       effectiveWeight += w * clamp(m.reliability, 0, 1);
     },
@@ -925,7 +970,7 @@ export function computeComponentScore(
     effective >= resolved.effectiveCoverageThreshold &&
     weight > 0;
   return {
-    score: available ? sum / weight : null,
+    score: available ? coverageCappedScore(sum / weight, coverage) : null,
     coverage,
     effectiveCoverage: effective,
     indicators,
@@ -953,16 +998,21 @@ function indicatorScore(
   mu: number,
   sigma: number,
   params?: ScoringParams | null,
+  key?: VisualKey,
 ): number | null {
   const resolved = resolveScoringParams(params);
-  if (!m || !m.valid || !isNum(m.value) || m.reliability < CONFIG.featureReliabilityMin) {
-    return null;
+  if (!validReliability(m)) return null;
+  // client 산출값이 서버 허용 범위 밖이면 포화시켜 쓰지 않고 결측으로
+  // 처리한다 (client/server parity: extract도 같은 범위로 검증한다).
+  if (key) {
+    const range = VISUAL_RANGES[key];
+    if (m.value < range[0] || m.value > range[1]) return null;
   }
   const p = sigmoid(
     (m.value - (mu + resolved.visualCenterShift * sigma)) /
       (sigma * resolved.visualSigmaScale),
   );
-  return 100 * Math.pow(p, resolved.visualExponent);
+  return clamp(100 * Math.pow(p, resolved.visualExponent), 0, 100);
 }
 
 /** 국소 붉은기 표현 점수 R. 면적 비율이 주 지표, 강도(p95 잔차)가
@@ -977,7 +1027,10 @@ export function rednessPresentationScore(
   if (isNum(intensityP95) && intensityP95 > 10) {
     score *= Math.exp(-(intensityP95 - 10) / 25);
   }
-  return clamp(score, 0, 98);
+  // 하한 완화 (SCORE-03): 블러셔·혈색·조명 색상과 구분할 수 없는
+  // 신호가 피부 하위점수를 0점 근처까지 붕괴시키지 않게 한다.
+  // 실측 calibration 전까지의 보수적 하한이며 상한 98은 유지한다.
+  return clamp(score, 25, 98);
 }
 /** 국소 잡티 표현 점수 B. 노이즈 하한(1%) 이하 감점 없음. 초기 실험값. */
 export function blemishPresentationScore(areaRatio: number | null): number | null {
@@ -1000,59 +1053,110 @@ export function computeLocalCategories(
   measured: Record<string, MeasuredFeature>,
   params?: ScoringParams | null,
 ): LocalCategoryResult {
+  const resolved = resolveScoringParams(params);
+  // 평가 파라미터(featureWeightMultipliers·coverageThreshold·
+  // effectiveCoverageThreshold)가 현행 기본 점수에 실제로 연결되도록
+  // H·S 가중치와 coverage 게이트에 반영한다 (SCORE-10). 기본값에서는
+  // 기존 가중치·0.6/0.3 게이트와 동일하다.
+  const mult = (key: string) => featureWeightMultiplier(resolved, key);
   // H_local: 좌우 균형(대칭 과대평가 금지)·윤곽·눈가 인상.
   // 특징적인 이목구비의 효과는 로컬 proxy로 측정할 수 없어 Vision H가 보완한다.
   const harmonyParts: { score: number | null; weight: number; reliability: number }[] = [
-    { score: indicatorScore(visual.facialBalance, -0.04, 0.025, params), weight: 0.3, reliability: visual.facialBalance?.reliability ?? 0 },
-    { score: indicatorScore(visual.contour, 0.45, 0.25, params), weight: 0.35, reliability: visual.contour?.reliability ?? 0 },
-    { score: indicatorScore(visual.eyeVitality, 0.255, 0.045, params), weight: 0.35, reliability: visual.eyeVitality?.reliability ?? 0 },
+    { score: indicatorScore(visual.facialBalance, -0.04, 0.025, resolved, "facialBalance"), weight: 0.3 * mult("facialBalance"), reliability: visual.facialBalance?.reliability ?? 0 },
+    { score: indicatorScore(visual.contour, 0.45, 0.25, resolved, "contour"), weight: 0.35 * mult("contour"), reliability: visual.contour?.reliability ?? 0 },
+    { score: indicatorScore(visual.eyeVitality, 0.255, 0.045, resolved, "eyeVitality"), weight: 0.35 * mult("eyeVitality"), reliability: visual.eyeVitality?.reliability ?? 0 },
   ];
   let hSum = 0;
   let hWeight = 0;
-  let hCoverage = 0;
+  let hCoverageWeight = 0;
+  let hEffectiveWeight = 0;
+  const hTotalWeight = harmonyParts.reduce((sum, part) => sum + part.weight, 0);
   for (const part of harmonyParts) {
-    if (part.score == null) continue;
-    hSum += part.weight * clamp(part.reliability, 0, 1) * part.score;
-    hWeight += part.weight * clamp(part.reliability, 0, 1);
-    hCoverage += part.weight;
+    if (part.score == null || part.weight <= 0) continue;
+    const rw = reliabilityWeight(part.reliability);
+    hSum += part.weight * rw * part.score;
+    hWeight += part.weight * rw;
+    hCoverageWeight += part.weight;
+    hEffectiveWeight += part.weight * clamp(part.reliability, 0, 1);
   }
-  const harmony = hCoverage >= 0.6 - 1e-9 && hWeight > 0 ? hSum / hWeight : null;
+  const hCoverage = hTotalWeight > 0 ? hCoverageWeight / hTotalWeight : 0;
+  const hEffective = hTotalWeight > 0 ? hEffectiveWeight / hTotalWeight : 0;
+  const harmony =
+    hCoverage >= resolved.coverageThreshold - 1e-9 &&
+    hEffective >= resolved.effectiveCoverageThreshold &&
+    hWeight > 0
+      ? coverageCappedScore(hSum / hWeight, hCoverage)
+      : null;
 
   // S_local: U/R/B/T/L 하위 점수. 측정 불가 항목은 100점 처리하지
-  // 않고 coverage로 드러내며, 확보 가중치가 60% 미만이면 S 자체를
-  // unavailable로 둔다. R·B가 모두 없으면 국소 평가가 불가능하므로
-  // 역시 unavailable (전역 균일도만으로 피부 점수를 만들지 않는다).
+  // 않고 coverage로 드러내며, 확보 가중치가 coverage 하한 미만이면
+  // S 자체를 unavailable로 둔다. R·B가 모두 없으면 국소 평가가
+  // 불가능하므로 역시 unavailable (전역 균일도만으로 피부 점수를
+  // 만들지 않는다). 각 하위점수는 원천 feature reliability로 가중한다
+  // (SCORE-02: 블러 등으로 reliability가 낮은 항목이 무가중으로
+  // 점수를 끌어올리지 못하게, 단 가중 영향은 reliabilityWeight로 제한).
   const measuredValue = (key: string): number | null => {
     const m = measured[key];
-    return m && m.valid && isNum(m.value) && m.reliability >= CONFIG.featureReliabilityMin
-      ? m.value
-      : null;
+    return validReliability(m) && isValidFeatureValue(key, m.value) ? m.value : null;
   };
+  const relOf = (m: MeasuredFeature | undefined): number =>
+    m && isNum(m.reliability) ? clamp(m.reliability, 0, 1) : 0;
   const sub: SkinSubScores = {
-    uniformity: indicatorScore(visual.skinUniformity, -5.0, 2.0, params),
+    uniformity: indicatorScore(visual.skinUniformity, -5.0, 2.0, resolved, "skinUniformity"),
     redness: rednessPresentationScore(
       measuredValue("rednessAreaRatio"),
       measuredValue("rednessIntensity"),
     ),
     blemish: blemishPresentationScore(measuredValue("blemishAreaRatio")),
-    texture: indicatorScore(visual.skinTexture, -0.35, 0.2, params),
-    shine: indicatorScore(visual.glossOptimal, -4, 5, params),
+    texture: indicatorScore(visual.skinTexture, -0.35, 0.2, resolved, "skinTexture"),
+    shine: indicatorScore(visual.glossOptimal, -4, 5, resolved, "glossOptimal"),
     coverage: 0,
   };
+  const subReliability: Record<keyof typeof SKIN_SUBSCORE_WEIGHTS, number> = {
+    uniformity: relOf(visual.skinUniformity),
+    // 강도(p95)가 함께 쓰인 경우 더 낮은 쪽 reliability를 따른다
+    redness: Math.min(
+      relOf(measured.rednessAreaRatio),
+      measuredValue("rednessIntensity") != null
+        ? relOf(measured.rednessIntensity)
+        : 1,
+    ),
+    blemish: relOf(measured.blemishAreaRatio),
+    texture: relOf(visual.skinTexture),
+    shine: relOf(visual.glossOptimal),
+  };
+  const subMultiplierKey: Record<keyof typeof SKIN_SUBSCORE_WEIGHTS, string> = {
+    uniformity: "skinUniformity",
+    redness: "rednessAreaRatio",
+    blemish: "blemishAreaRatio",
+    texture: "skinTexture",
+    shine: "glossOptimal",
+  };
   const entries: { value: number; weight: number }[] = [];
+  let skinTotalWeight = 0;
+  let skinEffectiveWeight = 0;
   (Object.keys(SKIN_SUBSCORE_WEIGHTS) as (keyof typeof SKIN_SUBSCORE_WEIGHTS)[]).forEach(
     (k) => {
+      const w = SKIN_SUBSCORE_WEIGHTS[k] * mult(subMultiplierKey[k]);
+      skinTotalWeight += w;
       const v = sub[k];
-      if (isNum(v)) {
-        entries.push({ value: v, weight: SKIN_SUBSCORE_WEIGHTS[k] });
-        sub.coverage += SKIN_SUBSCORE_WEIGHTS[k];
+      if (isNum(v) && w > 0) {
+        entries.push({ value: v, weight: w * reliabilityWeight(subReliability[k]) });
+        sub.coverage += w;
+        skinEffectiveWeight += w * subReliability[k];
       }
     },
   );
-  const skin =
-    sub.coverage >= 0.6 - 1e-9 && (sub.redness != null || sub.blemish != null)
+  sub.coverage = skinTotalWeight > 0 ? sub.coverage / skinTotalWeight : 0;
+  const skinEffective =
+    skinTotalWeight > 0 ? skinEffectiveWeight / skinTotalWeight : 0;
+  const skinRaw =
+    sub.coverage >= resolved.coverageThreshold - 1e-9 &&
+    skinEffective >= resolved.effectiveCoverageThreshold &&
+    (sub.redness != null || sub.blemish != null)
       ? generalizedMean(entries, SKIN_FUSION_P)
       : null;
+  const skin = skinRaw == null ? null : coverageCappedScore(skinRaw, sub.coverage);
 
   const localScore =
     harmony != null && skin != null
@@ -1081,7 +1185,7 @@ export function computeNeujohScore(
   const keys = Object.keys(NEUJOH_CATEGORY_WEIGHTS) as NeujohCategoryKey[];
   if (keys.some((k) => !isNum(categories[k]))) return null;
   const entries = keys.map((k) => ({
-    value: categories[k] as number,
+    value: clamp(categories[k] as number, 0, 100),
     weight: NEUJOH_CATEGORY_WEIGHTS[k],
   }));
   const raw =
@@ -1133,6 +1237,15 @@ export function computeHybridScore(
 ): HybridResult {
   const resolved = resolveScoringParams(params);
   const fusionP = p ?? resolved.fusionParameter;
+  if (!isNum(geometry) || !isNum(appearance)) {
+    return {
+      score: 0, rawScore: 0, bonus: 0,
+      weights: hybridWeights(0, resolved), provisional: true,
+    };
+  }
+  geometry = clamp(geometry, 0, 100);
+  appearance = clamp(appearance, 0, 100);
+  condition = isNum(condition) ? clamp(condition, 0, 100) : null;
   const provisional =
     condition == null || baseline.effectiveDays < CONFIG.baseline.requiredDays;
   const blend = provisional
@@ -1379,14 +1492,18 @@ export function computeConditionScore(
   const memberships = effectiveMemberships(resolved);
   // 동일 기준선 snapshot에서 noise floor만 바꿔 비교할 수 있도록
   // 저장된 MAD로 sigma를 재계산한다: sigma=max(1.4826*MAD, floor*scale)
-  const sigmaOf = (stat: BaselineStat, noiseFloor: number): number =>
-    isNum(stat.mad)
-      ? Math.max(1.4826 * stat.mad, noiseFloor * resolved.noiseFloorScale)
+  const sigmaOf = (stat: BaselineStat, noiseFloor: number): number => {
+    const floor = isNum(noiseFloor) && noiseFloor > 0 ? noiseFloor : 1e-9;
+    const fromMad = isNum(stat.mad)
+      ? Math.max(1.4826 * stat.mad, floor * resolved.noiseFloorScale)
       : stat.sigma;
+    return isNum(fromMad) && fromMad > 0 ? fromMad : floor;
+  };
   const zWithFloor = (x: number, stat: BaselineStat, direction: number, noiseFloor: number) =>
     clamp((direction * (x - stat.median)) / sigmaOf(stat, noiseFloor), -3, 3);
   const catSum: Record<CategoryKey, number> = { puffiness: 0, skin: 0, fatigue: 0 };
   const catWeight: Record<CategoryKey, number> = { puffiness: 0, skin: 0, fatigue: 0 };
+  const catRelWeight: Record<CategoryKey, number> = { puffiness: 0, skin: 0, fatigue: 0 };
   const catCoverageWeight: Record<CategoryKey, number> = { puffiness: 0, skin: 0, fatigue: 0 };
   const catTotalWeight: Record<CategoryKey, number> = { puffiness: 0, skin: 0, fatigue: 0 };
   for (const key of FEATURE_KEYS) {
@@ -1416,7 +1533,11 @@ export function computeConditionScore(
       continue;
     }
     const adaptiveStat = baseline.adaptive[key];
-    if (!adaptiveStat || adaptiveStat.n < 3) {
+    if (
+      !adaptiveStat || adaptiveStat.n < 3 ||
+      !isNum(adaptiveStat.median) || !isNum(adaptiveStat.sigma) ||
+      adaptiveStat.sigma <= 0
+    ) {
       details[key] = { excluded: true, reasons: ["기준선 표본 부족"] };
       continue;
     }
@@ -1447,8 +1568,9 @@ export function computeConditionScore(
       reliability,
     };
     for (const [cat, w] of Object.entries(memberships[key] ?? {}) as [CategoryKey, number][]) {
-      catSum[cat] += w * reliability * fs;
-      catWeight[cat] += w * reliability;
+      catSum[cat] += w * reliabilityWeight(reliability) * fs;
+      catWeight[cat] += w * reliabilityWeight(reliability);
+      catRelWeight[cat] += w * reliability;
       catCoverageWeight[cat] += w;
     }
     const msg = FEATURE_MESSAGES[key];
@@ -1468,13 +1590,13 @@ export function computeConditionScore(
   (Object.keys(CONFIG.conditionWeights) as CategoryKey[]).forEach((k) => {
     coverage[k] = catTotalWeight[k] > 0 ? catCoverageWeight[k] / catTotalWeight[k] : 0;
     effectiveCoverage[k] =
-      catTotalWeight[k] > 0 ? catWeight[k] / catTotalWeight[k] : 0;
+      catTotalWeight[k] > 0 ? catRelWeight[k] / catTotalWeight[k] : 0;
     if (
       coverage[k] >= resolved.coverageThreshold - 1e-9 &&
       effectiveCoverage[k] >= resolved.effectiveCoverageThreshold &&
       catWeight[k] > 0
     ) {
-      categories[k] = catSum[k] / catWeight[k];
+      categories[k] = coverageCappedScore(catSum[k] / catWeight[k], coverage[k]);
     } else {
       allAvailable = false;
     }
@@ -1543,14 +1665,17 @@ export function computeContributions(
 export function reflectionError(
   pairs: [{ x: number; y: number }, { x: number; y: number }][],
 ): number {
-  if (!pairs.length) return NaN;
+  const valid = pairs.filter((p) =>
+    [p[0].x, p[0].y, p[1].x, p[1].y].every(isNum),
+  );
+  if (!valid.length) return NaN;
   let sum = 0;
-  pairs.forEach((p) => {
+  valid.forEach((p) => {
     const dx = p[0].x + p[1].x;
     const dy = p[0].y - p[1].y;
     sum += Math.sqrt(dx * dx + dy * dy);
   });
-  return sum / pairs.length;
+  return sum / valid.length;
 }
 
 /* ---------- 통합 ---------- */
@@ -1577,22 +1702,34 @@ export function buildFaceScoreResult(
   params?: ScoringParams | null,
 ): FaceScoreResult {
   const resolved = resolveScoringParams(params);
-  const baseline =
+  const rawBaseline =
     input.baselineOverride ??
     extractBaseline(input.history ?? [], {
       todayKey: input.todayKey,
       slot: input.slot,
       persistedAnchor: input.persistedAnchor ?? null,
     });
-  const validMeasured = FEATURE_KEYS.filter((k) => {
-    const m = input.measured[k];
-    return m?.valid && isNum(m.value) && m.reliability >= CONFIG.featureReliabilityMin;
-  });
+  // 저장 snapshot이 손상돼 NaN이 들어와도 점수·품질 지표로 전파하지 않는다
+  const baseline: BaselineSnapshot = {
+    ...rawBaseline,
+    effectiveDays: isNum(rawBaseline.effectiveDays)
+      ? Math.max(0, Math.floor(rawBaseline.effectiveDays))
+      : 0,
+    anchorDays: isNum(rawBaseline.anchorDays)
+      ? Math.max(0, Math.floor(rawBaseline.anchorDays))
+      : 0,
+    reliability: clamp(rawBaseline.reliability, 0, 1),
+  };
+  const validMeasured = FEATURE_KEYS.filter((k) =>
+    validReliability(input.measured[k]),
+  );
   const featureCoverage = validMeasured.length / FEATURE_KEYS.length;
   const effectiveCoverage =
     FEATURE_KEYS.reduce((s, k) => {
       const m = input.measured[k];
-      return s + (m?.valid && isNum(m.value) ? clamp(m.reliability, 0, 1) : 0);
+      return s + (m?.valid && isNum(m.value) && isNum(m.reliability)
+        ? clamp(m.reliability, 0, 1)
+        : 0);
     }, 0) / FEATURE_KEYS.length;
   const captureQuality = clamp(input.quality.capture, 0, 1);
   const poseQuality = clamp(input.quality.pose, 0, 1);
@@ -1695,7 +1832,9 @@ export function buildFaceScoreResult(
   // status provisional = 기본 분석 점수 (Vision-enhanced 아님).
   // 기준선 부족을 뜻하지 않는다.
   result.status = "provisional";
-  result.visualImpressionScore = local.skin;
+  // 필드 의미 정정 (SCORE-09): visualImpressionScore는 피부 점수가
+  // 아니라 legacy visual 점수다. 피부 점수는 localCategories.skin.
+  result.visualImpressionScore = visual.score;
 
   // 개인 컨디션: 기준선 대비 변화. 최종 느좋력에 합산하지 않는다.
   const condition = computeConditionScore(input.measured, baseline, resolved);
@@ -1753,6 +1892,23 @@ export function buildFaceScoreResult(
     result.legacyScore = hybrid.score;
     result.weights = hybrid.weights;
     result.alpha = hybrid.weights.condition;
+    // shapley는 legacy hybrid 컴포넌트가 모두 있을 때만 계산한다
+    // (항상 null이던 필드 정정). 컨디션이 없으면 null이 정당하다.
+    result.shapley =
+      baselineSufficient && condition.score != null
+        ? shapleyAttribution(
+            {
+              geometry: geometry.score,
+              appearance: appearance.score,
+              condition: condition.score,
+            },
+            hybrid.weights,
+            baselineBlend(baseline.effectiveDays, baseline.reliability),
+            resolved.fusionParameter,
+            75,
+            resolved,
+          )
+        : null;
   }
   return result;
 }
@@ -1783,11 +1939,13 @@ export function visualFromLegacy(
   const out: Partial<Record<VisualKey, MeasuredFeature>> = {};
   (Object.keys(VISUAL_RANGES) as VisualKey[]).forEach((k) => {
     const v = raw[k];
+    const range = VISUAL_RANGES[k];
+    const valid = isNum(v) && v >= range[0] && v <= range[1];
     out[k] = {
-      value: isNum(v) ? v : null,
-      reliability,
-      valid: isNum(v),
-      reasons: isNum(v) ? [] : ["측정값 없음"],
+      value: valid ? v : null,
+      reliability: clamp(reliability, 0, 1),
+      valid,
+      reasons: valid ? [] : [isNum(v) ? "유효 범위 밖 값" : "측정값 없음"],
     };
   });
   return out;
@@ -1839,7 +1997,7 @@ export function preferencePriorWeights(): Record<string, number> {
   return prior;
 }
 export function trainPreferenceModel(pairs: PreferencePair[]): PreferenceModel {
-  const usable = pairs.filter((p) => p.choice !== "tie");
+  const usable = pairs.filter((p) => p.choice === "a" || p.choice === "b");
   const prior = preferencePriorWeights();
   if (usable.length < PREFERENCE_MIN_PAIRS) {
     return {

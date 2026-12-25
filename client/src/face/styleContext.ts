@@ -15,6 +15,9 @@ import type {
 import type { Landmark } from "./extract";
 
 function rgbToHsl(r: number, g: number, b: number): HslSample {
+  const safe = (v: number) =>
+    Number.isFinite(v) ? Math.min(255, Math.max(0, v)) : 0;
+  r = safe(r); g = safe(g); b = safe(b);
   const rn = r / 255;
   const gn = g / 255;
   const bn = b / 255;
@@ -208,35 +211,68 @@ export function sampleStyleContext(
  * 박스를 확장해 JPEG data URL로 만든다. Vision 분석 동의 시에만
  * 서버로 전송되며, 평소에는 기기 메모리에만 둔다.
  */
+function clampedCrop(
+  w: number,
+  h: number,
+  box: { x0: number; x1: number; y0: number; y1: number } | undefined,
+  pad: { left: number; right: number; top: number; bottom: number },
+): { x0: number; y0: number; cw: number; ch: number } {
+  let x0 = 0;
+  let y0 = 0;
+  let x1 = w;
+  let y1 = h;
+  if (
+    box &&
+    [box.x0, box.x1, box.y0, box.y1].every((v) => Number.isFinite(v)) &&
+    box.x1 > box.x0 && box.y1 > box.y0
+  ) {
+    const faceW = box.x1 - box.x0;
+    const faceH = box.y1 - box.y0;
+    x0 = Math.max(0, Math.min(w - 1, box.x0 - faceW * pad.left));
+    x1 = Math.max(x0 + 1, Math.min(w, box.x1 + faceW * pad.right));
+    y0 = Math.max(0, Math.min(h - 1, box.y0 - faceH * pad.top));
+    y1 = Math.max(y0 + 1, Math.min(h, box.y1 + faceH * pad.bottom));
+  }
+  return {
+    x0: Math.floor(x0),
+    y0: Math.floor(y0),
+    cw: Math.max(1, Math.round(x1 - x0)),
+    ch: Math.max(1, Math.round(y1 - y0)),
+  };
+}
+function roiDataUrl(
+  canvas: HTMLCanvasElement,
+  box: { x0: number; x1: number; y0: number; y1: number } | undefined,
+  maxDim: number,
+  pad: { left: number; right: number; top: number; bottom: number },
+  quality: number,
+): string {
+  const w = canvas.width;
+  const h = canvas.height;
+  const { x0, y0, cw, ch } = clampedCrop(w, h, box, pad);
+  const cappedMaxDim = Number.isFinite(maxDim)
+    ? Math.max(64, Math.min(1024, maxDim))
+    : 768;
+  const scale = Math.min(1, cappedMaxDim / Math.max(cw, ch));
+  const out = document.createElement("canvas");
+  out.width = Math.max(1, Math.round(cw * scale));
+  out.height = Math.max(1, Math.round(ch * scale));
+  const ctx = out.getContext("2d");
+  if (!ctx) return canvas.toDataURL("image/jpeg", quality);
+  ctx.drawImage(canvas, x0, y0, cw, ch, 0, 0, out.width, out.height);
+  return out.toDataURL("image/jpeg", quality);
+}
+
 export function styleRoiDataUrl(
   canvas: HTMLCanvasElement,
   box: { x0: number; x1: number; y0: number; y1: number } | undefined,
   maxDim = 768,
 ): string {
-  const w = canvas.width;
-  const h = canvas.height;
-  let x0 = 0;
-  let y0 = 0;
-  let x1 = w;
-  let y1 = h;
-  if (box) {
-    const faceW = box.x1 - box.x0;
-    const faceH = box.y1 - box.y0;
-    x0 = Math.max(0, box.x0 - faceW * 0.55);
-    x1 = Math.min(w, box.x1 + faceW * 0.55);
-    y0 = Math.max(0, box.y0 - faceH * 0.45);
-    y1 = Math.min(h, box.y1 + faceH * 0.85);
-  }
-  const cw = Math.max(1, Math.round(x1 - x0));
-  const ch = Math.max(1, Math.round(y1 - y0));
-  const scale = Math.min(1, maxDim / Math.max(cw, ch));
-  const out = document.createElement("canvas");
-  out.width = Math.round(cw * scale);
-  out.height = Math.round(ch * scale);
-  const ctx = out.getContext("2d");
-  if (!ctx) return canvas.toDataURL("image/jpeg", 0.82);
-  ctx.drawImage(canvas, x0, y0, cw, ch, 0, 0, out.width, out.height);
-  return out.toDataURL("image/jpeg", 0.82);
+  return roiDataUrl(
+    canvas, box, maxDim,
+    { left: 0.55, right: 0.55, top: 0.45, bottom: 0.85 },
+    0.82,
+  );
 }
 
 /** Face ROI 크롭: 얼굴 중심 확대. Vision 동의 시 Style ROI와 함께 전송된다. */
@@ -245,28 +281,9 @@ export function faceRoiDataUrl(
   box: { x0: number; x1: number; y0: number; y1: number } | undefined,
   maxDim = 640,
 ): string {
-  const w = canvas.width;
-  const h = canvas.height;
-  let x0 = 0;
-  let y0 = 0;
-  let x1 = w;
-  let y1 = h;
-  if (box) {
-    const faceW = box.x1 - box.x0;
-    const faceH = box.y1 - box.y0;
-    x0 = Math.max(0, box.x0 - faceW * 0.18);
-    x1 = Math.min(w, box.x1 + faceW * 0.18);
-    y0 = Math.max(0, box.y0 - faceH * 0.18);
-    y1 = Math.min(h, box.y1 + faceH * 0.12);
-  }
-  const cw = Math.max(1, Math.round(x1 - x0));
-  const ch = Math.max(1, Math.round(y1 - y0));
-  const scale = Math.min(1, maxDim / Math.max(cw, ch));
-  const out = document.createElement("canvas");
-  out.width = Math.round(cw * scale);
-  out.height = Math.round(ch * scale);
-  const ctx = out.getContext("2d");
-  if (!ctx) return canvas.toDataURL("image/jpeg", 0.85);
-  ctx.drawImage(canvas, x0, y0, cw, ch, 0, 0, out.width, out.height);
-  return out.toDataURL("image/jpeg", 0.85);
+  return roiDataUrl(
+    canvas, box, maxDim,
+    { left: 0.18, right: 0.18, top: 0.18, bottom: 0.12 },
+    0.85,
+  );
 }

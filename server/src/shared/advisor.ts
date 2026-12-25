@@ -113,7 +113,20 @@ export interface AdvisorUserContext {
   referenceAvailable: boolean;
 }
 
-const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+const clamp01 = (v: number) =>
+  Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;
+const isFiniteNum = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
+/** 색상 샘플이 유효한 HSL 범위일 때만 사용한다 (NaN 추정 금지) */
+function validHsl(c: HslSample | null | undefined): HslSample | null {
+  if (!c) return null;
+  return isFiniteNum(c.h) && c.h >= 0 && c.h <= 360 &&
+    isFiniteNum(c.s) && c.s >= 0 && c.s <= 1 &&
+    isFiniteNum(c.l) && c.l >= 0 && c.l <= 1 &&
+    typeof c.hex === "string" && /^#[0-9a-fA-F]{6}$/.test(c.hex)
+    ? c
+    : null;
+}
 
 /** 추천 우선순위 heuristic. 모든 입력 0..1 정규화. */
 export function recommendationPriority(input: {
@@ -169,8 +182,8 @@ function finalize(candidates: Candidate[]): AdviceRecommendation[] {
 export function lipPaletteFor(
   colors: StyleColorContext,
 ): { family: string; swatches: ColorSwatch[]; reason: string } {
-  const outfit = colors.outfit;
-  const skin = colors.skin;
+  const outfit = colors.outfitVisible ? validHsl(colors.outfit) : null;
+  const skin = validHsl(colors.skin);
   // 피부 샘플의 hue가 노란 쪽(>38°)이면 웜, 붉은 쪽이면 쿨 경향 (heuristic)
   const warmSkin = skin ? skin.h >= 34 : null;
   const coolDarkOutfit =
@@ -235,25 +248,50 @@ export function buildLocalAdvice(
   colors: StyleColorContext,
   user: AdvisorUserContext,
 ): AppearanceAdvice {
-  const z = (k: string) => features.zByFeature[k] ?? null;
-  const rel = (k: string) => features.reliabilityByFeature[k] ?? 0.5;
+  // 기준선이 충분할 때만 평소 대비 변화(z)를 말한다. 기준선 없이
+  // z가 들어와도 변화량을 생성하지 않는다.
+  const baselineDays = isFiniteNum(features.baselineDays)
+    ? Math.max(0, Math.floor(features.baselineDays))
+    : 0;
+  const hasBaseline = baselineDays >= 5;
+  const z = (k: string) => {
+    if (!hasBaseline) return null;
+    const v = features.zByFeature[k];
+    return isFiniteNum(v) ? Math.max(-3, Math.min(3, v)) : null;
+  };
+  const rel = (k: string) => {
+    const v = features.reliabilityByFeature[k];
+    return isFiniteNum(v) ? clamp01(v) : 0;
+  };
+  const lightingQuality = isFiniteNum(features.lightingQuality)
+    ? clamp01(features.lightingQuality)
+    : 0;
+  const lipSample = validHsl(colors.lip);
+  const skinSample = validHsl(colors.skin);
+  const outfitSample = colors.outfitVisible ? validHsl(colors.outfit) : null;
+  const outfitVisible = outfitSample != null;
+  const hairSideCoverage =
+    isFiniteNum(colors.hairSideCoverage) &&
+    colors.hairSideCoverage >= 0 && colors.hairSideCoverage <= 1
+      ? colors.hairSideCoverage
+      : null;
   const observations: AdviceObservation[] = [];
   const candidates: Candidate[] = [];
   const limitations: string[] = [
     "로컬 분석은 정량 측정값과 색상 샘플만 사용해요. 메이크업·헤어스타일의 세부 맥락은 사진만으로 확정하지 않아요.",
     "confidence는 검증된 확률이 아니라 근거 충분성에 대한 heuristic이에요.",
   ];
-  if (features.baselineDays < 5) {
+  if (!hasBaseline) {
     limitations.push(
-      `개인 기준선이 ${features.baselineDays}일분이라 평소 대비 차이는 아직 제한적으로만 설명할 수 있어요.`,
+      `개인 기준선이 ${baselineDays}일분이라 평소 대비 차이는 아직 제한적으로만 설명할 수 있어요.`,
     );
   }
-  if (features.lightingQuality < 0.55) {
+  if (lightingQuality < 0.55) {
     limitations.push(
       "촬영 조명이 고르지 않아 명암·색상 차이가 실제 얼굴 변화가 아니라 조명 영향일 수 있어요.",
     );
   }
-  if (!colors.outfitVisible) {
+  if (!outfitVisible) {
     limitations.push("착장이 프레임에 충분히 보이지 않아 옷 색상은 분석하지 않았어요.");
   }
 
@@ -328,7 +366,15 @@ export function buildLocalAdvice(
   }
 
   // --- 국소 붉은 영역·잡티 (현재 사진 절대 지표, 기준선 불필요) ---
-  const skinLocal = features.skinLocal;
+  const skinLocalRaw = features.skinLocal;
+  const ratioOrNull = (v: number | null | undefined) =>
+    isFiniteNum(v) && v >= 0 && v <= 1 ? v : null;
+  const skinLocal = skinLocalRaw
+    ? {
+        rednessAreaRatio: ratioOrNull(skinLocalRaw.rednessAreaRatio),
+        blemishAreaRatio: ratioOrNull(skinLocalRaw.blemishAreaRatio),
+      }
+    : null;
   if (
     skinLocal &&
     ((skinLocal.rednessAreaRatio ?? 0) >= 0.045 ||
@@ -482,10 +528,10 @@ export function buildLocalAdvice(
   }
 
   // --- 립 색상 (색상 샘플 기반) ---
-  if (colors.lip) {
-    const palette = lipPaletteFor(colors);
-    const pale = colors.lip.s < 0.22 || colors.lip.l > 0.62;
-    const strong = colors.lip.s > 0.55;
+  if (lipSample) {
+    const palette = lipPaletteFor({ ...colors, lip: lipSample, skin: skinSample, outfit: outfitSample, outfitVisible });
+    const pale = lipSample.s < 0.22 || lipSample.l > 0.62;
+    const strong = lipSample.s > 0.55;
     observations.push({
       region: REGION_LABEL.lip ?? "입술",
       observation: pale
@@ -500,9 +546,9 @@ export function buildLocalAdvice(
           ? "아이 메이크업·상의와 균형이 맞으면 포인트가 되지만, 과하면 인상이 무거워져요."
           : "얼굴 전체 색 균형을 크게 해치지 않는 수준이에요.",
       evidence: [
-        `입술 샘플 HSL h${Math.round(colors.lip.h)} s${colors.lip.s.toFixed(2)} l${colors.lip.l.toFixed(2)}`,
-        ...(colors.outfit
-          ? [`상의 샘플 HSL h${Math.round(colors.outfit.h)} s${colors.outfit.s.toFixed(2)} l${colors.outfit.l.toFixed(2)}`]
+        `입술 샘플 HSL h${Math.round(lipSample.h)} s${lipSample.s.toFixed(2)} l${lipSample.l.toFixed(2)}`,
+        ...(outfitSample
+          ? [`상의 샘플 HSL h${Math.round(outfitSample.h)} s${outfitSample.s.toFixed(2)} l${outfitSample.l.toFixed(2)}`]
           : []),
       ],
       confidence: 0.6,
@@ -542,8 +588,8 @@ export function buildLocalAdvice(
   // --- 헤어 옆 볼륨 ---
   if (
     colors.hairVisible &&
-    colors.hairSideCoverage != null &&
-    colors.hairSideCoverage > 0.55 &&
+    hairSideCoverage != null &&
+    hairSideCoverage > 0.55 &&
     !candidates.some((c) => c.category === "hair")
   ) {
     observations.push({
@@ -551,7 +597,7 @@ export function buildLocalAdvice(
       observation: "양쪽 옆머리가 얼굴 옆에 붙어 볼륨이 얼굴 주변에 집중돼 있어요.",
       baselineDifference: null,
       visualEffect: "얼굴 폭이 넓어 보이고 목선이 가려져 답답해 보일 수 있어요.",
-      evidence: [`얼굴 양옆 머리카락 추정 비율 ${Math.round(colors.hairSideCoverage * 100)}%`],
+      evidence: [`얼굴 양옆 머리카락 추정 비율 ${Math.round(hairSideCoverage * 100)}%`],
       confidence: 0.5,
     });
     candidates.push({
@@ -575,8 +621,8 @@ export function buildLocalAdvice(
   }
 
   // --- 착장 조화 (보이는 경우만) ---
-  if (colors.outfitVisible && colors.outfit && colors.skin) {
-    const contrast = Math.abs(colors.outfit.l - colors.skin.l);
+  if (outfitVisible && outfitSample && skinSample) {
+    const contrast = Math.abs(outfitSample.l - skinSample.l);
     observations.push({
       region: REGION_LABEL.outfit ?? "착장",
       observation:
@@ -606,7 +652,7 @@ export function buildLocalAdvice(
     context: {
       makeupDetected: makeupKnown,
       hairVisible: colors.hairVisible,
-      outfitVisible: colors.outfitVisible,
+      outfitVisible,
       referenceAvailable: user.referenceAvailable,
     },
     observations,
@@ -619,36 +665,54 @@ export function buildLocalAdvice(
  * 서버 액션은 zod 스키마로 1차 검증하고, 이 함수는 클라이언트 표시 전
  * 방어 검증과 테스트에 쓴다. */
 export function validateAppearanceAdvice(v: unknown): AppearanceAdvice | null {
-  if (!v || typeof v !== "object") return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
   const a = v as Record<string, unknown>;
-  if (typeof a.summary !== "string" || !a.summary) return null;
+  const nonEmptyString = (x: unknown): x is string =>
+    typeof x === "string" && x.trim().length > 0 && x.length <= 2000;
+  const stringArray = (x: unknown): x is string[] =>
+    Array.isArray(x) && x.length <= 50 && x.every(nonEmptyString);
+  const unitInterval = (x: unknown): x is number =>
+    isFiniteNum(x) && x >= 0 && x <= 1;
+  if (!nonEmptyString(a.summary)) return null;
   const ctx = a.context as Record<string, unknown> | undefined;
-  if (!ctx || typeof ctx !== "object") return null;
+  if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return null;
   if (!(ctx.makeupDetected === null || typeof ctx.makeupDetected === "boolean")) return null;
   if (typeof ctx.hairVisible !== "boolean" || typeof ctx.outfitVisible !== "boolean") return null;
   if (typeof ctx.referenceAvailable !== "boolean") return null;
-  if (!Array.isArray(a.observations) || !Array.isArray(a.recommendations)) return null;
-  if (!Array.isArray(a.limitations) || !a.limitations.every((s) => typeof s === "string")) return null;
+  if (!Array.isArray(a.observations) || a.observations.length > 50) return null;
+  if (!Array.isArray(a.recommendations) || a.recommendations.length > 50) return null;
+  if (!stringArray(a.limitations)) return null;
   const cats = ["lip", "hair", "makeup", "outfit", "grooming"];
-  for (const o of a.observations as Record<string, unknown>[]) {
-    if (typeof o.region !== "string" || typeof o.observation !== "string") return null;
-    if (!(o.baselineDifference === null || typeof o.baselineDifference === "string")) return null;
-    if (typeof o.visualEffect !== "string" || !Array.isArray(o.evidence)) return null;
-    if (typeof o.confidence !== "number" || o.confidence < 0 || o.confidence > 1) return null;
+  for (const o of a.observations as unknown[]) {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+    const obs = o as Record<string, unknown>;
+    if (!nonEmptyString(obs.region) || !nonEmptyString(obs.observation)) return null;
+    if (!(obs.baselineDifference === null || nonEmptyString(obs.baselineDifference))) return null;
+    if (!nonEmptyString(obs.visualEffect) || !stringArray(obs.evidence)) return null;
+    if (!unitInterval(obs.confidence)) return null;
   }
-  for (const r of a.recommendations as Record<string, unknown>[]) {
-    if (typeof r.category !== "string" || !cats.includes(r.category)) return null;
-    if (typeof r.title !== "string" || typeof r.targetRegion !== "string") return null;
-    if (typeof r.reason !== "string" || !Array.isArray(r.instructions)) return null;
-    if (typeof r.expectedVisualEffect !== "string") return null;
-    if (!(r.estimatedTimeSeconds === null || typeof r.estimatedTimeSeconds === "number")) return null;
-    if (typeof r.confidence !== "number" || r.confidence < 0 || r.confidence > 1) return null;
-    if (typeof r.priority !== "number") return null;
-    if (r.colorSwatches !== undefined) {
-      if (!Array.isArray(r.colorSwatches)) return null;
-      for (const s of r.colorSwatches as Record<string, unknown>[]) {
-        if (typeof s.name !== "string" || typeof s.hex !== "string") return null;
-        if (!/^#[0-9a-fA-F]{6}$/.test(s.hex)) return null;
+  for (const r of a.recommendations as unknown[]) {
+    if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+    const rec = r as Record<string, unknown>;
+    if (typeof rec.category !== "string" || !cats.includes(rec.category)) return null;
+    if (!nonEmptyString(rec.title) || !nonEmptyString(rec.targetRegion)) return null;
+    if (!nonEmptyString(rec.reason) || !stringArray(rec.instructions)) return null;
+    if (rec.instructions.length === 0) return null;
+    if (!nonEmptyString(rec.expectedVisualEffect)) return null;
+    if (
+      !(rec.estimatedTimeSeconds === null ||
+        (isFiniteNum(rec.estimatedTimeSeconds) &&
+          rec.estimatedTimeSeconds >= 0 && rec.estimatedTimeSeconds <= 3600))
+    ) return null;
+    if (!unitInterval(rec.confidence)) return null;
+    if (!unitInterval(rec.priority)) return null;
+    if (rec.colorSwatches !== undefined) {
+      if (!Array.isArray(rec.colorSwatches) || rec.colorSwatches.length > 12) return null;
+      for (const sw of rec.colorSwatches as unknown[]) {
+        if (!sw || typeof sw !== "object" || Array.isArray(sw)) return null;
+        const swatch = sw as Record<string, unknown>;
+        if (!nonEmptyString(swatch.name) || typeof swatch.hex !== "string") return null;
+        if (!/^#[0-9a-fA-F]{6}$/.test(swatch.hex)) return null;
       }
     }
   }
@@ -660,7 +724,9 @@ export function tierRecommendations(recs: AdviceRecommendation[]): {
   now: AdviceRecommendation[];
   later: AdviceRecommendation[];
 } {
-  const sorted = [...recs].sort((a, b) => b.priority - a.priority);
+  const sorted = recs
+    .filter((r) => isFiniteNum(r.priority))
+    .sort((a, b) => b.priority - a.priority);
   const now = sorted
     .filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60)
     .slice(0, 3);

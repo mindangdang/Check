@@ -13,11 +13,22 @@
 // 인터페이스라 호출부는 바뀌지 않는다.
 
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { drizzle } from "drizzle-orm/sqlite-proxy";
 import * as schema from "../server/src/schema";
-import { userDbFileName } from "./db-shared";
+import {
+  listUserDbFiles,
+  resolveUserDbFile,
+  userDbFileName,
+  type DbOptions,
+} from "./db-shared";
+import {
+  applyMigrations,
+  checkMigrationsCurrent,
+  loadMigrations,
+  type SqliteAdapter,
+} from "./migrations";
 
 export { userDbFileName };
 
@@ -29,40 +40,47 @@ export interface UserDbNode {
 
 const cache = new Map<string, UserDbNode>();
 
-function applyMigrations(sqlite: DatabaseSync, migrationsDir: string): void {
-  sqlite.exec(
-    "CREATE TABLE IF NOT EXISTS __standalone_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
-  );
-  const applied = new Set(
-    (
-      sqlite
-        .prepare("SELECT name FROM __standalone_migrations")
-        .all() as { name: string }[]
-    ).map((r) => r.name),
-  );
-  const files = readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    if (applied.has(file)) continue;
-    const sqlText = readFileSync(join(migrationsDir, file), "utf8").replaceAll(
-      "--> statement-breakpoint",
-      ";",
+function nodeAdapter(sqlite: DatabaseSync): SqliteAdapter {
+  const bind = (params: unknown[]) =>
+    params.map((v) => (v === undefined ? null : v)) as (
+      | string
+      | number
+      | bigint
+      | Uint8Array
+      | null
+    )[];
+  return {
+    exec: (sql) => sqlite.exec(sql),
+    query: (sql, params = []) =>
+      sqlite.prepare(sql).all(...bind(params)) as Record<string, unknown>[],
+    run: (sql, params = []) => {
+      sqlite.prepare(sql).run(...bind(params));
+    },
+    transaction: (fn) => {
+      sqlite.exec("BEGIN");
+      try {
+        fn();
+        sqlite.exec("COMMIT");
+      } catch (e) {
+        sqlite.exec("ROLLBACK");
+        throw e;
+      }
+    },
+  };
+}
+
+function openSqlite(file: string, migrationsDir: string): DatabaseSync {
+  const sqlite = new DatabaseSync(file);
+  try {
+    sqlite.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;",
     );
-    sqlite.exec("BEGIN");
-    try {
-      sqlite.exec(sqlText);
-      sqlite
-        .prepare(
-          "INSERT INTO __standalone_migrations (name, applied_at) VALUES (?, ?)",
-        )
-        .run(file, Date.now());
-      sqlite.exec("COMMIT");
-    } catch (e) {
-      sqlite.exec("ROLLBACK");
-      throw e;
-    }
+    applyMigrations(nodeAdapter(sqlite), migrationsDir);
+  } catch (e) {
+    sqlite.close();
+    throw e;
   }
+  return sqlite;
 }
 
 type RemoteMethod = "run" | "all" | "values" | "get";
@@ -93,18 +111,21 @@ export function openUserDbNode(
   dataDir: string,
   migrationsDir: string,
   userId: string,
+  options: DbOptions = {},
 ): UserDbNode {
-  const cached = cache.get(userId);
-  if (cached) return cached;
-  const usersDir = join(dataDir, "users");
-  mkdirSync(usersDir, { recursive: true });
-  const file = join(usersDir, userDbFileName(userId));
-  const isNew = !existsSync(file);
-  const sqlite = new DatabaseSync(file);
-  sqlite.exec(
-    "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+  const cacheKey = `${dataDir}\0${userId}`;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
+  const { file, isNew } = resolveUserDbFile(
+    dataDir,
+    userId,
+    options.maxUserDbs ?? 1000,
   );
-  applyMigrations(sqlite, migrationsDir);
+  const sqlite = openSqlite(file, migrationsDir);
   const db = drizzle(
     async (query, params, method) =>
       executeRemote(sqlite, query, params, method),
@@ -124,11 +145,56 @@ export function openUserDbNode(
     { schema },
   );
   const entry: UserDbNode = { db, sqlite };
-  cache.set(userId, entry);
+  cache.set(cacheKey, entry);
+  const cacheMax = options.cacheMax ?? 64;
+  while (cache.size > cacheMax) {
+    const oldest = cache.keys().next().value as string;
+    if (oldest === cacheKey) break;
+    cache.get(oldest)?.sqlite.close();
+    cache.delete(oldest);
+  }
   if (isNew) {
-    console.log(
-      JSON.stringify({ event: "user_db_created", file: userDbFileName(userId) }),
-    );
+    console.log(JSON.stringify({ event: "user_db_created" }));
   }
   return entry;
+}
+
+/** 기동/콜드스타트 시 기존 DB migration 적용. 실패 시 throw. */
+export function migrateExistingUserDbsNode(
+  dataDir: string,
+  migrationsDir: string,
+): number {
+  loadMigrations(migrationsDir);
+  mkdirSync(join(dataDir, "users"), { recursive: true });
+  accessSync(dataDir, constants.W_OK);
+  const files = listUserDbFiles(dataDir);
+  for (const file of files) {
+    const sqlite = openSqlite(file, migrationsDir);
+    sqlite.close();
+  }
+  return files.length;
+}
+
+/** readiness probe: DATA_DIR 쓰기 가능 + migration 최신 여부. */
+export function checkDbReadyNode(
+  dataDir: string,
+  migrationsDir: string,
+): boolean {
+  try {
+    loadMigrations(migrationsDir);
+    mkdirSync(join(dataDir, "users"), { recursive: true });
+    accessSync(dataDir, constants.W_OK);
+    const [first] = listUserDbFiles(dataDir);
+    if (first) {
+      const sqlite = new DatabaseSync(first, { readOnly: true });
+      try {
+        return checkMigrationsCurrent(nodeAdapter(sqlite), migrationsDir);
+      } finally {
+        sqlite.close();
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

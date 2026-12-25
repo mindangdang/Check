@@ -103,6 +103,7 @@ export interface CaptureConditions {
 }
 
 export type HardGateCode =
+  | "invalid_measurement"
   | "no_face"
   | "multi_face"
   | "clipped"
@@ -132,6 +133,8 @@ export interface CaptureGateResult {
 }
 
 function clamp01(v: number): number {
+  // NaN은 0으로 fail-closed (비교 우회로 게이트를 통과하지 않게)
+  if (!Number.isFinite(v)) return v === Infinity ? 1 : 0;
   return Math.max(0, Math.min(1, v));
 }
 
@@ -200,7 +203,16 @@ export function captureQualityOf(c: CaptureConditions): number {
 
 /** 조명 적합도 (soft): 그림자·과노출·밝기 편차를 연속 감쇠 */
 export function lightingQualityOf(c: CaptureConditions): number {
-  const bright = 1 - clamp01(Math.abs(c.meanFaceL - 58) / 55);
+  // 밝기 적합도는 절대 L* 중심(58)이 아니라 plateau로 평가한다.
+  // 어두운 피부톤 자체가 조명 부적합으로 구조적으로 감쇠되지 않게
+  // 하기 위함이며, 극단 노출은 hard gate가 따로 차단한다 (SCORE-03).
+  const bright =
+    c.meanFaceL >= 28 && c.meanFaceL <= 86
+      ? 1
+      : 1 -
+        clamp01(
+          (c.meanFaceL < 28 ? 28 - c.meanFaceL : c.meanFaceL - 86) / 30,
+        );
   const shadow = 1 - clamp01(c.shadowDiff / 38);
   const exposure = 1 - clamp01(c.overFrac / 0.5);
   return clamp01(0.4 * bright + 0.35 * shadow + 0.25 * exposure);
@@ -235,6 +247,28 @@ export function inPreferredZone(c: CaptureConditions): boolean {
  * 조명 차이는 차단 사유가 아니다. */
 export function evaluateCaptureGate(c: CaptureConditions): CaptureGateResult {
   const hardReasons: HardGateReason[] = [];
+  // NaN/Infinity 조건은 모든 비교가 false가 돼 게이트를 통과하므로
+  // 명시적으로 차단한다 (SCORE-12).
+  const numericFields = [
+    c.faceCount, c.rollDeg, c.yawDeg, c.pitchDeg, c.faceWidthRatio,
+    c.faceWidthPx, c.meanFaceL, c.overFrac, c.shadowDiff, c.blurRatio,
+    c.occlusion, c.earMean, c.mouthOpen,
+  ];
+  if (
+    !numericFields.every((v) => Number.isFinite(v)) ||
+    !Number.isInteger(c.faceCount) || c.faceCount < 0
+  ) {
+    hardReasons.push({
+      code: "invalid_measurement",
+      message: "측정값을 확인하지 못했어요. 다시 촬영해주세요.",
+    });
+    return {
+      captureAllowed: false,
+      hardReasons,
+      inPreferredZone: false,
+      measurementReliability: 0,
+    };
+  }
   if (c.faceCount === 0) {
     hardReasons.push({
       code: "no_face",
@@ -447,6 +481,7 @@ export function classifyGuideFrame(c: CaptureConditions | null): GuideFrame {
   }
   // 우선순위: 가장 중요한 안내 하나만
   const priority: [HardGateCode, string][] = [
+    ["invalid_measurement", "다시 촬영해주세요"],
     ["multi_face", "한 명만 화면에 나오게 해주세요"],
     ["clipped", "얼굴 전체가 보이게 해주세요"],
     ["face_too_small", "조금만 가까이 와주세요"],
@@ -497,6 +532,20 @@ export class GuideStabilizer {
   }
 
   push(raw: CaptureConditions | null, nowMs: number): GuideFrame {
+    // NaN 프레임이 EMA 상태를 오염시켜 이후 프레임을 계속 막지 않게 한다
+    if (
+      raw &&
+      ![raw.rollDeg, raw.yawDeg, raw.pitchDeg, raw.faceWidthRatio,
+        raw.faceWidthPx, raw.meanFaceL, raw.overFrac, raw.shadowDiff,
+        raw.blurRatio, raw.occlusion, raw.earMean, raw.mouthOpen,
+        raw.faceCount].every((v) => Number.isFinite(v))
+    ) {
+      this.smoothed = null;
+      this.current = classifyGuideFrame(null);
+      this.notReadySince = null;
+      this.readySince = null;
+      return this.current;
+    }
     // 얼굴 수 변화는 즉시 반영하고, 숫자 조건만 EMA로 완화한다
     if (!raw || raw.faceCount !== 1) {
       this.smoothed = raw;
@@ -572,6 +621,7 @@ export function baselineEligibleFeatures(
       m?.valid &&
       typeof m.value === "number" &&
       Number.isFinite(m.value) &&
+      Number.isFinite(m.reliability) &&
       m.reliability >= CAPTURE_CONFIG.baseline.featureReliabilityMin
     ) {
       eligible.push(key);

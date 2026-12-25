@@ -7,6 +7,14 @@ import "./theme.css";
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
+  // 빈 화면으로 죽지 않게 최소 안내를 남긴다 (호스트 마크업 이상 시)
+  const fallback = document.createElement("div");
+  fallback.setAttribute("role", "alert");
+  fallback.style.cssText =
+    "padding:24px;font-family:sans-serif;line-height:1.6";
+  fallback.textContent =
+    "화면을 불러오지 못했어요. 페이지를 새로고침하거나 다른 브라우저(Chrome·Safari)에서 열어주세요.";
+  document.body.appendChild(fallback);
   throw new Error("missing generated space root element");
 }
 

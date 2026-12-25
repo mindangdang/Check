@@ -86,8 +86,9 @@ export const SKIN_ANALYSIS_CONFIG = {
 } as const;
 
 function medianOf(values: number[]): number {
-  if (!values.length) return NaN;
-  const s = values.slice().sort((p, q) => p - q);
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (!finite.length) return NaN;
+  const s = finite.slice().sort((p, q) => p - q);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 ? (s[mid] ?? NaN) : ((s[mid - 1] ?? NaN) + (s[mid] ?? NaN)) / 2;
 }
@@ -124,10 +125,21 @@ export function analyzeSkinSamples(
   samples: SkinSample[],
   config: typeof SKIN_ANALYSIS_CONFIG = SKIN_ANALYSIS_CONFIG,
 ): SkinLocalMetrics | null {
+  if (
+    !Number.isFinite(config.patchSize) || config.patchSize <= 0 ||
+    !Number.isFinite(config.rednessThreshold) ||
+    !Number.isFinite(config.blemishThreshold) ||
+    !Number.isFinite(config.minSamples) || config.minSamples <= 0
+  ) {
+    return null;
+  }
   const valid = samples.filter(
     (s) =>
       Number.isFinite(s.L) && Number.isFinite(s.a) && Number.isFinite(s.b) &&
-      s.L >= 12 && s.L <= 93,
+      Number.isFinite(s.x) && Number.isFinite(s.y) &&
+      typeof s.region === "string" && s.region.length > 0 &&
+      s.L >= 12 && s.L <= 93 &&
+      Math.abs(s.a) <= 128 && Math.abs(s.b) <= 128,
   );
   if (valid.length < config.minSamples) return null;
 
@@ -274,14 +286,17 @@ export function analyzeSkinSamples(
     largestComponent = Math.max(largestComponent, size);
   }
 
-  const sortedResiduals = rednessResiduals.slice().sort((p, q) => p - q);
+  const sortedResiduals = rednessResiduals
+    .filter((v) => Number.isFinite(v))
+    .sort((p, q) => p - q);
+  const ratio01 = (v: number) => Math.max(0, Math.min(1, v));
   return {
     sampleCount: total,
     regionCount: perRegionAgg.size,
-    rednessAreaRatio: redCount / total,
+    rednessAreaRatio: ratio01(redCount / total),
     rednessIntensityP95: quantileOf(sortedResiduals, 0.95),
     rednessMeanExcess: redCount ? redExcessSum / redCount : 0,
-    blemishAreaRatio: blemishCount / total,
+    blemishAreaRatio: ratio01(blemishCount / total),
     blemishPatchRatio: patches.length ? blemishPatchKeys.size / patches.length : 0,
     largestBlemishComponentRatio: patches.length
       ? largestComponent / patches.length

@@ -80,6 +80,7 @@ const config = {
     },
     { src: "/api/(.*)", dest: "/server" },
     { src: "/healthz", dest: "/server" },
+    { src: "/readyz", dest: "/server" },
     { src: "/config.js", dest: "/server" },
     { src: "/login", dest: "/login.html" },
     { handle: "filesystem" },

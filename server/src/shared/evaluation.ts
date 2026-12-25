@@ -18,7 +18,6 @@ import {
   DEFAULT_SCORING_PARAMS,
   FEATURE_DEFS,
   FEATURE_KEYS,
-  PREFERENCE_MIN_PAIRS,
   VISUAL_RANGES,
   buildFaceScoreResult,
   clamp,
@@ -893,7 +892,9 @@ export function experimentPairMetrics(
 export interface LegacyPreferenceReport {
   prior: PreferenceMetrics;
   trainedInSample: PreferenceMetrics;
-  /** 결정론적 절반 분리 held-out (학습 절반이 최소 쌍 수 미만이면 null) */
+  /** PreferencePair에는 session/measurement 식별자가 없어 누수 없는
+   * group split이 불가능하므로 held-out을 산출하지 않는다 (항상 null).
+   * 순서 기반 절반 분리는 같은 사진·세션 누수로 과대평가된다. */
   heldOut: PreferenceMetrics | null;
   model: ReturnType<typeof trainPreferenceModel>;
 }
@@ -910,18 +911,10 @@ export function legacyPreferenceReport(pairs: PreferencePair[]): LegacyPreferenc
       })),
     );
   const model = trainPreferenceModel(pairs);
-  const usable = pairs.filter((p) => p.choice !== "tie");
-  let heldOut: PreferenceMetrics | null = null;
-  if (usable.length >= PREFERENCE_MIN_PAIRS * 2) {
-    const train = usable.filter((_, i) => i % 2 === 0);
-    const test = usable.filter((_, i) => i % 2 === 1);
-    const halfModel = trainPreferenceModel(train);
-    heldOut = evalWith(halfModel.weights, test);
-  }
   return {
     prior: evalWith(priorWeights, pairs),
     trainedInSample: evalWith(model.weights, pairs),
-    heldOut,
+    heldOut: null,
     model,
   };
 }
@@ -1029,36 +1022,35 @@ export function compareConfigurations(
 }
 
 export function presetVariants(): ConfigVariant[] {
+  // 현행 기본 점수(H·S)에 실제로 영향을 주는 파라미터만 탐색한다
+  // (SCORE-10). legacy hybrid 전용 파라미터(fusion/bonus/component
+  // weights 등)는 현행 점수를 바꾸지 못하므로 preset에서 제거했고,
+  // legacy 점수 자체는 비교용 variant로만 남긴다.
   return [
-    { name: "Current Hybrid (기본값)" },
-    { name: "Legacy neujoh-2.0.0", legacy: true },
-    { name: "Arithmetic mean (p=1)", params: { fusionParameter: 1 } },
-    { name: "Generalized mean p=0.3", params: { fusionParameter: 0.3 } },
-    { name: "Generalized mean p=0.7", params: { fusionParameter: 0.7 } },
-    { name: "고득점 보너스 없음", params: { bonusEnabled: false } },
-    { name: "Noise floor ×0.5", params: { noiseFloorScale: 0.5 } },
-    { name: "Noise floor ×2", params: { noiseFloorScale: 2 } },
-    { name: "Mapping slope 0.6", params: { mappingSlope: 0.6 } },
-    { name: "Mapping slope 1.0", params: { mappingSlope: 1.0 } },
-    { name: "Mapping center ln3→0.7", params: { mappingCenter: 0.7 } },
-    { name: "Adaptive:Anchor 0.5:0.5", params: { adaptiveWeight: 0.5 } },
-    { name: "Adaptive만 (1:0)", params: { adaptiveWeight: 1 } },
-    { name: "Coverage threshold 0.8", params: { coverageThreshold: 0.8 } },
-    {
-      name: "G:V:C 균등",
-      params: { componentWeights: { geometry: 1 / 3, appearance: 1 / 3, condition: 1 / 3 } },
-    },
-    {
-      name: "외형 중심 G15:V60:C25",
-      params: { componentWeights: { geometry: 0.15, appearance: 0.6, condition: 0.25 } },
-    },
-    {
-      name: "컨디션 중심 G20:V35:C45",
-      params: { componentWeights: { geometry: 0.2, appearance: 0.35, condition: 0.45 } },
-    },
+    { name: "Current (기본값)" },
+    { name: "Legacy neujoh-2.0.0 (비교 전용)", legacy: true },
     { name: "Visual exponent 0.35", params: { visualExponent: 0.35 } },
     { name: "Visual exponent 0.55", params: { visualExponent: 0.55 } },
-    { name: "Optimal tolerance ×1.5", params: { optimalToleranceScale: 1.5 } },
+    { name: "Visual center shift -0.25σ", params: { visualCenterShift: -0.25 } },
+    { name: "Visual center shift +0.25σ", params: { visualCenterShift: 0.25 } },
+    { name: "Visual sigma ×0.8", params: { visualSigmaScale: 0.8 } },
+    { name: "Visual sigma ×1.25", params: { visualSigmaScale: 1.25 } },
+    {
+      name: "윤곽 가중 ×1.5",
+      params: { featureWeightMultipliers: { contour: 1.5 } },
+    },
+    {
+      name: "국소 붉은기 가중 ×1.5",
+      params: { featureWeightMultipliers: { rednessAreaRatio: 1.5 } },
+    },
+    {
+      name: "국소 잡티 가중 ×1.5",
+      params: { featureWeightMultipliers: { blemishAreaRatio: 1.5 } },
+    },
+    {
+      name: "피부 텍스처 가중 ×0.5",
+      params: { featureWeightMultipliers: { skinTexture: 0.5 } },
+    },
   ];
 }
 export function featureAblationVariants(): ConfigVariant[] {
@@ -1118,68 +1110,22 @@ interface ParamSpec {
   step: number;
   regScale: number;
 }
+/** 현행 기본 점수(H·S)에 실제로 연결된 파라미터만 탐색한다 (SCORE-10).
+ * legacy hybrid/컨디션 전용 파라미터와 coverage 게이트(점수를
+ * unavailable로 만들어 선호도 쌍을 탈락시키는 방식으로 loss를
+ * 조작할 수 있음)는 최적화 탐색에서 제외한다. */
+const OPTIMIZABLE_FEATURE_KEYS = [
+  "facialBalance",
+  "contour",
+  "eyeVitality",
+  "skinUniformity",
+  "rednessAreaRatio",
+  "blemishAreaRatio",
+  "skinTexture",
+  "glossOptimal",
+] as const;
 function paramSpecs(): ParamSpec[] {
   const specs: ParamSpec[] = [
-    {
-      name: "componentWeights.geometry",
-      get: (p) => p.componentWeights.geometry,
-      set: (p, v) => { p.componentWeights.geometry = v; },
-      min: 0.05, max: 0.8, step: 0.05, regScale: 0.1,
-    },
-    {
-      name: "componentWeights.appearance",
-      get: (p) => p.componentWeights.appearance,
-      set: (p, v) => { p.componentWeights.appearance = v; },
-      min: 0.05, max: 0.85, step: 0.05, regScale: 0.1,
-    },
-    {
-      name: "componentWeights.condition",
-      get: (p) => p.componentWeights.condition,
-      set: (p, v) => { p.componentWeights.condition = v; },
-      min: 0.05, max: 0.8, step: 0.05, regScale: 0.1,
-    },
-    {
-      name: "conditionWeights.puffiness",
-      get: (p) => p.conditionWeights.puffiness,
-      set: (p, v) => { p.conditionWeights.puffiness = v; },
-      min: 0.05, max: 0.8, step: 0.04, regScale: 0.1,
-    },
-    {
-      name: "conditionWeights.skin",
-      get: (p) => p.conditionWeights.skin,
-      set: (p, v) => { p.conditionWeights.skin = v; },
-      min: 0.05, max: 0.8, step: 0.04, regScale: 0.1,
-    },
-    {
-      name: "conditionWeights.fatigue",
-      get: (p) => p.conditionWeights.fatigue,
-      set: (p, v) => { p.conditionWeights.fatigue = v; },
-      min: 0.05, max: 0.8, step: 0.04, regScale: 0.1,
-    },
-    {
-      name: "fusionParameter",
-      get: (p) => p.fusionParameter,
-      set: (p, v) => { p.fusionParameter = v; },
-      min: 0.2, max: 1.2, step: 0.1, regScale: 0.2,
-    },
-    {
-      name: "noiseFloorScale",
-      get: (p) => p.noiseFloorScale,
-      set: (p, v) => { p.noiseFloorScale = v; },
-      min: 0.3, max: 3, step: 0.25, regScale: 0.5,
-    },
-    {
-      name: "mappingSlope",
-      get: (p) => p.mappingSlope,
-      set: (p, v) => { p.mappingSlope = v; },
-      min: 0.4, max: 1.4, step: 0.1, regScale: 0.2,
-    },
-    {
-      name: "mappingCenter",
-      get: (p) => p.mappingCenter,
-      set: (p, v) => { p.mappingCenter = v; },
-      min: 0.4, max: 1.8, step: 0.15, regScale: 0.3,
-    },
     {
       name: "visualExponent",
       get: (p) => p.visualExponent,
@@ -1193,31 +1139,13 @@ function paramSpecs(): ParamSpec[] {
       min: -0.5, max: 0.5, step: 0.1, regScale: 0.25,
     },
     {
-      name: "optimalToleranceScale",
-      get: (p) => p.optimalToleranceScale,
-      set: (p, v) => { p.optimalToleranceScale = v; },
-      min: 0.5, max: 2, step: 0.25, regScale: 0.5,
-    },
-    {
-      name: "adaptiveWeight",
-      get: (p) => p.adaptiveWeight,
-      set: (p, v) => { p.adaptiveWeight = v; },
-      min: 0.3, max: 1, step: 0.1, regScale: 0.2,
-    },
-    {
-      name: "coverageThreshold",
-      get: (p) => p.coverageThreshold,
-      set: (p, v) => { p.coverageThreshold = v; },
-      min: 0.4, max: 0.9, step: 0.1, regScale: 0.2,
-    },
-    {
-      name: "bonusMax",
-      get: (p) => p.bonusMax,
-      set: (p, v) => { p.bonusMax = v; p.bonusEnabled = v > 0; },
-      min: 0, max: 6, step: 1, regScale: 3,
+      name: "visualSigmaScale",
+      get: (p) => p.visualSigmaScale,
+      set: (p, v) => { p.visualSigmaScale = v; },
+      min: 0.6, max: 1.6, step: 0.1, regScale: 0.3,
     },
   ];
-  for (const key of FEATURE_KEYS) {
+  for (const key of OPTIMIZABLE_FEATURE_KEYS) {
     specs.push({
       name: `featureWeightMultipliers.${key}`,
       get: (p) => p.featureWeightMultipliers[key] ?? 1,
@@ -1239,11 +1167,14 @@ export function optimizationLoss(
   lambdaNoise: number,
   lambdaReg: number,
   prior: ResolvedScoringParams = DEFAULT_SCORING_PARAMS,
+  noiseMeasurements?: ExperimentMeasurement[],
 ): LossBreakdown {
   const resolved = resolveScoringParams(params);
   const pref = experimentPairMetrics(measurements, pairs, resolved);
-  // 노이즈 항은 동일 환경 반복 측정만 필요하므로 그 부분집합만 재계산한다
-  const repeatMeasurements = measurements.filter(
+  // 노이즈 항은 동일 환경 반복 측정만 필요하므로 그 부분집합만 재계산한다.
+  // train/held-out 분리 시에는 각 split의 반복 세션만 넘겨 노이즈 항
+  // 누수도 막는다.
+  const repeatMeasurements = (noiseMeasurements ?? measurements).filter(
     (m) => m.experimentType === "same_environment_repeat",
   );
   const scores = variantScores(repeatMeasurements, { name: "opt", params: resolved });
@@ -1255,7 +1186,8 @@ export function optimizationLoss(
   }
   const preference = pref.logLoss;
   const total =
-    preference == null || noise == null
+    preference == null || noise == null ||
+    !isNum(lambdaNoise) || !isNum(lambdaReg)
       ? null
       : preference + lambdaNoise * noise + lambdaReg * reg;
   return { preference, noise, regularization: reg, total };
@@ -1268,8 +1200,10 @@ export function optimizeParameters(input: {
   lambdaNoise?: number;
   lambdaReg?: number;
 }): OptimizationResult {
-  const lambdaNoise = input.lambdaNoise ?? 0.5;
-  const lambdaReg = input.lambdaReg ?? 0.01;
+  const lambdaNoise =
+    isNum(input.lambdaNoise) && input.lambdaNoise >= 0 ? input.lambdaNoise : 0.5;
+  const lambdaReg =
+    isNum(input.lambdaReg) && input.lambdaReg >= 0 ? input.lambdaReg : 0.01;
   const measurements = input.measurements;
   const byId = new Map(measurements.map((m) => [m.measurementId, m]));
   const usablePairs = input.pairs.filter(
@@ -1304,7 +1238,7 @@ export function optimizeParameters(input: {
     candidateParams: null,
     paramDiffs: [],
     applied: false,
-    note: "실제 데이터가 부족해 optimization을 실행하지 않았고, 현재 Hybrid configuration을 기본값으로 유지합니다.",
+    note: "실제 데이터가 부족해 optimization을 실행하지 않았고, 현재 configuration을 기본값으로 유지합니다.",
   });
   if (usablePairs.length < OPTIMIZATION_MIN_PREFERENCE_PAIRS) {
     return notRun(
@@ -1324,15 +1258,98 @@ export function optimizeParameters(input: {
       `유효 측정 부족 (${validMeasurements}/${OPTIMIZATION_MIN_VALID_MEASUREMENTS}건).`,
     );
   }
-  // 결정론적 70/30 분리 (쌍 순서 기준). 후보는 train으로만 학습하고
-  // held-out으로 검증한다. 같은 사진·세션 누수는 쌍 단위 분리로 줄인다.
-  const trainPairs = usablePairs.filter((_, i) => i % 10 < 7);
-  const heldOutPairs = usablePairs.filter((_, i) => i % 10 >= 7);
+  // Group split (SCORE-10): 같은 session 또는 같은 measurement를
+  // 공유하는 쌍은 연결 요소로 묶어 같은 split에만 둔다. 순서 기반
+  // 분리는 같은 사진·세션이 train/held-out 양쪽에 들어가 누수된다.
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    let root = x;
+    while (parent.get(root) !== root) root = parent.get(root) ?? root;
+    let cur = x;
+    while (parent.get(cur) !== root) {
+      const next = parent.get(cur) ?? root;
+      parent.set(cur, root);
+      cur = next;
+    }
+    return root;
+  };
+  const union = (a: string, b: string) => {
+    for (const x of [a, b]) if (!parent.has(x)) parent.set(x, x);
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+  const pairGroupKey = (pair: ExperimentPair): string => {
+    const a = byId.get(pair.measurementIdA);
+    const b = byId.get(pair.measurementIdB);
+    const keys = [
+      `m:${pair.measurementIdA}`,
+      `m:${pair.measurementIdB}`,
+      ...(a ? [`s:${a.sessionId}`] : []),
+      ...(b ? [`s:${b.sessionId}`] : []),
+      ...(pair.sessionId ? [`s:${pair.sessionId}`] : []),
+    ];
+    for (let i = 1; i < keys.length; i++) union(keys[0] as string, keys[i] as string);
+    return keys[0] as string;
+  };
+  const pairKeys = usablePairs.map(pairGroupKey);
+  const components = new Map<string, ExperimentPair[]>();
+  usablePairs.forEach((pair, i) => {
+    const root = find(pairKeys[i] as string);
+    const arr = components.get(root) ?? [];
+    arr.push(pair);
+    components.set(root, arr);
+  });
+  if (components.size < 2) {
+    return notRun(
+      "선호도 쌍이 하나의 세션/측정 그룹으로 연결돼 누수 없는 train/held-out 분리가 불가능합니다. 서로 다른 세션의 쌍을 수집하세요.",
+    );
+  }
+  // 결정론적 배정: 그룹 키 해시 순으로 held-out 목표(30%)까지 채우되
+  // train에 최소 한 그룹은 남긴다.
+  const hashOf = (text: string): number => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) {
+      h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    }
+    return h;
+  };
+  const orderedComponents = [...components.entries()].sort(
+    (a, b) => hashOf(a[0]) - hashOf(b[0]) || (a[0] < b[0] ? -1 : 1),
+  );
+  const heldOutTarget = Math.max(1, Math.round(usablePairs.length * 0.3));
+  const trainPairs: ExperimentPair[] = [];
+  const heldOutPairs: ExperimentPair[] = [];
+  orderedComponents.forEach(([, group], idx) => {
+    const isLast = idx === orderedComponents.length - 1;
+    if (heldOutPairs.length < heldOutTarget && !(isLast && trainPairs.length === 0)) {
+      heldOutPairs.push(...group);
+    } else {
+      trainPairs.push(...group);
+    }
+  });
+  if (!trainPairs.length || !heldOutPairs.length) {
+    return notRun("누수 없는 train/held-out 분리를 만들 수 없습니다.");
+  }
   counts.trainPairs = trainPairs.length;
   counts.heldOutPairs = heldOutPairs.length;
+  // 반복 측정 노이즈 항도 세션 단위로 분리한다 (held-out 노이즈가
+  // train 탐색에 새지 않게). 세션이 2개뿐이면 하나씩 나눈다.
+  const repeatSessionIds = [...new Set(repeat.map((m) => m.sessionId))].sort(
+    (a, b) => hashOf(a) - hashOf(b) || (a < b ? -1 : 1),
+  );
+  const heldOutRepeatSessions = new Set(
+    repeatSessionIds.slice(0, Math.max(1, Math.floor(repeatSessionIds.length / 2))),
+  );
+  const trainNoise = repeat.filter((m) => !heldOutRepeatSessions.has(m.sessionId));
+  const heldOutNoise = repeat.filter((m) => heldOutRepeatSessions.has(m.sessionId));
   const prior = resolveScoringParams(input.initialParams);
-  const lossOf = (p: ResolvedScoringParams, pairs: ExperimentPair[]) =>
-    optimizationLoss(measurements, pairs, p, lambdaNoise, lambdaReg, prior);
+  const lossOf = (
+    p: ResolvedScoringParams,
+    pairs: ExperimentPair[],
+    noiseSubset: ExperimentMeasurement[] = trainNoise,
+  ) =>
+    optimizationLoss(measurements, pairs, p, lambdaNoise, lambdaReg, prior, noiseSubset);
   const initialLoss = lossOf(prior, trainPairs);
   if (initialLoss.total == null) {
     return notRun("초기 파라미터에서 loss를 계산할 수 없습니다 (선호도/노이즈 데이터 확인).");
@@ -1361,8 +1378,8 @@ export function optimizeParameters(input: {
     if (!improved) break;
   }
   const finalLoss = lossOf(current, trainPairs);
-  const heldOutInitial = heldOutPairs.length ? lossOf(prior, heldOutPairs) : null;
-  const heldOutFinal = heldOutPairs.length ? lossOf(current, heldOutPairs) : null;
+  const heldOutInitial = lossOf(prior, heldOutPairs, heldOutNoise);
+  const heldOutFinal = lossOf(current, heldOutPairs, heldOutNoise);
   const paramDiffs = specs
     .map((spec) => ({
       name: spec.name,
@@ -1554,7 +1571,9 @@ export function measurementsToCsv(measurements: ExperimentMeasurement[]): string
     ...FEATURE_KEYS.map((k) => `reliability.${k}`),
   ];
   const esc = (v: unknown) => {
-    const s = v == null ? "" : String(v);
+    let s = v == null ? "" : String(v);
+    // 스프레드시트 수식 주입 방지: =, +, -, @로 시작하는 셀은 텍스트로 고정
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const valueOf = (m: ExperimentMeasurement, col: string): unknown => {

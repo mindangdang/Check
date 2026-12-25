@@ -145,3 +145,100 @@ export function recordsArePersistent(
   if (env.DATA_DIR) return !env.DATA_DIR.startsWith("/tmp");
   return !env.VERCEL;
 }
+
+/** 실제 production 배포인지. Vercel Preview는 NODE_ENV=production이어도 아니다. */
+export function isProductionEnv(
+  env: Record<string, string | undefined>,
+): boolean {
+  if (env.VERCEL_ENV) return env.VERCEL_ENV === "production";
+  return env.NODE_ENV === "production";
+}
+
+/** Developer Evaluation 액션 허용 여부. production에서는 명시 opt-in만. */
+export function evaluationEnabled(
+  env: Record<string, string | undefined>,
+): boolean {
+  if (!isProductionEnv(env)) return true;
+  return env.ENABLE_EVALUATION === "1";
+}
+
+/** 가입 allowlist (쉼표 구분 user id/sub). 비어 있으면 제한 없음. */
+export function allowedUserIds(
+  env: Record<string, string | undefined>,
+): Set<string> | null {
+  const raw = (env.ALLOWED_USER_IDS ?? "").trim();
+  if (!raw) return null;
+  return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
+}
+
+function isHttpsUrl(value: string | undefined): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 배포 환경 검증 (fail-closed). 문제가 있으면 readiness가 실패하고
+ * 액션 API도 503으로 닫힌다. 특히 JWT 모드에서 영속 DATA_DIR 없이
+ * ephemeral(/tmp) fallback으로 조용히 동작하는 것을 금지한다 (RT-02):
+ * 기록이 재배포마다 사라지는 상태를 정상으로 보고하지 않는다.
+ */
+export function validateRuntimeEnv(
+  env: Record<string, string | undefined>,
+  auth: RuntimeAuth,
+): string[] {
+  const issues: string[] = [];
+  const production = isProductionEnv(env);
+
+  if (auth.mode === "unconfigured") {
+    issues.push(auth.reason ?? "인증이 설정되지 않았습니다.");
+    return issues;
+  }
+
+  if (auth.mode === "jwt") {
+    if (!isHttpsUrl(env.AUTH_JWKS_URL)) {
+      issues.push("AUTH_JWKS_URL은 https URL이어야 합니다.");
+    }
+    if (!isHttpsUrl(env.AUTH_ISSUER)) {
+      issues.push("AUTH_ISSUER는 https URL이어야 합니다.");
+    }
+    if (!recordsArePersistent(env)) {
+      issues.push(
+        "JWT 모드에서는 영속 DATA_DIR이 필요합니다. /tmp 등 ephemeral 경로나 Vercel 기본 저장소로는 기록을 보관할 수 없습니다 (Railway 볼륨 등 영속 경로를 DATA_DIR로 지정하세요).",
+      );
+    }
+    if (production && !env.DATA_DIR) {
+      issues.push(
+        "production JWT 모드에서는 DATA_DIR을 명시해야 합니다 (기본 경로 fallback 금지).",
+      );
+    }
+    if (production && env.DATA_DIR && !env.DATA_DIR.startsWith("/")) {
+      issues.push("DATA_DIR은 절대 경로여야 합니다.");
+    }
+    if (production && (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY)) {
+      issues.push(
+        "production에서는 로그인 페이지용 SUPABASE_URL과 SUPABASE_ANON_KEY가 필요합니다.",
+      );
+    }
+  }
+
+  if (production && auth.mode !== "jwt") {
+    issues.push("production에서는 JWT 인증 모드만 허용됩니다.");
+  }
+
+  if (env.VISION_API_BASE_URL && production && !isHttpsUrl(env.VISION_API_BASE_URL)) {
+    issues.push("VISION_API_BASE_URL은 production에서 https여야 합니다.");
+  }
+  for (const origin of (env.CORS_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
+    if (production && !isHttpsUrl(origin)) {
+      issues.push(`CORS_ORIGINS 항목은 production에서 https여야 합니다: ${origin}`);
+    }
+  }
+  if (env.ENABLE_EVALUATION !== undefined && env.ENABLE_EVALUATION !== "0" && env.ENABLE_EVALUATION !== "1") {
+    issues.push("ENABLE_EVALUATION은 1 또는 미설정만 허용됩니다.");
+  }
+  return issues;
+}

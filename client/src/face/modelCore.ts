@@ -261,19 +261,40 @@ export function createSingleFlight<T>(factory: () => Promise<T>): {
   reset: () => void;
 } {
   let pending: Promise<T> | null = null;
+  let settled = false;
   return {
     run: () => {
       if (!pending) {
-        pending = factory().catch((err: unknown) => {
-          pending = null;
-          throw err;
-        });
+        settled = false;
+        // factory 동기 throw도 rejected promise로 통일한다
+        let started: Promise<T>;
+        try {
+          started = factory();
+        } catch (err) {
+          started = Promise.reject(err);
+        }
+        pending = started.then(
+            (v) => {
+              settled = true;
+              return v;
+            },
+            (err: unknown) => {
+              settled = true;
+              pending = null;
+              throw err;
+            },
+          );
       }
       return pending;
     },
     started: () => pending != null,
     reset: () => {
-      pending = null;
+      // 진행 중 reset은 두 번째 초기화를 병렬로 시작시켜 중복 로딩을
+      // 만들므로, 완료된 캐시만 비운다. 실패는 이미 비워져 재시도 가능.
+      if (settled) {
+        pending = null;
+        settled = false;
+      }
     },
   };
 }

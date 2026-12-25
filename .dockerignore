@@ -1,0 +1,17 @@
+node_modules
+.bun-cache
+.vercel
+standalone/dist
+client/dist
+server/dist
+data
+backups
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+.git
+tests
+docs

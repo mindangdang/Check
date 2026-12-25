@@ -14,7 +14,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./app";
-import { openUserDbNode } from "./db-node";
+import { checkDbReadyNode, openUserDbNode } from "./db-node";
+import { dbOptionsFromEnv } from "./db-shared";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -37,10 +38,17 @@ const DATA_DIR =
     : join(process.cwd(), "data"));
 const MIGRATIONS_DIR = resolveMigrationsDir();
 
+const dbOptions = dbOptionsFromEnv(process.env);
 const app = createApp({
   env: process.env,
-  openDb: (userId) => openUserDbNode(DATA_DIR, MIGRATIONS_DIR, userId),
+  openDb: (userId) => openUserDbNode(DATA_DIR, MIGRATIONS_DIR, userId, dbOptions),
+  checkDbReady: () => checkDbReadyNode(DATA_DIR, MIGRATIONS_DIR),
 });
+if (app.envIssues.length > 0) {
+  console.error(
+    JSON.stringify({ event: "env_issues", issues: app.envIssues }),
+  );
+}
 
 console.log(
   JSON.stringify({
@@ -52,11 +60,23 @@ console.log(
   }),
 );
 
-async function readBody(req: IncomingMessage): Promise<Buffer | undefined> {
+// 액션별 상한(app.ts)보다 큰 본문은 여기서 먼저 끊는다. 가장 큰
+// 액션(Vision 7MB)이 전체 상한이다.
+const MAX_BODY_BYTES = 7 * 1024 * 1024;
+
+async function readBody(
+  req: IncomingMessage,
+): Promise<Buffer | undefined | null> {
   if (req.method === "GET" || req.method === "HEAD") return undefined;
+  const declared = Number(req.headers["content-length"] ?? "");
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return null;
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) return null;
+    chunks.push(buf);
   }
   return chunks.length ? Buffer.concat(chunks) : undefined;
 }
@@ -75,6 +95,14 @@ export default async function handler(
       else if (value !== undefined) headers.set(key, value);
     }
     const body = await readBody(req);
+    if (body === null) {
+      res.statusCode = 413;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({ error: "요청 본문이 너무 커요.", code: "PAYLOAD_TOO_LARGE" }),
+      );
+      return;
+    }
     const request = new Request(`${proto}://${host}${req.url ?? "/"}`, {
       method: req.method ?? "GET",
       headers,

@@ -366,3 +366,54 @@ describe("모델 실패 분류 (policy 단정 금지)", () => {
     ).toBe("policy");
   });
 });
+
+describe("release readiness: rubric 결측 상한·검증", () => {
+  test("세부 기준 1개 결측 시 만점 재정규화가 상한에 걸린다", () => {
+    const r = rubric(4);
+    r.vibe.subCriteria = r.vibe.subCriteria.map((sub, i) =>
+      i === 0 ? { ...sub, level: null } : sub,
+    );
+    const score = rubricCategoryScore(r.vibe) ?? 100;
+    expect(score).toBeLessThan(96);
+    expect(score).toBeLessThanOrEqual(rubricLevelToScore(4 * (2 / 3)) + 1e-9);
+  });
+  test("범위 밖·비정수 level과 무효 confidence는 점수를 만들지 않는다", () => {
+    const badLevel = rubric(3);
+    badLevel.vibe.subCriteria = badLevel.vibe.subCriteria.map((sub) => ({
+      ...sub,
+      level: 99 as never,
+    }));
+    expect(rubricCategoryScore(badLevel.vibe)).toBeNull();
+    const nanConf = rubric(3);
+    nanConf.vibe = { ...nanConf.vibe, confidence: NaN };
+    expect(rubricCategoryScore(nanConf.vibe)).toBeNull();
+    const zeroConf = rubric(3);
+    zeroConf.vibe = { ...zeroConf.vibe, confidence: 0 };
+    expect(rubricCategoryScore(zeroConf.vibe)).toBeNull();
+  });
+  test("중복 세부 기준은 한 번만 센다", () => {
+    const r = rubric(4);
+    r.vibe.subCriteria = [r.vibe.subCriteria[0]!, r.vibe.subCriteria[0]!, r.vibe.subCriteria[0]!];
+    expect(rubricCategoryScore(r.vibe)).toBeNull();
+  });
+  test("Vision retry는 최대 시도 횟수를 넘지 않는다", () => {
+    let st = visionJobReducer(initialVisionJobState, {
+      type: "local_started", measurementId: "mr",
+    });
+    st = visionJobReducer(st, { type: "local_ready", consent: true });
+    for (let i = 0; i < 5; i++) {
+      st = visionJobReducer(st, { type: "vision_dispatched", measurementId: "mr" });
+      st = visionJobReducer(st, { type: "vision_failed", measurementId: "mr" });
+      st = visionJobReducer(st, { type: "vision_retry", measurementId: "mr" });
+    }
+    expect(st.attempts).toBeLessThanOrEqual(2);
+  });
+  test("NaN 피부 샘플은 제외되고 결과에 전파되지 않는다", () => {
+    const samples = skinGrid({});
+    samples.push({ x: NaN, y: 0, L: NaN, a: Infinity, b: 0, region: "x" });
+    const m = analyzeSkinSamples(samples);
+    expect(m).not.toBeNull();
+    expect(Number.isFinite(m?.rednessAreaRatio)).toBe(true);
+    expect(Number.isFinite(m?.rednessIntensityP95)).toBe(true);
+  });
+});

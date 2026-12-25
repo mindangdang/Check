@@ -36,12 +36,16 @@ AUTH_MODE=dev bun run dev
 
 ## 배포
 
-- 권장 초기 구성: Railway 단일 서비스(Dockerfile `standalone/Dockerfile`)
-  + `/data` 볼륨 + Supabase Auth + Vision API 키. HTTPS는 플랫폼 TLS가
-  제공하며, 카메라(`getUserMedia`)와 MediaPipe 모델 자산은 same-origin
-  에서 동작한다.
-- 프론트엔드만 Vercel에 분리할 수도 있으나, 카메라·모델·API same-origin
-  구성이 단순하고 안정적이라 초기에는 단일 서비스를 권장한다.
+- Primary: Railway 단일 서비스(Dockerfile `standalone/Dockerfile`,
+  replica 1) + `/data` 볼륨 + Supabase Auth + Vision API 키. 절차와
+  필수 env, 백업/복원은 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 참조.
+  HTTPS는 플랫폼 TLS가 제공하며, 카메라(`getUserMedia`)와 MediaPipe
+  모델 자산은 same-origin에서 동작한다.
+- Vercel은 Preview staging(실기기 테스트) 전용이다. DB가 /tmp라
+  기록이 비영속이며, JWT production 모드는 ephemeral 저장소를
+  거부한다 ([docs/VERCEL-STAGING.md](docs/VERCEL-STAGING.md)).
+- 상태 확인: `/healthz`(liveness), `/readyz`(env·DB·migration
+  readiness). production env 검증 실패 시 서버는 기동을 거부한다.
 
 ## 구조
 
@@ -58,5 +62,6 @@ docs/          알고리즘·카메라·마이그레이션 문서
 ## 데이터
 
 사용자별 SQLite 파일(`DATA_DIR/users/<sha256(userId)>.db`)에 기록·기준선·
-실험 데이터가 분리 저장된다. 백업은 `bun run backup`, 소스 내보내기는
-`bun run export-source` (DB·secret 제외).
+실험 데이터가 분리 저장된다. 백업은 `bun run backup`, 복원은
+`bash standalone/scripts/restore-data.sh <백업디렉터리>`, 소스
+내보내기는 `bun run export-source` (DB·secret 제외).
