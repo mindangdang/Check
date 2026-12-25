@@ -88,6 +88,7 @@ export const RUBRIC_SUB_CRITERIA: Record<
 
 /** rubric 평균 level → 0~100 결정론적 변환 */
 export function rubricLevelToScore(meanLevel: number): number {
+  if (!isNum(meanLevel)) return 0;
   return clamp(12 + 21 * clamp(meanLevel, 0, 4), 0, 100);
 }
 
@@ -95,13 +96,42 @@ export function rubricLevelToScore(meanLevel: number): number {
  * 영역 rubric → 점수. 세부 기준 3개 중 2개 이상 평가 가능해야
  * 점수를 만든다. 부족하면 unavailable(null) — 0점으로 처리하지 않는다.
  */
-export function rubricCategoryScore(category: RubricCategory): number | null {
-  const levels = category.subCriteria
-    .map((s) => s.level)
-    .filter((l): l is RubricLevel => l != null && Number.isFinite(l));
+export function rubricCategoryScore(
+  category: RubricCategory,
+  expectedKeys?: readonly string[],
+): number | null {
+  // confidence가 유효하지 않거나 0이면 근거 없는 점수를 만들지 않는다
+  if (
+    !category || !Array.isArray(category.subCriteria) ||
+    !isNum(category.confidence) ||
+    category.confidence <= 0 || category.confidence > 1
+  ) {
+    return null;
+  }
+  // 중복·미지 세부 기준은 한 번만/제외하고, level은 0..4 정수만 인정한다
+  const seen = new Set<string>();
+  const levels: RubricLevel[] = [];
+  for (const sub of category.subCriteria) {
+    if (!sub || typeof sub.key !== "string" || seen.has(sub.key)) continue;
+    if (expectedKeys && !expectedKeys.includes(sub.key)) continue;
+    seen.add(sub.key);
+    if (
+      sub.level != null && Number.isInteger(sub.level) &&
+      sub.level >= 0 && sub.level <= 4
+    ) {
+      levels.push(sub.level);
+    }
+  }
   if (levels.length < 2) return null;
   const mean = levels.reduce<number>((sum, l) => sum + l, 0) / levels.length;
-  return rubricLevelToScore(mean);
+  const expected = expectedKeys?.length ?? Math.max(3, seen.size);
+  const coverage = Math.min(1, levels.length / expected);
+  // 결측 상한 (SCORE-01): 나쁜 세부 기준이 null이라는 이유로
+  // 재정규화 점수가 만점 근처까지 오르지 못하게 한다.
+  return Math.min(
+    rubricLevelToScore(mean),
+    rubricLevelToScore(4 * coverage),
+  );
 }
 
 export interface EnhancedScoreResult {
@@ -122,11 +152,11 @@ export function combineVisionScore(
   rubric: VisionRubric,
 ): EnhancedScoreResult {
   const visionCategories = {
-    harmony: rubricCategoryScore(rubric.harmony),
-    skin: rubricCategoryScore(rubric.skin),
-    hairFraming: rubricCategoryScore(rubric.hairFraming),
-    colorStyling: rubricCategoryScore(rubric.colorStyling),
-    vibe: rubricCategoryScore(rubric.vibe),
+    harmony: rubricCategoryScore(rubric.harmony, RUBRIC_SUB_CRITERIA.harmony.map((c) => c.key)),
+    skin: rubricCategoryScore(rubric.skin, RUBRIC_SUB_CRITERIA.skin.map((c) => c.key)),
+    hairFraming: rubricCategoryScore(rubric.hairFraming, RUBRIC_SUB_CRITERIA.hairFraming.map((c) => c.key)),
+    colorStyling: rubricCategoryScore(rubric.colorStyling, RUBRIC_SUB_CRITERIA.colorStyling.map((c) => c.key)),
+    vibe: rubricCategoryScore(rubric.vibe, RUBRIC_SUB_CRITERIA.vibe.map((c) => c.key)),
   } satisfies Record<NeujohCategoryKey, number | null>;
 
   const blend = (
@@ -134,10 +164,12 @@ export function combineVisionScore(
     visionScore: number | null,
     localWeight: number,
   ): number | null => {
-    if (isNum(localScore) && isNum(visionScore)) {
-      return localWeight * localScore + (1 - localWeight) * visionScore;
+    const local = isNum(localScore) ? clamp(localScore, 0, 100) : null;
+    const vision = isNum(visionScore) ? clamp(visionScore, 0, 100) : null;
+    if (local != null && vision != null) {
+      return localWeight * local + (1 - localWeight) * vision;
     }
-    return localScore ?? visionScore;
+    return local ?? vision;
   };
 
   const categories: Record<NeujohCategoryKey, number | null> = {
@@ -236,7 +268,8 @@ export function visionJobReducer(
       return {
         ...state,
         phase: "VISION_RUNNING",
-        dispatchedIds: [...state.dispatchedIds, event.measurementId],
+        // 무한 누적 방지: 최근 dispatch만 보관한다
+        dispatchedIds: [...state.dispatchedIds, event.measurementId].slice(-20),
         attempts: state.attempts + 1,
       };
     }
@@ -254,7 +287,7 @@ export function visionJobReducer(
       if (state.phase !== "VISION_FAILED" && state.phase !== "VISION_PARTIAL") {
         return state;
       }
-      if (state.attempts >= VISION_MAX_ATTEMPTS + 1) return state;
+      if (state.attempts >= VISION_MAX_ATTEMPTS) return state;
       return {
         ...state,
         phase: "VISION_PENDING",

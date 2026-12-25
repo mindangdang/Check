@@ -16,13 +16,19 @@
 ## Gate B — Closed Beta (Railway 단일 + Supabase)
 
 - [ ] SEC-02/03/04/05/06: 인증 모드, Origin, 상한, Vision 캡, JWT 견고성
+      (코드 구현+회귀 테스트 완료: body/rate limit, Vision 일일·전역 캡과
+      중복 claim, allowlist. 실배포 검증은 NOT_VERIFIED)
 - [ ] Supabase Auth 왕복(매직링크→JWT→기록 저장/조회), 사용자 격리 실측
 - [ ] RT-01: 기존 기록 이전 실측(백업본 확보 후)
+      (baseline marking+checksum 구현, fixture 테스트 완료. 실기록 이전은 NOT_VERIFIED)
 - [ ] RT-05/07: frozen Docker 빌드, 볼륨 마운트 확인, 백업→복원 리허설
+      (Dockerfile frozen/non-root/healthcheck, 백업·복원 스크립트+테스트 완료.
+      실제 Docker 빌드·Railway 볼륨은 NOT_VERIFIED)
 - [ ] CAM-02/03/04: 고아 스트림/stale 결과/hot-path 수정 + 회귀 테스트
 - [ ] TEST-01/02/03: 액션 하네스, HTTP 계약, 동시성 테스트 CI 통과
 - [ ] 가입 allowlist(OD-4), Vision 일일/전역 캡, 비용 알림
-- [ ] healthz가 DB/migration 이상을 반영(RT-04)
+      (ALLOWED_USER_IDS와 캡 구현 완료. OD-4 정책 확정과 제공자 비용 알림은 미완)
+- [x] healthz/readyz 분리, readiness가 env·DB·migration 이상을 반영(RT-04)
 
 ## Gate C — Production
 

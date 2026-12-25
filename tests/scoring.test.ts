@@ -2,7 +2,11 @@
 // image-level validation 절차는 docs/VALIDATION.md 참조.
 import { describe, expect, test } from "bun:test";
 import {
+  FEATURE_KEYS,
   buildFaceScoreResult,
+  computeLocalCategories,
+  coverageCappedScore,
+  rednessPresentationScore,
   computeFinalScore,
   computeHybridScore,
   extractBaseline,
@@ -146,5 +150,125 @@ describe("hybrid fusion (neujoh-3.0.0)", () => {
     ]);
     expect(model.usablePairs).toBe(0);
     expect(model.applied).toBe(false);
+  });
+});
+
+describe("release readiness: 결측 상한·reliability·NaN (SCORE-01/02/09)", () => {
+  const feats = {
+    cheekWidthRatio: 0.72, lowerFaceWidth: 1.45, jawSharpness: 0.5,
+    eyeOpenness: 0.3, redness: 2, skinUniformity: -6, glossDeviation: 0,
+    underEyeDiff: 5, eyeContour: 0.3, skinTexture: 0.3,
+    symmetryError: 0.035, rednessAreaRatio: 0.02, rednessIntensity: 3,
+    blemishAreaRatio: 0.015,
+  };
+  const conf = Object.fromEntries(FEATURE_KEYS.map((k) => [k, 0.9]));
+  const meas = measuredFromLegacy(feats, conf);
+  const vis = (over: Record<string, number> = {}, rel = 0.9) =>
+    visualFromLegacy({
+      skinUniformity: -4, eyeVitality: 0.29, facialBalance: -0.03,
+      contour: 0.6, skinTexture: -0.25, localVariation: -2.5,
+      glossOptimal: -2, ...over,
+    }, rel);
+  const missing = { value: null, reliability: 0, valid: false, reasons: ["결측"] };
+
+  test("나쁜 contour 결측 시 H가 오르지 않고 coverage 상한(65)에 걸린다", () => {
+    const full = computeLocalCategories(vis({ contour: 0 }), meas).harmony ?? 0;
+    const v = vis({ contour: 0 });
+    v.contour = missing;
+    const dropped = computeLocalCategories(v, meas).harmony ?? 100;
+    expect(dropped).toBeLessThanOrEqual(65);
+    expect(dropped).toBeLessThanOrEqual(full);
+  });
+
+  test("나쁜 텍스처·광택 결측 시 S 상승폭이 상한으로 제한된다", () => {
+    const full = computeLocalCategories(
+      vis({ skinTexture: -1.4, glossOptimal: -50 }), meas,
+    ).skin ?? 0;
+    const v = vis();
+    v.skinTexture = missing;
+    v.glossOptimal = missing;
+    const dropped = computeLocalCategories(v, meas);
+    expect(dropped.skinSubScores.coverage).toBeCloseTo(0.65, 9);
+    expect(dropped.skin ?? 100).toBeLessThanOrEqual(65);
+    expect((dropped.skin ?? 100) - full).toBeLessThan(20);
+  });
+
+  test("coverage 상한은 낮은 점수를 추가로 깎지 않는다", () => {
+    expect(coverageCappedScore(40, 0.65)).toBe(40);
+    expect(coverageCappedScore(92, 0.65)).toBe(65);
+    expect(coverageCappedScore(92, 1)).toBe(92);
+    expect(coverageCappedScore(NaN, 1)).toBe(0);
+  });
+
+  test("피부 reliability 가중: 나쁜 붉은기의 저신뢰화가 점수를 크게 올리지 못한다", () => {
+    const bad = { ...feats, rednessAreaRatio: 0.12, rednessIntensity: 13 };
+    const highRel = computeLocalCategories(vis(), measuredFromLegacy(bad, conf)).skin ?? 0;
+    const lowConf = { ...conf, rednessAreaRatio: 0.16, rednessIntensity: 0.16 };
+    const lowRel = computeLocalCategories(
+      vis(), measuredFromLegacy(bad, lowConf),
+    ).skin ?? 0;
+    // 가중은 반영되되(차이 존재) 영향 상한으로 상승폭이 제한된다
+    expect(lowRel).toBeGreaterThan(highRel);
+    expect(lowRel - highRel).toBeLessThan(8);
+  });
+
+  test("모든 피부 reliability가 균일하게 낮아도 S는 변하지 않는다", () => {
+    const confLow = Object.fromEntries(FEATURE_KEYS.map((k) => [k, 0.5]));
+    const a = computeLocalCategories(vis({}, 0.9), meas).skin ?? 0;
+    const b = computeLocalCategories(
+      vis({}, 0.5), measuredFromLegacy(feats, confLow),
+    ).skin ?? 0;
+    expect(b).toBeCloseTo(a, 9);
+  });
+
+  test("NaN/Infinity reliability·값은 전파되지 않고 결측 처리된다", () => {
+    const v = vis();
+    v.contour = { value: 0.6, reliability: NaN, valid: true, reasons: [] };
+    v.eyeVitality = { value: Infinity, reliability: 0.9, valid: true, reasons: [] };
+    const r = computeLocalCategories(v, meas);
+    expect(r.harmony).toBeNull();
+    const result = buildFaceScoreResult({
+      visual: vis(),
+      measured: meas,
+      quality: { capture: NaN, pose: NaN, lighting: NaN, retakeReasons: [] },
+      history: [],
+      todayKey: "2026-12-25",
+      slot: "morning",
+    });
+    expect(result.status).toBe("retake");
+    expect(Number.isFinite(result.confidence)).toBe(true);
+  });
+
+  test("범위 밖 visual 값은 포화되지 않고 결측이다 (client/server parity)", () => {
+    const v = vis({ contour: 99 });
+    expect(v.contour?.valid).toBe(false);
+    const r = computeLocalCategories(v, meas);
+    expect(r.harmonyCoverage).toBeCloseTo(0.65, 9);
+    expect(r.harmony ?? 100).toBeLessThanOrEqual(65);
+  });
+
+  test("블러셔 모사 면적에서도 붉은기 하위점수가 붕괴하지 않는다 (하한)", () => {
+    expect(rednessPresentationScore(0.339, 12)).toBe(25);
+    expect(rednessPresentationScore(0, 0)).toBe(98);
+  });
+
+  test("visualImpressionScore는 피부 점수가 아니라 legacy visual이다", () => {
+    const history: HistoryRow[] = Array.from({ length: 14 }, (_, i) => ({
+      dateKey: `2026-12-${String(24 - i).padStart(2, "0")}`,
+      slot: "morning",
+      qualityOk: true,
+      features: feats,
+    }));
+    const r = buildFaceScoreResult({
+      visual: vis(),
+      measured: meas,
+      quality: { capture: 0.95, pose: 0.95, lighting: 0.95, retakeReasons: [] },
+      history,
+      todayKey: "2026-12-25",
+      slot: "morning",
+    });
+    expect(r.visualImpressionScore).not.toBeNull();
+    expect(r.visualImpressionScore).not.toBeCloseTo(r.localCategories.skin ?? -1, 5);
+    expect(r.shapley).not.toBeNull();
   });
 });

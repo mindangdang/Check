@@ -1342,3 +1342,190 @@ h1.page-title {
     padding-top: calc(16px + env(safe-area-inset-top, 0px));
   }
 }
+
+/* ================================================================
+ * Release readiness: 모바일 overflow / safe area / 터치 크기
+ * ================================================================ */
+html,
+body {
+  overflow-x: clip;
+  max-width: 100%;
+}
+img,
+video,
+canvas,
+svg {
+  max-width: 100%;
+}
+.wrap {
+  width: 100%;
+  box-sizing: border-box;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+}
+@media (min-width: 860px) {
+  .wrap {
+    padding-left: max(24px, env(safe-area-inset-left, 0px));
+    padding-right: max(24px, env(safe-area-inset-right, 0px));
+  }
+}
+.card {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.score-num {
+  font-size: clamp(56px, 18vw, 76px);
+}
+/* 버튼 텍스트가 좁은 화면에서 잘리거나 넘치지 않게 */
+.btn {
+  white-space: normal;
+  min-width: 0;
+  min-height: 48px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.btn-small {
+  min-height: 44px;
+}
+.chip {
+  min-height: 44px;
+}
+.link-btn {
+  min-height: 44px;
+  padding: 10px 6px;
+}
+.link-btn[disabled] {
+  opacity: 0.55;
+  cursor: wait;
+}
+.history-list .hist-main {
+  min-height: 44px;
+}
+.hist-del {
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+}
+.context-details summary,
+.advice-details summary,
+.algo summary,
+.error-details summary,
+.privacy-details summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+/* iOS 입력 포커스 시 자동 확대 방지 */
+.eval-field input,
+.eval-field select,
+.eval-param input,
+.eval-name-input {
+  font-size: 16px;
+  min-height: 44px;
+}
+.eval-consent input,
+.vision-consent-check input {
+  width: 22px;
+  height: 22px;
+  flex: none;
+}
+/* 카메라 모달: 동적 뷰포트 + safe area */
+.modal {
+  height: 100dvh;
+  box-sizing: border-box;
+  padding-top: calc(16px + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  overflow-y: auto;
+}
+.video-box {
+  min-height: 200px;
+}
+.modal-photo-link {
+  align-self: center;
+  margin-top: 10px;
+  background: none;
+  border: 0;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  min-height: 44px;
+  padding: 10px 12px;
+}
+.preview-error {
+  max-width: 640px;
+  width: 100%;
+  margin: 0 auto 12px;
+  background: #3a1d1b;
+  color: #ffd9d6;
+  border-radius: 14px;
+  padding: 13px 15px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+.preview-error p {
+  margin: 0;
+  line-height: 1.55;
+}
+.toast {
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  overflow-wrap: anywhere;
+}
+/* 카카오톡 fallback */
+.kakao-fallback {
+  margin-top: 14px;
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.kakao-fallback b {
+  font-size: 15px;
+}
+.kakao-fallback p {
+  margin: 5px 0 0;
+  font-size: 13.5px;
+  color: var(--sub);
+  line-height: 1.6;
+}
+.kakao-fallback .row {
+  margin-top: 12px;
+}
+/* 개인정보 안내 */
+.privacy-details {
+  margin-top: 10px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.privacy-details summary {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--ink);
+  font-size: 13.5px;
+}
+.privacy-details ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 7px;
+  line-height: 1.6;
+}
+.privacy-details b {
+  color: var(--ink);
+}
+/* 좁은 화면에서 행 버튼이 넘치지 않게 */
+.row .btn {
+  flex: 1 1 auto;
+}
+@media (max-width: 380px) {
+  .card {
+    padding: 16px;
+  }
+  .modal-actions {
+    flex-direction: column;
+  }
+}

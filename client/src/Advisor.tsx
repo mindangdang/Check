@@ -114,6 +114,7 @@ export function AdvisorPanel({
   stylingOnly: boolean;
 }) {
   const [consent, setConsent] = useState(false);
+  const [optingIn, setOptingIn] = useState(false);
   const advice = vision.advice ?? localAdvice;
   const { now, later } = tierRecommendations(advice.recommendations);
   const lipRecs = advice.recommendations.filter(
@@ -126,7 +127,7 @@ export function AdvisorPanel({
       <h3 className="advisor-title">
         스타일링 어드바이저
         <span className="advice-source">
-          {vision.advice ? "Vision 분석 (동의 기반)" : "기기 내 측정 기반"}
+          {vision.advice ? "추가 분석 반영 (동의 기반)" : "기기 내 측정 기반"}
         </span>
       </h3>
       <p className="advice-summary">{advice.summary}</p>
@@ -213,7 +214,7 @@ export function AdvisorPanel({
 
       {vision.rubric && (
         <details className="advice-details">
-          <summary>분위기 평가 근거 (rubric)</summary>
+          <summary>분위기 평가 근거</summary>
           <div className="advice-obs-list">
             {(
               Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]
@@ -252,7 +253,7 @@ export function AdvisorPanel({
             })}
           </div>
           <p className="evidence" style={{ marginTop: 8 }}>
-            표정·미소 여부는 평가 기준이 아니에요. 단계는 결정론적 변환으로
+            표정·미소 여부는 평가 기준이 아니에요. 단계는 정해진 규칙으로
             점수화되며, 객관적인 외모 등급이 아니에요.
           </p>
         </details>
@@ -260,7 +261,7 @@ export function AdvisorPanel({
 
       {(vision.phase === "VISION_PENDING" || vision.phase === "VISION_RUNNING") && (
         <div className="vision-consent" role="status">
-          <b>Vision 분석 진행 중</b>
+          <b>추가 분석 진행 중</b>
           <p>
             헤어·메이크업·전체 분위기를 추가로 분석하고 있어요. 완료되면
             전체 느좋력과 맞춤 조언이 이 화면에 추가돼요. 앱을 닫으면
@@ -280,7 +281,7 @@ export function AdvisorPanel({
 
       {vision.phase === "VISION_FAILED" && (
         <div className="vision-consent" role="alert">
-          <b>Vision 분석을 완료하지 못했어요</b>
+          <b>추가 분석을 완료하지 못했어요</b>
           <p>
             {vision.error ??
               "기본 분석 점수와 로컬 조언은 그대로예요. 같은 사진으로 다시 시도할 수 있어요."}
@@ -306,7 +307,7 @@ export function AdvisorPanel({
 
       {vision.phase === "VISION_CANCELLED" && (
         <p className="evidence" style={{ marginTop: 14 }} role="status">
-          Vision 동의를 철회했어요. 이미 전송된 분석이 있었다면 결과는
+          추가 분석 동의를 철회했어요. 이미 전송된 분석이 있었다면 결과는
           적용되지 않고, 다음 촬영부터 이미지가 전송되지 않아요.
         </p>
       )}
@@ -326,16 +327,20 @@ export function AdvisorPanel({
               checked={consent}
               onChange={(e) => setConsent(e.target.checked)}
             />
-            <span>얼굴·스타일 영역 이미지를 Vision 분석 목적으로 전송하는 데 동의해요.</span>
+            <span>얼굴·스타일 영역 이미지를 추가 분석(Vision) 목적으로 전송하는 데 동의해요. 전송된 이미지는 저장되지 않아요.</span>
           </label>
           <div className="row">
             <button
               className="btn btn-ghost btn-small"
               type="button"
-              disabled={!consent}
-              onClick={onOptInVision}
+              disabled={!consent || optingIn}
+              onClick={() => {
+                if (optingIn) return;
+                setOptingIn(true);
+                onOptInVision();
+              }}
             >
-              동의하고 분석 시작
+              {optingIn ? "분석 시작 중…" : "동의하고 분석 시작"}
             </button>
           </div>
         </div>
@@ -347,7 +352,7 @@ export function AdvisorPanel({
             type="button"
             onClick={onCancelVision}
           >
-            다음 촬영부터 Vision 분석 끄기 (동의 철회)
+            다음 촬영부터 추가 분석 끄기 (동의 철회)
           </button>
         </div>
       )}

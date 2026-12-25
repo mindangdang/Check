@@ -281,6 +281,15 @@ function fail(code: string, message: string): never {
   throw new Error(`${code}: ${message}`);
 }
 
+/**
+ * Vision 동시 중복 호출 claim (SEC-05). 같은 measurementId의 분석이
+ * 진행 중이면 두 번째 호출은 제공자를 다시 부르지 않고 거부한다.
+ * 저장된 기록이 있으면 DB 상태(pending->running revision guard)가
+ * 1차 claim이고, 이 맵은 기록 없는 세션까지 덮는 프로세스 내 claim이다.
+ */
+const visionInFlight = new Map<string, number>();
+const VISION_CLAIM_STALE_MS = 180_000;
+
 interface ParsedRow {
   record: CheckRecordOut;
   history: HistoryRow;
@@ -2426,21 +2435,21 @@ export const Actions = {
     request: z
       .object({
         consent: z.literal(true),
-        measurementId: z.string().min(8).max(80).optional(),
+        measurementId: z.string().min(8).max(80),
         image: z.object({
-          dataBase64: z.string().min(100).max(3_000_000),
+          dataBase64: z.string().min(100).max(2_000_000),
           mimeType: z.string(),
         }),
         faceImage: z
           .object({
-            dataBase64: z.string().min(100).max(3_000_000),
+            dataBase64: z.string().min(100).max(2_000_000),
             mimeType: z.string(),
           })
           .nullable()
           .optional(),
         referenceImage: z
           .object({
-            dataBase64: z.string().min(100).max(3_000_000),
+            dataBase64: z.string().min(100).max(2_000_000),
             mimeType: z.string(),
           })
           .nullable()
@@ -2495,6 +2504,36 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       requireOwner(ctx);
+      const claimKey = `${ctx.viewer?.museId ?? ""}:${args.measurementId}`;
+      const claimedAt = visionInFlight.get(claimKey);
+      if (claimedAt && Date.now() - claimedAt < VISION_CLAIM_STALE_MS) {
+        fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
+      }
+      visionInFlight.set(claimKey, Date.now());
+      try {
+        return await runVisionAnalysis(ctx, args);
+      } finally {
+        visionInFlight.delete(claimKey);
+      }
+
+      async function runVisionAnalysis(
+        ctx: Ctx,
+        args: {
+          consent: true;
+          measurementId: string;
+          image: { dataBase64: string; mimeType: string };
+          faceImage?: { dataBase64: string; mimeType: string } | null;
+          referenceImage?: { dataBase64: string; mimeType: string } | null;
+          occasion?: string | null;
+          desiredStyle?: string | null;
+          makeup?: boolean | null;
+          scoreSummary?: string;
+          localCategories?: {
+            harmony: number | null;
+            skin: number | null;
+          };
+        },
+      ) {
       const db = ctx.db<typeof schema>();
 
       // 멱등성: 같은 measurementId로 이미 완료된 Vision 결과가 있으면
@@ -2541,6 +2580,81 @@ export const Actions = {
           }
           if (v3 && v3.visionAnalysisStatus === "cancelled") {
             fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+          }
+        }
+      }
+
+      // 이미지 총량 캡: 장당 상한(스키마)과 별도로 합계를 제한한다.
+      const totalImageChars =
+        args.image.dataBase64.length +
+        (args.faceImage?.dataBase64.length ?? 0) +
+        (args.referenceImage?.dataBase64.length ?? 0);
+      if (totalImageChars > 4_500_000) {
+        fail("PAYLOAD_TOO_LARGE", "Vision 이미지 총량이 너무 커요.");
+      }
+
+      // DB claim: 저장된 기록이 있으면 pending/partial/failed ->
+      // running 전이를 revision guard로 원자적으로 수행한다. 이미
+      // running이고 신선하면 동시 중복 호출로 거부한다 (SEC-05).
+      let claimRevision: number | null = null;
+      let claimRowId: number | null = null;
+      {
+        const [row] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        if (row) {
+          const snap = parseJsonField<Record<string, unknown> | null>(
+            row.snapshot,
+            null,
+          ).value;
+          const v3 =
+            snap && typeof snap.v3 === "object" && snap.v3
+              ? (snap.v3 as Record<string, unknown>)
+              : null;
+          if (snap && v3) {
+            const status = v3.visionAnalysisStatus;
+            const claimedAt =
+              typeof v3.visionClaimedAt === "number" ? v3.visionClaimedAt : 0;
+            if (
+              status === "running" &&
+              Date.now() - claimedAt < VISION_CLAIM_STALE_MS
+            ) {
+              fail(
+                "VISION_IN_PROGRESS",
+                "같은 측정의 Vision 분석이 이미 진행 중이에요.",
+              );
+            }
+            const nextSnap = {
+              ...snap,
+              v3: {
+                ...v3,
+                visionAnalysisStatus: "running",
+                visionClaimedAt: Date.now(),
+              },
+            };
+            const claimed = await db
+              .update(schema.checks)
+              .set({
+                snapshot: JSON.stringify(nextSnap),
+                revision: sql`${schema.checks.revision} + 1`,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.checks.id, row.id),
+                  eq(schema.checks.revision, row.revision),
+                ),
+              )
+              .returning();
+            if (!claimed.length) {
+              fail(
+                "VISION_IN_PROGRESS",
+                "같은 측정의 Vision 분석이 이미 진행 중이에요.",
+              );
+            }
+            claimRowId = row.id;
+            claimRevision = row.revision + 1;
           }
         }
       }
@@ -2625,7 +2739,9 @@ export const Actions = {
         )
         .join("\n");
 
-      const output = await ctx.inference.complete(
+      let output: z.infer<typeof visionOutputSchema>;
+      try {
+        output = await ctx.inference.complete(
         [
           "첨부한 현재 모습 사진을 보고 (1) 영역별 rubric 평가와 (2) 외출 직전 바로 수정할 수 있는 스타일링 조언을 구조화해 반환하라.",
           "",
@@ -2659,9 +2775,48 @@ export const Actions = {
           system:
             "너는 개인 스타일링 어드바이저이자 시각 인상 평가자다. 느좋력은 현재 얼굴과 스타일링이 얼마나 매력적이고 조화로우며 감각적인 인상을 주는지를 뜻한다. 평소 대비 컨디션이나 건강 상태가 아니다. rubric level과 관찰 근거만 반환하고 전체 점수는 만들지 않는다.",
           images,
-          timeout_secs: 120,
+          timeout_secs: 50,
         },
-      );
+        );
+      } catch (e) {
+        // 실패 시 claim을 failed로 풀어 재시도를 허용한다. 분석 중
+        // 동의 철회(cancelled)가 있었다면 revision이 달라 건드리지 않는다.
+        if (claimRowId != null && claimRevision != null) {
+          const [current] = await db
+            .select()
+            .from(schema.checks)
+            .where(eq(schema.checks.id, claimRowId));
+          if (current && current.revision === claimRevision) {
+            const snap = parseJsonField<Record<string, unknown> | null>(
+              current.snapshot,
+              null,
+            ).value;
+            const v3 =
+              snap && typeof snap.v3 === "object" && snap.v3
+                ? (snap.v3 as Record<string, unknown>)
+                : null;
+            if (snap && v3 && v3.visionAnalysisStatus === "running") {
+              await db
+                .update(schema.checks)
+                .set({
+                  snapshot: JSON.stringify({
+                    ...snap,
+                    v3: { ...v3, visionAnalysisStatus: "failed" },
+                  }),
+                  revision: sql`${schema.checks.revision} + 1`,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(schema.checks.id, claimRowId),
+                    eq(schema.checks.revision, claimRevision),
+                  ),
+                );
+            }
+          }
+        }
+        throw e;
+      }
 
       const labelOf = (cat: NeujohCategoryKey, key: string) =>
         RUBRIC_SUB_CRITERIA[cat].find((c) => c.key === key)?.label ?? key;
@@ -2849,6 +3004,7 @@ export const Actions = {
         persisted: false,
         record: null,
       };
+      }
     },
   }),
 

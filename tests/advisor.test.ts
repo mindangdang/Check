@@ -211,3 +211,91 @@ describe("camera error classification", () => {
     expect(info.body).toContain("다른 앱");
   });
 });
+
+describe("release readiness: 기준선·NaN·스키마", () => {
+  test("기준선이 부족하면 z가 있어도 평소 대비 변화량을 만들지 않는다", () => {
+    const advice = buildLocalAdvice(
+      features({
+        baselineDays: 2,
+        zByFeature: { underEyeDiff: -2, redness: -2, eyeOpenness: -2 },
+      }),
+      colors(),
+      user,
+    );
+    expect(
+      advice.observations.every((o) => o.baselineDifference === null),
+    ).toBe(true);
+    expect(
+      advice.observations.some((o) => o.observation.includes("평소보다")),
+    ).toBe(false);
+  });
+  test("NaN 색상·피부 지표는 추정하지 않는다", () => {
+    const advice = buildLocalAdvice(
+      features({
+        lightingQuality: NaN,
+        skinLocal: {
+          rednessAreaRatio: NaN, blemishAreaRatio: Infinity,
+          rednessScore: null, blemishScore: null,
+        },
+      }),
+      colors({
+        lip: { h: NaN, s: NaN, l: NaN, hex: "#ZZZZZZ" },
+        outfit: { h: 220, s: 0.4, l: 0.2, hex: "#1B2A4A" },
+        outfitVisible: false,
+        hairVisible: true,
+        hairSideCoverage: NaN,
+      }),
+      user,
+    );
+    expect(advice.context.outfitVisible).toBe(false);
+    expect(advice.observations.some((o) => o.region.includes("입술"))).toBe(false);
+    expect(validateAppearanceAdvice(advice)).not.toBeNull();
+    expect(JSON.stringify(advice)).not.toContain("NaN");
+  });
+  test("스키마 검증은 NaN confidence/priority와 비문자열 지시를 거부한다", () => {
+    const advice = buildLocalAdvice(
+      features({ zByFeature: { underEyeDiff: -1.5 } }),
+      colors(),
+      user,
+    );
+    const clone = () => JSON.parse(JSON.stringify(advice)) as Record<string, any>;
+    const nanConf = clone();
+    nanConf.recommendations[0].confidence = NaN;
+    expect(validateAppearanceAdvice(nanConf)).toBeNull();
+    const nanPriority = clone();
+    nanPriority.recommendations[0].priority = Infinity;
+    expect(validateAppearanceAdvice(nanPriority)).toBeNull();
+    const badInstructions = clone();
+    badInstructions.recommendations[0].instructions = [42];
+    expect(validateAppearanceAdvice(badInstructions)).toBeNull();
+    const nullObs = clone();
+    nullObs.observations = [null];
+    expect(validateAppearanceAdvice(nullObs)).toBeNull();
+    const emptyInstructions = clone();
+    emptyInstructions.recommendations[0].instructions = [];
+    expect(validateAppearanceAdvice(emptyInstructions)).toBeNull();
+  });
+  test("모든 추천은 관찰→영향→수정→기대변화 구조를 갖춘다", () => {
+    const advice = buildLocalAdvice(
+      features({
+        zByFeature: { underEyeDiff: -1.5, redness: -1.2 },
+        skinLocal: {
+          rednessAreaRatio: 0.08, blemishAreaRatio: 0.05,
+          rednessScore: 40, blemishScore: 45,
+        },
+      }),
+      colors({ lip: { h: 355, s: 0.12, l: 0.58, hex: "#BE9A9E" } }),
+      { ...user, makeup: true },
+    );
+    for (const o of advice.observations) {
+      expect(o.observation.length).toBeGreaterThan(0);
+      expect(o.visualEffect.length).toBeGreaterThan(0);
+      expect(o.evidence.length).toBeGreaterThan(0);
+    }
+    for (const r of advice.recommendations) {
+      expect(r.reason.length).toBeGreaterThan(0);
+      expect(r.instructions.length).toBeGreaterThan(0);
+      expect(r.expectedVisualEffect.length).toBeGreaterThan(0);
+    }
+  });
+});

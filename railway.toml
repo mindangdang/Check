@@ -1,9 +1,18 @@
-# Railway 배포 설정. 서비스에 /data 볼륨을 연결하고
-# standalone/.env.example의 환경 변수를 설정해야 한다.
+# Railway primary 배포 설정 (단일 서비스 + 볼륨).
+# 필수 수동 단계 (docs/DEPLOYMENT.md):
+#   1. 서비스에 /data 경로 볼륨 연결 (없으면 재배포 시 기록 소멸.
+#      DATA_DIR=/data가 이미지 기본값이라 볼륨 없이는 readiness는
+#      통과해도 영속성이 없으므로 반드시 연결한다)
+#   2. 환경 변수 설정: AUTH_JWKS_URL, AUTH_ISSUER, SUPABASE_URL,
+#      SUPABASE_ANON_KEY, (선택) VISION_API_KEY, ALLOWED_USER_IDS
+#   3. replica는 1로 유지 (사용자별 SQLite 파일 전제)
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "standalone/Dockerfile"
 
 [deploy]
-healthcheckPath = "/healthz"
+healthcheckPath = "/readyz"
+healthcheckTimeout = 120
 restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3
+numReplicas = 1

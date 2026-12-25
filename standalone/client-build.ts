@@ -44,6 +44,11 @@ export async function buildClient(clientOut: string): Promise<string[]> {
     minify: true,
     define: { "process.env.NODE_ENV": '"production"' },
     naming: { entry: "assets/[name]-[hash].[ext]", asset: "assets/[name]-[hash].[ext]" },
+    // file import 자산 URL(MediaPipe wasm/data/graph)은 locateFile을 거쳐
+    // 문서 기준 fetch로 쓰인다. 기본값 "./<파일명>"은 루트에서
+    // /<파일명>으로 풀려 SPA fallback HTML을 받아 WASM magic word
+    // 오류가 났다 (2026-12-25 헤드리스 재현). 절대 경로로 고정한다.
+    publicPath: "/",
     plugins: [aliasPlugin, tailwind],
   });
   if (!clientBuild.success) {

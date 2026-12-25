@@ -1,0 +1,375 @@
+// Release readiness 백엔드 회귀 테스트.
+// SEC-04(body/rate limit, DB 파일 상한), SEC-05(Vision 캡/중복 claim),
+// RT-01(기존 app.db migration), RT-02/03(ephemeral 거부, Vision 예산),
+// production env validation, health/readiness, Evaluation 제한.
+
+import { describe, expect, mock, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+mock.module("@hatch/space-sdk", () =>
+  import("../standalone/shims/space-sdk"),
+);
+const { createApp } = await import("../standalone/app");
+const { Actions } = await import("../server/src/actions");
+import { openUserDb, userDbFileName } from "../standalone/db";
+import { UserDbLimitError } from "../standalone/db-shared";
+import {
+  validateRuntimeEnv,
+  resolveRuntimeAuth,
+} from "../standalone/runtime-config";
+import {
+  consumeVisionAttempt,
+  visionConfigFromEnv,
+} from "../standalone/vision";
+import * as schema from "../server/src/schema";
+
+const TOKEN = "test-staging-token-0123456789";
+const migrationsDir = join(import.meta.dir, "..", "drizzle");
+const repoRoot = join(import.meta.dir, "..");
+
+function stagingApp(extraEnv: Record<string, string> = {}) {
+  const dataDir = mkdtempSync(join(tmpdir(), "oemo-backend-"));
+  return createApp({
+    env: {
+      STAGING_MODE: "1",
+      STAGING_ACCESS_TOKEN: TOKEN,
+      VERCEL_ENV: "preview",
+      ...extraEnv,
+    },
+    openDb: (userId) => openUserDb(dataDir, migrationsDir, userId),
+  });
+}
+
+function actionReq(
+  name: string,
+  body: unknown = { args: {} },
+  headers: Record<string, string> = {},
+): Request {
+  return new Request(`https://staging.example/api/actions/${name}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-staging-token": TOKEN,
+      ...headers,
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+const jwtEnv = {
+  AUTH_JWKS_URL: "https://example.supabase.co/auth/v1/.well-known/jwks.json",
+  AUTH_ISSUER: "https://example.supabase.co/auth/v1",
+  SUPABASE_URL: "https://example.supabase.co",
+  SUPABASE_ANON_KEY: "anon-key",
+};
+
+describe("SEC-04 body/rate limit", () => {
+  test("액션별 본문 상한 초과는 413", async () => {
+    const app = stagingApp();
+    const big = JSON.stringify({ args: { pad: "x".repeat(300_000) } });
+    const res = await app.handle(actionReq("listChecks", big));
+    expect(res?.status).toBe(413);
+    const body = (await res!.json()) as { code: string; requestId: string };
+    expect(body.code).toBe("PAYLOAD_TOO_LARGE");
+    expect(body.requestId).toBeTruthy();
+    expect(res!.headers.get("x-request-id")).toBe(body.requestId);
+  });
+
+  test("사용자 rate limit 초과는 429 + Retry-After", async () => {
+    const app = stagingApp({ RATE_LIMIT_PER_MINUTE: "3" });
+    for (let i = 0; i < 3; i++) {
+      expect((await app.handle(actionReq("listChecks")))?.status).toBe(200);
+    }
+    const res = await app.handle(actionReq("listChecks"));
+    expect(res?.status).toBe(429);
+    expect(Number(res!.headers.get("retry-after"))).toBeGreaterThan(0);
+  });
+
+  test("Vision 버킷은 분당 6회로 더 엄격하다", async () => {
+    const app = stagingApp();
+    const statuses: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      const res = await app.handle(
+        actionReq("analyzeStyleVision", { args: { consent: true } }),
+      );
+      statuses.push(res!.status);
+    }
+    // 스키마 오류(400)가 6회, 이후 rate limit(429)
+    expect(statuses.slice(0, 6).every((s) => s === 400)).toBe(true);
+    expect(statuses[6]).toBe(429);
+  });
+
+  test("allowlist 밖 사용자는 403", async () => {
+    const app = stagingApp({ ALLOWED_USER_IDS: "someone-else" });
+    const res = await app.handle(actionReq("listChecks"));
+    expect(res?.status).toBe(403);
+  });
+});
+
+describe("production env validation / health·readiness", () => {
+  test("healthz는 liveness, readyz는 설정 상태를 반영한다", async () => {
+    const app = createApp({
+      env: {},
+      openDb: () => ({ db: null }),
+    });
+    const health = await app.handle(new Request("https://x.example/healthz"));
+    expect(health?.status).toBe(200);
+    const ready = await app.handle(new Request("https://x.example/readyz"));
+    expect(ready?.status).toBe(503);
+  });
+
+  test("JWT production에서 DATA_DIR 없으면 readiness 실패 + 액션 503", async () => {
+    const env = { ...jwtEnv, NODE_ENV: "production" };
+    const issues = validateRuntimeEnv(env, resolveRuntimeAuth(env));
+    expect(issues.some((i) => i.includes("DATA_DIR"))).toBe(true);
+    const app = createApp({ env, openDb: () => ({ db: null }) });
+    const ready = await app.handle(new Request("https://x.example/readyz"));
+    expect(ready?.status).toBe(503);
+    const res = await app.handle(actionReq("listChecks"));
+    expect(res?.status).toBe(503);
+  });
+
+  test("JWT + Vercel ephemeral(/tmp fallback)은 거부된다 (RT-02)", () => {
+    const env = { ...jwtEnv, VERCEL: "1", VERCEL_ENV: "preview" };
+    const issues = validateRuntimeEnv(env, resolveRuntimeAuth(env));
+    expect(issues.length).toBeGreaterThan(0);
+    const tmpEnv = { ...jwtEnv, DATA_DIR: "/tmp/data" };
+    expect(
+      validateRuntimeEnv(tmpEnv, resolveRuntimeAuth(tmpEnv)).length,
+    ).toBeGreaterThan(0);
+  });
+
+  test("완전한 JWT production 설정은 readiness 통과", async () => {
+    const env = { ...jwtEnv, NODE_ENV: "production", DATA_DIR: "/data" };
+    expect(validateRuntimeEnv(env, resolveRuntimeAuth(env))).toEqual([]);
+    const app = createApp({
+      env,
+      openDb: () => ({ db: null }),
+      checkDbReady: () => true,
+    });
+    const ready = await app.handle(new Request("https://x.example/readyz"));
+    expect(ready?.status).toBe(200);
+    const body = (await ready!.json()) as { persistentRecords: boolean };
+    expect(body.persistentRecords).toBe(true);
+  });
+
+  test("production에서 Evaluation 액션은 기본 차단, opt-in 시 인증 단계로 진행", async () => {
+    const base = { ...jwtEnv, NODE_ENV: "production", DATA_DIR: "/data" };
+    const blocked = createApp({ env: base, openDb: () => ({ db: null }) });
+    expect(
+      (await blocked.handle(actionReq("listExperiments")))?.status,
+    ).toBe(403);
+    const enabled = createApp({
+      env: { ...base, ENABLE_EVALUATION: "1" },
+      openDb: () => ({ db: null }),
+    });
+    // 토큰이 없으므로 401 (403 차단이 아님)
+    expect(
+      (await enabled.handle(actionReq("listExperiments")))?.status,
+    ).toBe(401);
+  });
+});
+
+describe("SEC-05/RT-03 Vision", () => {
+  test("measurementId는 필수다", () => {
+    const parsed = Actions.analyzeStyleVision.request.safeParse({
+      consent: true,
+      image: { dataBase64: "x".repeat(200), mimeType: "image/jpeg" },
+    });
+    expect(parsed.success).toBe(false);
+  });
+
+  test("동시 동일 measurementId 호출은 두 번째가 거부된다", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-vision-"));
+    const { db } = openUserDb(dataDir, migrationsDir, "vision-user");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const ctx = {
+      viewer: { isOwner: true, museId: "vision-user" },
+      db: () => db,
+      invalidateQueries: () => {},
+      inference: {
+        complete: async () => {
+          await gate;
+          throw new Error("VISION_FAILED: test");
+        },
+      },
+    };
+    const args = {
+      consent: true as const,
+      measurementId: "measure-12345678",
+      image: { dataBase64: "x".repeat(200), mimeType: "image/jpeg" },
+    };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const first = Actions.analyzeStyleVision.handler(ctx as any, args).catch(
+      (e: Error) => e.message,
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const second = await Actions.analyzeStyleVision
+      .handler(ctx as any, args)
+      .catch((e: Error) => e.message);
+    expect(second).toContain("VISION_IN_PROGRESS");
+    release();
+    expect(await first).toContain("VISION_FAILED");
+  });
+
+  test("일일/전역 캡은 시도 단위로 기록된다", () => {
+    const config = visionConfigFromEnv({
+      VISION_API_KEY: "k",
+      VISION_RATE_PER_MINUTE: "100",
+      VISION_DAILY_LIMIT: "2",
+      VISION_GLOBAL_DAILY_LIMIT: "100",
+    });
+    const user = `daily-${Math.random()}`;
+    expect(consumeVisionAttempt(config, user)).toBe(true);
+    expect(consumeVisionAttempt(config, user)).toBe(true);
+    expect(consumeVisionAttempt(config, user)).toBe(false);
+  });
+
+  test("Vercel에서는 총시간 예산이 50초로 캡된다", () => {
+    const config = visionConfigFromEnv({
+      VERCEL: "1",
+      VISION_TIMEOUT_MS: "120000",
+    });
+    expect(config.totalTimeoutMs).toBe(50_000);
+    expect(visionConfigFromEnv({}).totalTimeoutMs).toBe(90_000);
+  });
+});
+
+function legacyDbFile(dataDir: string, userId: string, upto: number): string {
+  const usersDir = join(dataDir, "users");
+  mkdirSync(usersDir, { recursive: true });
+  const file = join(usersDir, userDbFileName(userId));
+  const sqlite = new Database(file, { create: true });
+  const files = [
+    "0001_initial.sql",
+    "0002_checks_and_settings.sql",
+    "0003_neujoh2_snapshot_anchor_revision.sql",
+    "0004_hybrid_idempotency_preference_baseline_revision.sql",
+    "0005_experiment_evaluation_tables.sql",
+  ].slice(0, upto);
+  for (const name of files) {
+    const sql = readFileSync(join(migrationsDir, name), "utf8").replaceAll(
+      "--> statement-breakpoint",
+      ";",
+    );
+    sqlite.exec(sql);
+  }
+  sqlite.close();
+  return file;
+}
+
+describe("RT-01 migration baseline", () => {
+  test("추적 테이블 없는 최신 app.db 복사본이 데이터 보존하며 열린다", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-rt01-"));
+    const file = legacyDbFile(dataDir, "legacy-user", 5);
+    const sqlite = new Database(file);
+    sqlite.exec(
+      `INSERT INTO settings (id, alarm_enabled, alarm_slot) VALUES (1, 1, 'night')`,
+    );
+    sqlite.close();
+
+    const { db } = openUserDb(dataDir, migrationsDir, "legacy-user");
+    const rows = await db.select().from(schema.settings);
+    expect(rows[0]?.alarmSlot).toBe("night");
+    // 재오픈도 멱등하다
+    const again = openUserDb(dataDir, migrationsDir, "legacy-user");
+    expect((await again.db.select().from(schema.settings)).length).toBe(1);
+  });
+
+  test("중간 단계(0002) DB는 남은 migration만 적용된다", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-rt01b-"));
+    legacyDbFile(dataDir, "mid-user", 2);
+    const { db, sqlite } = openUserDb(dataDir, migrationsDir, "mid-user");
+    const tables = (
+      sqlite
+        .query(
+          "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+        )
+        .all() as { name: string }[]
+    ).map((r) => r.name);
+    expect(tables).toContain("experiment_measurements");
+    expect(tables).toContain("anchor_baseline");
+    expect(await db.select().from(schema.checks)).toEqual([]);
+  });
+
+  test("적용된 migration 파일이 바뀌면 drift로 거부한다", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-drift-"));
+    const drift = openUserDb(dataDir, migrationsDir, "drift-user");
+    drift.sqlite.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const tamperedDir = mkdtempSync(join(tmpdir(), "oemo-mig-"));
+    cpSync(migrationsDir, tamperedDir, { recursive: true });
+    writeFileSync(
+      join(tamperedDir, "0005_experiment_evaluation_tables.sql"),
+      readFileSync(
+        join(tamperedDir, "0005_experiment_evaluation_tables.sql"),
+        "utf8",
+      ) + "\n-- tampered\n",
+    );
+    const dataDir2 = mkdtempSync(join(tmpdir(), "oemo-drift2-"));
+    mkdirSync(join(dataDir2, "users"), { recursive: true });
+    copyFileSync(
+      join(dataDir, "users", userDbFileName("drift-user")),
+      join(dataDir2, "users", userDbFileName("drift-user")),
+    );
+    expect(() => openUserDb(dataDir2, tamperedDir, "drift-user")).toThrow(
+      /drift/,
+    );
+  });
+
+  test("DB 파일 총수 상한과 캐시 LRU가 동작한다", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-cap-"));
+    openUserDb(dataDir, migrationsDir, "cap-a", { maxUserDbs: 1 });
+    expect(() =>
+      openUserDb(dataDir, migrationsDir, "cap-b", { maxUserDbs: 1 }),
+    ).toThrow(UserDbLimitError);
+
+    const lruDir = mkdtempSync(join(tmpdir(), "oemo-lru-"));
+    const first = openUserDb(lruDir, migrationsDir, "lru-a", { cacheMax: 2 });
+    openUserDb(lruDir, migrationsDir, "lru-b", { cacheMax: 2 });
+    openUserDb(lruDir, migrationsDir, "lru-c", { cacheMax: 2 });
+    // 가장 오래된 핸들은 close됐다
+    expect(() => first.sqlite.query("SELECT 1").get()).toThrow();
+  });
+});
+
+describe("backup/restore", () => {
+  test("백업 후 복원하면 기록이 돌아온다", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "oemo-backup-"));
+    const { db } = openUserDb(dataDir, migrationsDir, "backup-user");
+    await db
+      .insert(schema.settings)
+      .values({ id: 1, alarmEnabled: true, alarmSlot: "morning" });
+    const backupDir = join(dataDir, "backup-out");
+    execFileSync(
+      "bash",
+      [join(repoRoot, "standalone/scripts/backup-data.sh"), backupDir],
+      { env: { ...process.env, DATA_DIR: dataDir }, stdio: "pipe" },
+    );
+    expect(existsSync(join(backupDir, "manifest.sha256"))).toBe(true);
+
+    const restoreDir = mkdtempSync(join(tmpdir(), "oemo-restore-"));
+    execFileSync(
+      "bash",
+      [join(repoRoot, "standalone/scripts/restore-data.sh"), backupDir],
+      { env: { ...process.env, DATA_DIR: restoreDir }, stdio: "pipe" },
+    );
+    const restored = openUserDb(restoreDir, migrationsDir, "backup-user");
+    const rows = await restored.db.select().from(schema.settings);
+    expect(rows[0]?.alarmSlot).toBe("morning");
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+});

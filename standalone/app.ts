@@ -1,8 +1,9 @@
 // 공용 HTTP 앱 핸들러: standalone Bun 서버(server.ts)와 Vercel
 // Function(vercel-entry.ts)이 같은 액션 API를 노출한다.
 //
-//   POST /api/actions/:name   body { args }  ->  { result } | { error }
-//   GET  /healthz
+//   POST /api/actions/:name   body { args }  ->  { result } | { error, code, requestId }
+//   GET  /healthz             liveness (프로세스 생존만)
+//   GET  /readyz              readiness (인증·env·DB/migration 상태)
 //   GET  /config.js           공개 런타임 설정 (Supabase URL/anon key,
 //                             staging 여부 등. secret 아님)
 // 그 외 경로는 null을 반환해 호출자(정적 파일 서빙/플랫폼 라우팅)가
@@ -10,6 +11,8 @@
 //
 // 인증은 runtime-config.ts의 모드 결정을 따른다: jwt(Supabase 등) >
 // staging(명시 플래그, Preview 전용) > dev(로컬) > unconfigured(503).
+// production env 검증(validateRuntimeEnv)에 실패하면 액션은 503으로
+// 닫히고 /readyz가 실패한다 (fail-closed).
 
 import { Actions } from "../server/src/actions";
 import { verifyBearerToken } from "./auth";
@@ -17,9 +20,18 @@ import { securityHeaders } from "./headers";
 
 export { CSP, securityHeaders } from "./headers";
 import {
+  SlidingWindowLimiter,
+  clientIp,
+  limitsForAction,
+  readBodyWithLimit,
+} from "./limits";
+import {
+  allowedUserIds,
+  evaluationEnabled,
   recordsArePersistent,
   resolveRuntimeAuth,
   stagingTokenMatches,
+  validateRuntimeEnv,
   type RuntimeAuth,
 } from "./runtime-config";
 import { createInference, visionConfigFromEnv, type VisionConfig } from "./vision";
@@ -31,24 +43,108 @@ export interface AppDeps {
   /** 검증된 identity의 DB를 연다 (Bun: db.ts, Node: db-node.ts) */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   openDb: (userId: string) => { db: any };
+  /** readiness용 DB/migration probe. 없으면 env 검증까지만 본다. */
+  checkDbReady?: () => boolean;
 }
 
 export interface App {
   auth: RuntimeAuth;
   visionConfig: VisionConfig;
+  /** env 검증 문제 목록 (비어 있으면 정상) */
+  envIssues: string[];
   /** 처리한 경로면 Response, 아니면 null (정적 서빙으로 fallthrough) */
   handle: (req: Request) => Promise<Response | null>;
+}
+
+/** production에서 기본 차단되는 Developer Evaluation 액션. */
+export const EVALUATION_ACTIONS = new Set([
+  "saveExperimentMeasurements",
+  "saveExperimentPair",
+  "listExperiments",
+  "deleteExperiments",
+  "exportExperiments",
+  "saveExperimentConfig",
+  "listExperimentConfigs",
+  "deleteExperimentConfig",
+  "listPreferencePairs",
+]);
+
+const ERROR_STATUS: Record<string, number> = {
+  FORBIDDEN: 403,
+  VISION_RATE_LIMITED: 429,
+  RATE_LIMITED: 429,
+  VISION_IN_PROGRESS: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  DUPLICATE_MEASUREMENT_ID: 409,
+  REVISION_CONFLICT: 409,
+  VISION_UNAVAILABLE: 503,
+  USER_DB_LIMIT: 503,
+  VISION_FAILED: 502,
+  PAYLOAD_TOO_LARGE: 413,
+};
+
+/** 클라이언트에 메시지를 그대로 보여줘도 되는 알려진 오류 코드. */
+const KNOWN_CODES = new Set([
+  ...Object.keys(ERROR_STATUS),
+  "CAPTURED_AT_OUT_OF_RANGE",
+  "DATE_TIMEZONE_MISMATCH",
+  "FEATURE_OUT_OF_RANGE",
+  "INVALID_DATE",
+  "INVALID_IMAGE",
+  "INVALID_TIMEZONE",
+  "QUALITY_GATE_FAILED",
+  "SAVE_FAILED",
+  "UNKNOWN_FEATURE",
+  "UNKNOWN_VISUAL",
+  "UNSUPPORTED_ALGORITHM_VERSION",
+  "UNSUPPORTED_CALIBRATION_VERSION",
+  "UNSUPPORTED_CONFIG_VERSION",
+  "UNSUPPORTED_FEATURE_SCHEMA",
+  "UNSUPPORTED_MODEL_VERSION",
+  "VISION_CANCELLED",
+  "VISUAL_OUT_OF_RANGE",
+]);
+
+function newRequestId(req: Request): string {
+  const incoming = req.headers.get("x-request-id");
+  if (incoming && /^[A-Za-z0-9-]{8,64}$/.test(incoming)) return incoming;
+  return crypto.randomUUID();
+}
+
+/** 민감정보(토큰·본문·사용자 id 원문) 없는 구조화 로그. */
+function logEvent(event: Record<string, unknown>): void {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), ...event }));
 }
 
 export function createApp(deps: AppDeps): App {
   const { env } = deps;
   const auth = resolveRuntimeAuth(env);
+  const envIssues = validateRuntimeEnv(env, auth);
   const visionConfig = visionConfigFromEnv(env);
   const corsOrigins = (env.CORS_ORIGINS ?? "")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   const persistent = recordsArePersistent(env);
+  const allowlist = allowedUserIds(env);
+  const evalEnabled = evaluationEnabled(env);
+
+  // 버킷별 rate limiter (사용자/IP 분리). Vision은 더 엄격하다.
+  const userLimiters = new Map<string, SlidingWindowLimiter>();
+  const ipLimiters = new Map<string, SlidingWindowLimiter>();
+  function limiter(
+    map: Map<string, SlidingWindowLimiter>,
+    bucket: string,
+    limit: number,
+  ): SlidingWindowLimiter {
+    const key = `${bucket}:${limit}`;
+    let existing = map.get(key);
+    if (!existing) {
+      existing = new SlidingWindowLimiter(limit, 60_000);
+      map.set(key, existing);
+    }
+    return existing;
+  }
 
   function corsHeaders(req: Request): Record<string, string> {
     const origin = req.headers.get("origin");
@@ -56,21 +152,41 @@ export function createApp(deps: AppDeps): App {
     return {
       "access-control-allow-origin": origin,
       "access-control-allow-headers":
-        "authorization, content-type, x-staging-token",
+        "authorization, content-type, x-staging-token, x-request-id",
       "access-control-allow-methods": "POST, GET, OPTIONS",
       vary: "Origin",
     };
   }
 
-  function json(body: unknown, status: number, req: Request): Response {
+  function json(
+    body: unknown,
+    status: number,
+    req: Request,
+    requestId: string,
+    extraHeaders: Record<string, string> = {},
+  ): Response {
     return new Response(JSON.stringify(body), {
       status,
       headers: {
         "content-type": "application/json",
+        "cache-control": "no-store",
+        "x-request-id": requestId,
         ...securityHeaders(),
         ...corsHeaders(req),
+        ...extraHeaders,
       },
     });
+  }
+
+  function errorJson(
+    req: Request,
+    requestId: string,
+    status: number,
+    code: string,
+    message: string,
+    extraHeaders: Record<string, string> = {},
+  ): Response {
+    return json({ error: message, code, requestId }, status, req, requestId, extraHeaders);
   }
 
   async function resolveUserId(req: Request): Promise<string | null> {
@@ -92,56 +208,127 @@ export function createApp(deps: AppDeps): App {
     return null;
   }
 
-  async function handleAction(req: Request, name: string): Promise<Response> {
+  async function handleAction(
+    req: Request,
+    name: string,
+    requestId: string,
+  ): Promise<Response> {
+    const startedAt = Date.now();
     const action = (Actions as Record<string, ActionDef<z.ZodType, z.ZodType>>)[
       name
     ];
-    if (!action) return json({ error: "unknown action" }, 404, req);
-    if (auth.mode === "unconfigured") {
-      return json({ error: auth.reason ?? "인증이 설정되지 않았습니다." }, 503, req);
+    if (!action) {
+      return errorJson(req, requestId, 404, "UNKNOWN_ACTION", "unknown action");
+    }
+    if (auth.mode === "unconfigured" || envIssues.length > 0) {
+      logEvent({ event: "action_rejected_unconfigured", action: name, requestId });
+      return errorJson(
+        req,
+        requestId,
+        503,
+        "UNCONFIGURED",
+        "서버 설정이 완료되지 않았어요. 운영자 설정을 확인해주세요.",
+      );
+    }
+    if (EVALUATION_ACTIONS.has(name) && !evalEnabled) {
+      return errorJson(
+        req,
+        requestId,
+        403,
+        "FORBIDDEN",
+        "개발자 평가 기능은 이 환경에서 비활성화되어 있어요.",
+      );
     }
     // SEC-03: 상태변경 액션은 JSON 본문만 받고, Origin이 있으면
     // same-origin 또는 CORS allowlist와 일치해야 한다. text/plain
     // simple request CSRF와 cross-origin 호출을 여기서 차단한다.
     const contentType = req.headers.get("content-type") ?? "";
     if (!contentType.toLowerCase().startsWith("application/json")) {
-      return json({ error: "application/json 요청만 허용돼요." }, 415, req);
+      return errorJson(req, requestId, 415, "UNSUPPORTED_MEDIA_TYPE", "application/json 요청만 허용돼요.");
     }
     const origin = req.headers.get("origin");
     if (origin) {
       const selfOrigin = new URL(req.url).origin;
       if (origin !== selfOrigin && !corsOrigins.includes(origin)) {
-        return json({ error: "허용되지 않은 origin이에요." }, 403, req);
+        return errorJson(req, requestId, 403, "FORBIDDEN_ORIGIN", "허용되지 않은 origin이에요.");
       }
     }
-    const userId = await resolveUserId(req);
-    if (!userId) return json({ error: "로그인이 필요해요." }, 401, req);
 
+    const limits = limitsForAction(name, env);
+    const ip = clientIp(req, env);
+    // 인증 전 IP 상한: 무인증 폭주와 DB 파일 생성 시도(SEC-04)를 먼저 막는다.
+    const ipResult = limiter(ipLimiters, limits.bucket, limits.perIpPerMinute).check(ip);
+    if (!ipResult.allowed) {
+      return errorJson(req, requestId, 429, "RATE_LIMITED", "요청이 많아요. 잠시 후 다시 시도해주세요.", {
+        "retry-after": String(ipResult.retryAfterSeconds),
+      });
+    }
+
+    const userId = await resolveUserId(req);
+    if (!userId) {
+      return errorJson(req, requestId, 401, "UNAUTHORIZED", "로그인이 필요해요.");
+    }
+    if (allowlist && !allowlist.has(userId)) {
+      logEvent({ event: "action_rejected_allowlist", action: name, requestId });
+      return errorJson(req, requestId, 403, "FORBIDDEN", "아직 초대된 사용자만 이용할 수 있어요.");
+    }
+
+    const userResult = limiter(
+      userLimiters,
+      limits.bucket,
+      limits.perUserPerMinute,
+    ).check(userId);
+    if (!userResult.allowed) {
+      return errorJson(req, requestId, 429, "RATE_LIMITED", "요청이 많아요. 잠시 후 다시 시도해주세요.", {
+        "retry-after": String(userResult.retryAfterSeconds),
+      });
+    }
+
+    // SEC-04: 액션별 본문 상한. content-length 사전 검사 + 스트리밍 캡.
+    const rawBody = await readBodyWithLimit(req, limits.bodyBytes);
+    if (rawBody === null) {
+      return errorJson(req, requestId, 413, "PAYLOAD_TOO_LARGE", "요청 본문이 너무 커요.");
+    }
     let args: unknown;
     try {
-      const body = (await req.json()) as { args?: unknown };
+      const body = JSON.parse(rawBody) as { args?: unknown };
       args = body.args ?? {};
     } catch {
-      return json({ error: "요청 형식이 올바르지 않아요." }, 400, req);
+      return errorJson(req, requestId, 400, "INVALID_JSON", "요청 형식이 올바르지 않아요.");
     }
     const parsedArgs = action.request.safeParse(args);
     if (!parsedArgs.success) {
-      return json(
-        {
-          error: `입력값이 올바르지 않아요: ${parsedArgs.error.issues[0]?.message ?? "invalid"}`,
-        },
-        400,
+      return errorJson(
         req,
+        requestId,
+        400,
+        "INVALID_INPUT",
+        `입력값이 올바르지 않아요: ${parsedArgs.error.issues[0]?.message ?? "invalid"}`,
       );
     }
 
-    const { db } = deps.openDb(userId);
+    let db: unknown;
+    try {
+      db = deps.openDb(userId).db;
+    } catch (e) {
+      const code = e instanceof Error ? e.message.split(":")[0]! : "";
+      logEvent({
+        event: "db_open_failed",
+        action: name,
+        requestId,
+        code: KNOWN_CODES.has(code) ? code : "DB_ERROR",
+      });
+      if (code === "USER_DB_LIMIT") {
+        return errorJson(req, requestId, 503, code, "신규 사용자 등록 상한에 도달했어요.");
+      }
+      return errorJson(req, requestId, 503, "DB_UNAVAILABLE", "기록 저장소에 연결할 수 없어요.");
+    }
     const ctx: Ctx = {
       // 검증된 identity의 소유 데이터만 여는 구조이므로 isOwner=true가
       // 기존 액션의 fail-closed 계약과 동등하다. staging 모드에서는
       // 단일 staging 사용자의 임시 데이터만 열린다.
       viewer: { isOwner: true, museId: userId },
-      db: () => db,
+      db: () => db as never,
       invalidateQueries: () => {},
       inference: createInference(visionConfig, userId),
     };
@@ -149,36 +336,79 @@ export function createApp(deps: AppDeps): App {
       const result = await action.handler(ctx, parsedArgs.data);
       const parsedResult = action.response.safeParse(result);
       if (!parsedResult.success) {
-        console.error(
-          JSON.stringify({ event: "response_schema_mismatch", action: name }),
-        );
-        return json({ error: "서버 응답 형식이 올바르지 않아요." }, 500, req);
+        logEvent({ event: "response_schema_mismatch", action: name, requestId });
+        return errorJson(req, requestId, 500, "INTERNAL", "서버 응답 형식이 올바르지 않아요.");
       }
-      return json({ result: parsedResult.data }, 200, req);
+      logEvent({
+        event: "action_ok",
+        action: name,
+        requestId,
+        durationMs: Date.now() - startedAt,
+      });
+      return json({ result: parsedResult.data }, 200, req, requestId);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      const status = message.startsWith("FORBIDDEN") ? 403 : 400;
-      return json({ error: message }, status, req);
+      const code = message.includes(":") ? message.split(":")[0]! : "";
+      if (KNOWN_CODES.has(code)) {
+        const status = ERROR_STATUS[code] ?? 400;
+        logEvent({
+          event: "action_error",
+          action: name,
+          requestId,
+          code,
+          status,
+          durationMs: Date.now() - startedAt,
+        });
+        return errorJson(
+          req,
+          requestId,
+          status,
+          code,
+          message.slice(code.length + 1).trim(),
+          status === 429 ? { "retry-after": "60" } : {},
+        );
+      }
+      // 알 수 없는 오류 원문은 노출하지 않는다 (SEC-08).
+      logEvent({
+        event: "action_internal_error",
+        action: name,
+        requestId,
+        durationMs: Date.now() - startedAt,
+      });
+      return errorJson(req, requestId, 500, "INTERNAL", "서버 오류가 발생했어요.");
     }
   }
 
   async function handle(req: Request): Promise<Response | null> {
     const url = new URL(req.url);
+    const requestId = newRequestId(req);
     if (req.method === "OPTIONS" && url.pathname.startsWith("/api/")) {
-      return new Response(null, { status: 204, headers: corsHeaders(req) });
+      return new Response(null, {
+        status: 204,
+        headers: { ...corsHeaders(req), "x-request-id": requestId },
+      });
     }
     if (url.pathname === "/healthz") {
+      // liveness: 프로세스가 응답하는지만 본다. 설정/DB 상태는 /readyz.
+      return json({ ok: true }, 200, req, requestId);
+    }
+    if (url.pathname === "/readyz") {
+      const dbReady = deps.checkDbReady ? deps.checkDbReady() : true;
+      const ready = envIssues.length === 0 && dbReady;
       return json(
         {
-          ok: auth.mode !== "unconfigured",
+          ok: ready,
           authMode: auth.mode,
           staging: auth.mode === "staging",
           persistentRecords: persistent,
           visionConfigured: visionConfig.apiKey !== null,
-          ...(auth.reason ? { reason: auth.reason } : {}),
+          evaluationEnabled: evalEnabled,
+          dbReady,
+          ...(envIssues.length > 0 ? { issues: envIssues } : {}),
         },
-        auth.mode === "unconfigured" ? 503 : 200,
+        ready ? 200 : 503,
         req,
+        requestId,
       );
     }
     if (url.pathname === "/config.js") {
@@ -188,6 +418,7 @@ export function createApp(deps: AppDeps): App {
         authMode: auth.mode,
         staging: auth.mode === "staging",
         persistentRecords: persistent,
+        evaluationEnabled: evalEnabled,
         apiBaseUrl: "",
       };
       return new Response(
@@ -196,6 +427,7 @@ export function createApp(deps: AppDeps): App {
           headers: {
             "content-type": "text/javascript; charset=utf-8",
             "cache-control": "no-store",
+            "x-request-id": requestId,
             ...securityHeaders(),
           },
         },
@@ -203,13 +435,13 @@ export function createApp(deps: AppDeps): App {
     }
     const actionMatch = url.pathname.match(/^\/api\/actions\/([A-Za-z0-9_]+)$/);
     if (actionMatch && req.method === "POST") {
-      return handleAction(req, actionMatch[1]!);
+      return handleAction(req, actionMatch[1]!, requestId);
     }
     if (url.pathname.startsWith("/api/")) {
-      return json({ error: "not found" }, 404, req);
+      return errorJson(req, requestId, 404, "NOT_FOUND", "not found");
     }
     return null;
   }
 
-  return { auth, visionConfig, handle };
+  return { auth, visionConfig, envIssues, handle };
 }

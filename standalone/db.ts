@@ -10,10 +10,21 @@
 // 동시 사용자가 늘면 PostgreSQL 이전이 다음 단계다 (문서 참조).
 
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "../server/src/schema";
+import {
+  listUserDbFiles,
+  resolveUserDbFile,
+  type DbOptions,
+} from "./db-shared";
+import {
+  applyMigrations,
+  checkMigrationsCurrent,
+  loadMigrations,
+  type SqliteAdapter,
+} from "./migrations";
 
 export interface UserDb {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -24,34 +35,32 @@ export interface UserDb {
 const cache = new Map<string, UserDb>();
 
 export { userDbFileName } from "./db-shared";
-import { userDbFileName } from "./db-shared";
 
-function applyMigrations(sqlite: Database, migrationsDir: string): void {
-  sqlite.exec(
-    "CREATE TABLE IF NOT EXISTS __standalone_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)",
-  );
-  const applied = new Set(
-    (sqlite.query("SELECT name FROM __standalone_migrations").all() as { name: string }[]).map(
-      (r) => r.name,
-    ),
-  );
-  const files = readdirSync(migrationsDir)
-    .filter((f) => f.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    if (applied.has(file)) continue;
-    const sqlText = readFileSync(join(migrationsDir, file), "utf8").replaceAll(
-      "--> statement-breakpoint",
-      ";",
+function bunAdapter(sqlite: Database): SqliteAdapter {
+  return {
+    exec: (sql) => sqlite.exec(sql),
+    query: (sql, params = []) =>
+      sqlite.query(sql).all(...(params as never[])) as Record<string, unknown>[],
+    run: (sql, params = []) => {
+      sqlite.query(sql).run(...(params as never[]));
+    },
+    transaction: (fn) => sqlite.transaction(fn)(),
+  };
+}
+
+function openSqlite(file: string, migrationsDir: string): Database {
+  const sqlite = new Database(file, { create: true });
+  try {
+    sqlite.exec(
+      "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;",
     );
-    const run = sqlite.transaction(() => {
-      sqlite.exec(sqlText);
-      sqlite
-        .query("INSERT INTO __standalone_migrations (name, applied_at) VALUES (?, ?)")
-        .run(file, Date.now());
-    });
-    run();
+    applyMigrations(bunAdapter(sqlite), migrationsDir);
+  } catch (e) {
+    // migration 실패 시 반쯤 열린 핸들을 남기지 않는다 (기동 거부 경로).
+    sqlite.close();
+    throw e;
   }
+  return sqlite;
 }
 
 /**
@@ -107,20 +116,83 @@ function wrapDb(raw: BunSQLiteDatabase<typeof schema>, sqlite: Database): any {
   });
 }
 
-export function openUserDb(dataDir: string, migrationsDir: string, userId: string): UserDb {
-  const cached = cache.get(userId);
-  if (cached) return cached;
-  const usersDir = join(dataDir, "users");
-  mkdirSync(usersDir, { recursive: true });
-  const file = join(usersDir, userDbFileName(userId));
-  const isNew = !existsSync(file);
-  const sqlite = new Database(file, { create: true });
-  sqlite.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-  applyMigrations(sqlite, migrationsDir);
+export function openUserDb(
+  dataDir: string,
+  migrationsDir: string,
+  userId: string,
+  options: DbOptions = {},
+): UserDb {
+  const cacheKey = `${dataDir}\0${userId}`;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    // LRU: 최근 사용 순서를 갱신한다.
+    cache.delete(cacheKey);
+    cache.set(cacheKey, cached);
+    return cached;
+  }
+  const { file, isNew } = resolveUserDbFile(
+    dataDir,
+    userId,
+    options.maxUserDbs ?? 1000,
+  );
+  const sqlite = openSqlite(file, migrationsDir);
   const entry: UserDb = { db: wrapDb(drizzle(sqlite, { schema }), sqlite), sqlite };
-  cache.set(userId, entry);
+  cache.set(cacheKey, entry);
+  const cacheMax = options.cacheMax ?? 64;
+  while (cache.size > cacheMax) {
+    const oldest = cache.keys().next().value as string;
+    if (oldest === cacheKey) break;
+    cache.get(oldest)?.sqlite.close();
+    cache.delete(oldest);
+  }
   if (isNew) {
-    console.log(JSON.stringify({ event: "user_db_created", file: userDbFileName(userId) }));
+    console.log(JSON.stringify({ event: "user_db_created" }));
   }
   return entry;
+}
+
+/**
+ * 기동 시 기존 사용자 DB 전체에 migration을 적용한다. 하나라도
+ * 실패하면 throw해 서버가 기동을 거부한다 (RT-01/RT-04).
+ */
+export function migrateExistingUserDbs(
+  dataDir: string,
+  migrationsDir: string,
+): number {
+  loadMigrations(migrationsDir); // 디렉터리/파일 존재를 먼저 검증
+  mkdirSync(join(dataDir, "users"), { recursive: true });
+  accessSync(dataDir, constants.W_OK);
+  const files = listUserDbFiles(dataDir);
+  for (const file of files) {
+    const sqlite = openSqlite(file, migrationsDir);
+    sqlite.close();
+  }
+  return files.length;
+}
+
+/** readiness probe: DATA_DIR 쓰기 가능 + migration 파일 정상 여부. */
+export function checkDbReady(dataDir: string, migrationsDir: string): boolean {
+  try {
+    loadMigrations(migrationsDir);
+    mkdirSync(join(dataDir, "users"), { recursive: true });
+    accessSync(dataDir, constants.W_OK);
+    // 기존 DB 중 하나를 열어 migration 최신 여부를 확인한다.
+    const [first] = listUserDbFiles(dataDir);
+    if (first) {
+      const sqlite = new Database(first, { readonly: true });
+      try {
+        return checkMigrationsCurrent(bunAdapter(sqlite), migrationsDir);
+      } finally {
+        sqlite.close();
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function closeAllUserDbs(): void {
+  for (const entry of cache.values()) entry.sqlite.close();
+  cache.clear();
 }

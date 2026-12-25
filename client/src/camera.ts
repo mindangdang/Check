@@ -108,8 +108,19 @@ export function detectCameraEnvironment(): CameraEnvironment {
   };
 }
 
+export type CameraErrorReason =
+  | "permission"
+  | "in-use"
+  | "unsupported"
+  | "timeout"
+  | "not-found"
+  | "policy"
+  | "unknown";
+
 export interface CameraErrorInfo {
   state: CameraState;
+  /** UI 분기·테스트용 원인 구분 (권한 거부/사용 중/미지원/시간 초과 등) */
+  reason: CameraErrorReason;
   title: string;
   body: string;
   code: string;
@@ -136,6 +147,7 @@ export function classifyCameraError(
   if (!env.mediaDevicesSupported || !env.secureContext) {
     return {
       state: "UNSUPPORTED_BROWSER",
+      reason: "unsupported",
       title: "이 화면에서는 카메라를 열 수 없어요",
       body: env.isKakaoInApp
         ? "카카오톡 인앱 브라우저가 카메라 접근을 지원하지 않아요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저(Chrome·Safari)로 열어보거나, 아래 카메라 앱 촬영·사진으로 check를 이용해주세요."
@@ -152,6 +164,7 @@ export function classifyCameraError(
   ) {
     return {
       state: "HOST_POLICY_BLOCKED",
+      reason: "policy",
       title: "이 화면에서는 카메라 권한 팝업을 띄울 수 없어요",
       body: env.isKakaoInApp
         ? "카카오톡 인앱 화면이 카메라 접근을 허용하지 않아 팝업 없이 차단됐어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열면 카메라를 쓸 수 있고, 지금은 아래 카메라 앱 촬영이나 사진으로 check를 이용할 수 있어요."
@@ -170,6 +183,7 @@ export function classifyCameraError(
       if (permissionState === "granted") {
         return {
           state: "HOST_POLICY_BLOCKED",
+      reason: "policy",
           title: "권한은 켜져 있는데 카메라가 차단됐어요",
           body: env.isIOS
             ? "이 사이트의 카메라 권한은 이미 허용 상태예요. iPhone 설정 → Chrome(또는 Safari) → 카메라가 켜져 있는지 확인하고, 켜져 있는데도 안 되면 브라우저를 완전히 종료했다가 다시 열어보세요. 카카오톡 안에서 열었다면 다른 브라우저로 여는 쪽이 확실해요."
@@ -181,6 +195,7 @@ export function classifyCameraError(
       }
       return {
         state: "PERMISSION_DENIED",
+        reason: "permission",
         title: "카메라 권한이 차단돼 있어요",
         body: env.isKakaoInApp
           ? "카카오톡 인앱 브라우저에서는 권한 팝업이 뜨지 않을 수 있어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열거나, 아래 카메라 앱 촬영을 이용해주세요. 공유 페이지라면 상단 Muse 메뉴의 기기 권한에서 카메라 상태도 확인해보세요."
@@ -198,6 +213,7 @@ export function classifyCameraError(
     case "OverconstrainedError":
       return {
         state: "CAMERA_UNAVAILABLE",
+        reason: "not-found",
         title: "사용할 수 있는 카메라를 찾지 못했어요",
         body: "카메라가 연결돼 있고 다른 앱에서 선택 해제됐는지 확인한 뒤 다시 시도해주세요.",
         code,
@@ -207,8 +223,22 @@ export function classifyCameraError(
     case "NotReadableError":
       return {
         state: "CAMERA_UNAVAILABLE",
-        title: "카메라를 열 수 없어요",
+        reason: "in-use",
+        title: "카메라를 다른 앱이 사용 중이에요",
         body: "Zoom·FaceTime 같은 다른 앱이 카메라를 사용 중일 수 있어요. 해당 앱을 종료한 뒤 다시 시도해주세요.",
+        code,
+        policyBlocked: false,
+        retryable: true,
+      };
+    case "CameraTimeoutError":
+    case "TimeoutError":
+      return {
+        state: "ERROR",
+        reason: "timeout",
+        title: "카메라 응답이 너무 오래 걸려요",
+        body: env.isKakaoInApp
+          ? "카카오톡 인앱 브라우저가 카메라 요청에 응답하지 않았어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열거나, 아래 카메라 앱 촬영·사진으로 check를 이용해주세요."
+          : "권한 팝업이 떠 있으면 허용을 눌러주세요. 팝업이 안 보이면 페이지를 새로고침한 뒤 다시 시도하거나, 아래 사진으로 check를 이용해주세요.",
         code,
         policyBlocked: false,
         retryable: true,
@@ -216,6 +246,7 @@ export function classifyCameraError(
     case "AbortError":
       return {
         state: "ERROR",
+        reason: "unknown",
         title: "카메라 시작이 중단됐어요",
         body: "잠시 뒤 다시 시도하거나, 아래 사진으로 check를 이용해주세요.",
         code,
@@ -225,6 +256,7 @@ export function classifyCameraError(
     default:
       return {
         state: "ERROR",
+        reason: "unknown",
         title: "카메라를 열지 못했어요",
         body: env.isKakaoInApp
           ? "카카오톡 인앱 브라우저에서는 카메라가 열리지 않을 수 있어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열거나 아래 카메라 앱 촬영을 이용해주세요."
@@ -262,15 +294,43 @@ export interface CameraDiagnostics {
 
 const DIAG_KEY = "oemo-camera-diagnostics";
 
-export function saveDiagnostics(d: CameraDiagnostics): void {
+/* CAM-04: 진단 저장은 가이드/프리뷰 hot path에서 동기 localStorage
+ * 쓰기를 하지 않는다. 최신 값만 보관하고 idle 시점에 한 번만 쓴다.
+ * loadDiagnostics는 아직 flush되지 않은 최신 값을 우선 반환한다. */
+let pendingDiagnostics: CameraDiagnostics | null = null;
+let diagnosticsFlushScheduled = false;
+
+export function flushDiagnostics(): void {
+  diagnosticsFlushScheduled = false;
+  const d = pendingDiagnostics;
+  pendingDiagnostics = null;
+  if (!d || typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(DIAG_KEY, JSON.stringify(d));
+    window.localStorage.setItem(
+      DIAG_KEY,
+      JSON.stringify({
+        ...d,
+        errorMessage: d.errorMessage ? d.errorMessage.slice(0, 200) : null,
+      }),
+    );
   } catch {
     /* 저장 실패 무시 */
   }
 }
 
+export function saveDiagnostics(d: CameraDiagnostics): void {
+  pendingDiagnostics = d;
+  if (diagnosticsFlushScheduled || typeof window === "undefined") return;
+  diagnosticsFlushScheduled = true;
+  const schedule =
+    typeof window.requestIdleCallback === "function"
+      ? (cb: () => void) => window.requestIdleCallback(cb, { timeout: 2000 })
+      : (cb: () => void) => window.setTimeout(cb, 0);
+  schedule(flushDiagnostics);
+}
+
 export function loadDiagnostics(): CameraDiagnostics | null {
+  if (pendingDiagnostics) return pendingDiagnostics;
   try {
     const raw = window.localStorage.getItem(DIAG_KEY);
     return raw ? (JSON.parse(raw) as CameraDiagnostics) : null;
@@ -291,4 +351,158 @@ export const CAMERA_ATTEMPTS: MediaStreamConstraints[] = [
 
 /** 권한 팝업 대기 중 안내를 띄우는 시점과, 무한 대기를 끊는 상한 */
 export const CAMERA_HINT_MS = 8000;
-export const CAMERA_TIMEOUT_MS = 60000;
+export const CAMERA_TIMEOUT_MS = 30000;
+
+/* ================================================================
+ * 스트림 확보 (CAM-02 고아 스트림 방지)
+ *
+ * getUserMedia는 취소할 수 없다. 타임아웃이 먼저 발생해도 원래
+ * 요청은 살아 있어, 나중에 허용되면 스트림이 뒤늦게 도착한다.
+ * 그 패자 스트림을 즉시 stop하지 않으면 카메라 표시등이 켜진 채
+ * 남는 고아 스트림이 된다. 또 타임아웃 뒤 제약만 낮춰 재요청하면
+ * 권한 요청이 병렬로 쌓인다. 그래서:
+ * - 타임아웃/권한 거부/카메라 없음/사용 중에서는 재요청하지 않는다.
+ *   제약 완화 재시도는 OverconstrainedError일 때만 한다.
+ * - 타임아웃 이후 늦게 도착한 스트림은 도착 즉시 모든 트랙을 끈다.
+ * ================================================================ */
+
+export class CameraTimeoutError extends Error {
+  constructor() {
+    super("camera request timeout");
+    this.name = "CameraTimeoutError";
+  }
+}
+
+/** 스트림의 모든 트랙을 끈다. null/이미 꺼진 스트림에도 안전하다. */
+export function stopMediaStream(
+  stream: { getTracks: () => { stop: () => void }[] } | null | undefined,
+): void {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        /* 이미 종료된 트랙 무시 */
+      }
+    });
+  } catch {
+    /* 트랙 조회 실패 무시 */
+  }
+}
+
+export type GetUserMediaFn = (
+  constraints: MediaStreamConstraints,
+) => Promise<MediaStream>;
+
+/** 제약 완화 재시도가 의미 있는 오류인지 (그 외는 재요청 금지) */
+export function isRetryableConstraintError(errorName: string): boolean {
+  return errorName === "OverconstrainedError";
+}
+
+export async function acquireCameraStream(
+  getUserMedia: GetUserMediaFn,
+  attempts: MediaStreamConstraints[],
+  timeoutMs: number,
+  isCurrent?: () => boolean,
+): Promise<MediaStream> {
+  let lastError: unknown = null;
+  for (const constraints of attempts) {
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const request = getUserMedia(constraints);
+    // 패자 정리: 타임아웃 뒤 늦게 도착한 스트림은 즉시 끈다.
+    // (정상 도착한 스트림은 timedOut=false라 건드리지 않는다.)
+    void request.then(
+      (stream) => {
+        if (timedOut || (isCurrent && !isCurrent())) stopMediaStream(stream);
+      },
+      () => undefined,
+    );
+    try {
+      const stream = await Promise.race([
+        request,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(new CameraTimeoutError());
+          }, timeoutMs);
+        }),
+      ]);
+      return stream;
+    } catch (e) {
+      lastError = e;
+      const name = e instanceof Error ? e.name : "";
+      // 타임아웃이면 원래 요청이 아직 살아 있을 수 있어 재요청하면
+      // 병렬 권한 요청이 된다. 권한 거부·없음·사용 중도 마찬가지다.
+      if (!isRetryableConstraintError(name)) break;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  throw lastError ?? new Error("camera unavailable");
+}
+
+/* ================================================================
+ * UX 순수 로직 (tests/camera-ux.test.ts)
+ * ================================================================ */
+
+/** 카카오톡 인앱에서 외부 브라우저로 여는 딥링크. 실패해도 무해하다. */
+export function kakaoExternalBrowserUrl(url: string): string {
+  return `kakaotalk://web/openExternal?url=${encodeURIComponent(url)}`;
+}
+
+export interface RuntimeGateConfig {
+  staging?: boolean;
+  authMode?: string;
+}
+
+/**
+ * 개발자 평가(Evaluation) 클라이언트 게이트.
+ * production(실서비스 도메인 + staging 아님)에서는 탭 자체를 숨긴다.
+ * staging/로컬 개발에서는 열고, 명시적 ?dev=1 옵트인(기기 저장 포함)도
+ * 허용한다. 서버 측 권한 검사는 별도이며 이 게이트는 노출 차단용이다.
+ */
+export function isDeveloperToolsEnabled(input: {
+  config: RuntimeGateConfig | null | undefined;
+  search: string;
+  hostname: string;
+  storedOptIn: boolean;
+}): boolean {
+  const params = new URLSearchParams(input.search);
+  if (params.get("dev") === "0") return false;
+  if (params.get("dev") === "1") return true;
+  if (input.config?.staging) return true;
+  if (input.config?.authMode === "staging" || input.config?.authMode === "dev")
+    return true;
+  if (
+    input.hostname === "localhost" ||
+    input.hostname === "127.0.0.1" ||
+    input.hostname === "[::1]"
+  )
+    return true;
+  return input.storedOptIn;
+}
+
+/**
+ * 저장 실패를 분석 성공과 구분해 설명한다. 서버 오류 원문(기술 용어·
+ * 내부 메시지)은 사용자에게 그대로 노출하지 않는다.
+ */
+export function describeSaveFailure(message: string): string {
+  const m = message.toLowerCase();
+  if (
+    m.includes("failed to fetch") ||
+    m.includes("network") ||
+    m.includes("load failed") ||
+    m.includes("offline")
+  ) {
+    return "분석은 완료됐어요. 네트워크 연결이 끊겨 기록 저장만 실패했어요. 연결을 확인한 뒤 다시 저장해주세요.";
+  }
+  if (m.includes("forbidden") || m.includes("401") || m.includes("403")) {
+    return "분석은 완료됐어요. 이 화면에서는 기록을 저장할 권한이 없어 저장만 실패했어요. 점수는 이 화면에서 확인할 수 있어요.";
+  }
+  if (m.includes("timeout") || m.includes("timed out")) {
+    return "분석은 완료됐어요. 서버 응답이 늦어 기록 저장만 실패했어요. 잠시 뒤 다시 저장해주세요.";
+  }
+  return "분석은 완료됐어요. 기록 저장만 실패했어요. 아래 버튼으로 다시 저장할 수 있어요.";
+}

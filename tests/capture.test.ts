@@ -8,6 +8,7 @@ import {
   captureReliabilityFactor,
   classifyGuideFrame,
   evaluateCaptureGate,
+  lightingQualityOf,
   measurementReliabilityOf,
   rangeDecay,
   smoothstepDecay,
@@ -350,5 +351,30 @@ describe("개선 전후 촬영 허용률 (synthetic grid 비교)", () => {
     // 구 게이트는 grid의 작은 부분만 허용 (개선 폭 기록)
     expect(oldPass / total).toBeLessThan(0.1);
     expect(CAPTURE_CONFIG.allowed.rollDeg).toBe(20);
+  });
+});
+
+describe("release readiness: NaN 게이트·밝기 plateau", () => {
+  test("NaN 조건은 hard gate를 통과하지 못한다", () => {
+    for (const over of [
+      { rollDeg: NaN }, { yawDeg: Infinity }, { meanFaceL: NaN },
+      { faceWidthRatio: NaN }, { earMean: NaN }, { faceCount: NaN },
+    ]) {
+      const gate = evaluateCaptureGate(cond(over));
+      expect(gate.captureAllowed).toBe(false);
+      expect(gate.measurementReliability).toBe(0);
+    }
+  });
+  test("NaN 가이드 프레임이 이후 정상 프레임을 오염시키지 않는다", () => {
+    const stabilizer = new GuideStabilizer();
+    expect(stabilizer.push(cond({}), 0).state).toBe("ready");
+    expect(stabilizer.push(cond({ yawDeg: NaN }), 100).state).toBe("searching");
+    expect(stabilizer.push(cond({}), 200).state).toBe("ready");
+  });
+  test("어두운 피부톤 L* 자체는 조명 품질 감쇠 사유가 아니다", () => {
+    const dark = lightingQualityOf(cond({ meanFaceL: 32 }));
+    const mid = lightingQualityOf(cond({ meanFaceL: 58 }));
+    expect(dark).toBeCloseTo(mid, 9);
+    expect(lightingQualityOf(cond({ meanFaceL: 10 }))).toBeLessThan(mid);
   });
 });

@@ -13,7 +13,7 @@
   - `functions/server.func/` — Node 24 런타임 함수. 액션 API 번들
     (`index.mjs`)과 DB migration(`drizzle/*.sql`) 포함.
   - `config.json` — 라우팅과 보안 헤더. 모든 응답에 CSP
-    (`script-src 'self' blob: 'wasm-unsafe-eval'` 등)와
+    (`script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'` 등)와
     `Permissions-Policy: camera=(self)`가 적용된다.
 - API: `POST /api/actions/:name`, `GET /healthz`, `GET /config.js`.
   핸들러는 standalone Bun 서버와 공용(`standalone/app.ts`)이다.

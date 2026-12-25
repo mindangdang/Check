@@ -32,6 +32,7 @@
 
 import {
   CONFIG,
+  VISUAL_RANGES,
   clamp,
   isNum,
   isValidFeatureValue,
@@ -164,6 +165,7 @@ function mf(
   reliability: number,
   key?: string,
   extraReasons: string[] = [],
+  visualKey?: VisualKey,
 ): MeasuredFeature {
   const reasons = [...extraReasons];
   let valid = isNum(value);
@@ -171,6 +173,15 @@ function mf(
   if (valid && key && !isValidFeatureValue(key, value)) {
     valid = false;
     reasons.push("유효 범위 밖 값");
+  }
+  // visual 지표도 서버와 같은 범위로 검증한다 (SCORE-09 parity:
+  // 범위 밖 client 산출값이 저장 단계에서 거부되는 불일치 방지)
+  if (valid && visualKey) {
+    const range = VISUAL_RANGES[visualKey];
+    if (value < range[0] || value > range[1]) {
+      valid = false;
+      reasons.push("유효 범위 밖 값");
+    }
   }
   return {
     value: valid ? value : null,
@@ -591,9 +602,11 @@ export function extractFeatures(
           0.9 * ((cheekA.dispA + cheekB.dispA) / 2) +
           0.9 * ((cheekA.dispB + cheekB.dispB) / 2))
       : NaN;
+  // 이마 ROI가 없으면 상대값 정의가 성립하지 않는다. 절대 a*로
+  // 전환하면 정의가 불연속으로 바뀌므로 결측으로 둔다 (SCORE-03).
   const rednessRaw =
-    cheekA && cheekB
-      ? (cheekA.medianA + cheekB.medianA) / 2 - (forehead ? forehead.medianA : 0)
+    cheekA && cheekB && forehead
+      ? (cheekA.medianA + cheekB.medianA) / 2 - forehead.medianA
       : NaN;
   const gloss =
     cheekA && cheekB
@@ -664,10 +677,10 @@ export function extractFeatures(
     ry: number;
   }[] = [
     { name: "forehead", center: { x: 0, y: -0.58 }, rx: 0.34, ry: 0.16 },
-    { name: "cheekLeft", center: cheekCenter(-1), rx: 0.2, ry: 0.24 },
-    { name: "cheekRight", center: cheekCenter(1), rx: 0.2, ry: 0.24 },
-    { name: "noseLeft", center: { x: noseN.x - 0.17, y: noseN.y - 0.05 }, rx: 0.09, ry: 0.16 },
-    { name: "noseRight", center: { x: noseN.x + 0.17, y: noseN.y - 0.05 }, rx: 0.09, ry: 0.16 },
+    { name: "cheekImageLeft", center: cheekCenter(-1), rx: 0.2, ry: 0.24 },
+    { name: "cheekImageRight", center: cheekCenter(1), rx: 0.2, ry: 0.24 },
+    { name: "noseImageLeft", center: { x: noseN.x - 0.17, y: noseN.y - 0.05 }, rx: 0.09, ry: 0.16 },
+    { name: "noseImageRight", center: { x: noseN.x + 0.17, y: noseN.y - 0.05 }, rx: 0.09, ry: 0.16 },
     { name: "chin", center: { x: 0, y: normIdx(LM.chin).y - 0.22 }, rx: 0.2, ry: 0.12 },
   ];
   const skinSamples: SkinSample[] = [];
@@ -735,7 +748,10 @@ export function extractFeatures(
    * factor가 1이라 정상 촬영의 reliability가 바뀌지 않는다.
    * 낮은 reliability는 점수 감점이 아니라 가중치·기준선 제외로만
    * 작용한다. */
-  const brightScore = 1 - clamp(Math.abs(meanFaceL - 58) / 55, 0, 1);
+  const brightScore =
+    meanFaceL >= 28 && meanFaceL <= 86
+      ? 1
+      : 1 - clamp((meanFaceL < 28 ? 28 - meanFaceL : meanFaceL - 86) / 30, 0, 1);
   const sharpScore = clamp(blurRatio / 0.05, 0, 1);
   const captureQ = captureQualityOf(conditions);
   const poseQ = poseQualityOf(conditions);
@@ -798,7 +814,7 @@ export function extractFeatures(
       ],
     ),
     redness: mf(rednessRaw, colorRel * cheekRoiF * cf("redness"), "redness", [
-      ...(forehead ? [] : ["이마 ROI 없음: 절대 a* 사용"]),
+      ...(forehead ? [] : ["이마 ROI 없음: 상대 붉은기 측정 불가"]),
       ...shadowReasons,
     ]),
     skinUniformity: mf(
@@ -875,21 +891,24 @@ export function extractFeatures(
   };
 
   const visual: Partial<Record<VisualKey, MeasuredFeature>> = {
-    skinUniformity: mf(uniformityRaw, colorRel * cheekRoiF * cf("skinUniformity")),
+    skinUniformity: mf(uniformityRaw, colorRel * cheekRoiF * cf("skinUniformity"), undefined, [], "skinUniformity"),
     eyeVitality: mf(
       earMean - 0.006 * Math.max(0, isNum(underEyeDiff) ? underEyeDiff : 0),
       clamp(geomBase * cf("eyeVitality") * expressionFactor * (0.5 + 0.5 * colorRel), 0, 1),
+      undefined, [], "eyeVitality",
     ),
-    facialBalance: mf(balanceRaw, geomBase * cf("facialBalance"), undefined, poseReasons),
-    contour: mf(contourRaw, contourBase * cf("contour")),
+    facialBalance: mf(balanceRaw, geomBase * cf("facialBalance"), undefined, poseReasons, "facialBalance"),
+    contour: mf(contourRaw, contourBase * cf("contour"), undefined, [], "contour"),
     skinTexture: mf(
       -skinTextureRaw,
       clamp(colorRel * cheekRoiF * cf("skinTexture"), 0, 0.85),
+      undefined, [], "skinTexture",
     ),
-    localVariation: mf(localVariationRaw, colorRel * cheekRoiF * cf("localVariation")),
+    localVariation: mf(localVariationRaw, colorRel * cheekRoiF * cf("localVariation"), undefined, [], "localVariation"),
     glossOptimal: mf(
       -glossDeviation,
       colorRel * cheekRoiF * exposureFactor * cf("glossOptimal"),
+      undefined, [], "glossOptimal",
     ),
   };
 

@@ -18,7 +18,6 @@ import {
   dayDiff,
   isNum,
   median,
-  runSelfTests,
   type CategoryKey,
   type ComponentKey,
   type FaceScoreResult,
@@ -69,10 +68,16 @@ import {
   CAMERA_ATTEMPTS,
   CAMERA_HINT_MS,
   CAMERA_TIMEOUT_MS,
+  acquireCameraStream,
   classifyCameraError,
+  describeSaveFailure,
   detectCameraEnvironment,
+  flushDiagnostics,
+  isDeveloperToolsEnabled,
+  kakaoExternalBrowserUrl,
   loadDiagnostics,
   saveDiagnostics,
+  stopMediaStream,
   type CameraDiagnostics,
   type CameraState,
 } from "./camera";
@@ -346,6 +351,14 @@ export function App() {
       return true;
     });
   }, [data.data, extraChecks]);
+  const [toastMsg, setToastMsg] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToastMsg(""), 3400);
+  }, []);
+
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
@@ -354,20 +367,13 @@ export function App() {
       setExtraChecks((prev) => [...prev, ...page.checks]);
       setNextCursor(page.nextCursor);
     } catch {
-      setNextCursor(nextCursor);
+      // 커서를 유지해 같은 위치에서 다시 시도할 수 있게 한다
+      toast("이전 기록을 불러오지 못했어요. 네트워크를 확인하고 다시 시도해주세요");
     } finally {
       setLoadingMore(false);
     }
-  }, [nextCursor, loadingMore]);
+  }, [nextCursor, loadingMore, toast]);
   const settings = data.data?.settings;
-
-  const [toastMsg, setToastMsg] = useState("");
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const toast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToastMsg(""), 3400);
-  }, []);
 
   const [cameraError, setCameraError] = useState<{
     title: string;
@@ -377,6 +383,8 @@ export function App() {
     retryable?: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  // state closure만으로는 같은 tick의 중복 호출을 막지 못해 ref로도 가드한다
+  const busyRef = useRef(false);
   const [scanning, setScanning] = useState(false);
   const [scanHint, setScanHint] = useState("");
   const [session, setSession] = useState<{
@@ -718,7 +726,11 @@ export function App() {
     async (canvas: HTMLCanvasElement, opts?: { stylingOnly?: boolean }) => {
       const stylingOnly = opts?.stylingOnly ?? pendingStylingRef.current;
       pendingStylingRef.current = false;
-      if (busy) return;
+      if (busyRef.current) {
+        toast("지금 분석 중이에요. 끝나면 다시 시도해주세요");
+        return;
+      }
+      busyRef.current = true;
       setBusy(true);
       setAnalysisError(null);
       setCameraError(null); // 사진 입력 성공 시 이전 카메라 오류 제거
@@ -994,16 +1006,15 @@ export function App() {
             toast(`기본 분석 ${display.score}점 · 저장 완료`);
           }
         } catch (e) {
-          const saveError =
-            e instanceof Error && e.message
-              ? `기록 저장에 실패했어요. (${e.message})`
-              : "점수는 나왔지만 기록 저장에 실패했어요.";
+          const saveError = describeSaveFailure(
+            e instanceof Error ? e.message : "",
+          );
           setSession((prev) =>
             prev && prev.measurementId === measurementId
               ? { ...prev, saveError, pendingSave }
               : prev,
           );
-          toast("기록 저장에 실패했어요. 결과 카드에서 다시 저장할 수 있어요");
+          toast("분석은 완료됐어요. 기록 저장만 실패해 결과 카드에서 다시 저장할 수 있어요");
         }
       } catch (e) {
         setSession(null);
@@ -1031,14 +1042,17 @@ export function App() {
         }
       } finally {
         setScanning(false);
+        busyRef.current = false;
         setBusy(false);
       }
     },
-    [busy, checks, data.data, dispatchVision, dispatchVisionJob, saveMutation, toast],
+    [checks, data.data, dispatchVision, dispatchVisionJob, saveMutation, toast],
   );
 
+  const retryingSaveRef = useRef(false);
   const retrySave = useCallback(async () => {
-    if (!session?.pendingSave) return;
+    if (!session?.pendingSave || retryingSaveRef.current) return;
+    retryingSaveRef.current = true;
     try {
       const canonical = await saveMutation.mutateAsync(session.pendingSave);
       setSession({
@@ -1049,8 +1063,10 @@ export function App() {
         pendingSave: null,
       });
       toast("기록을 저장했어요");
-    } catch {
-      toast("저장에 다시 실패했어요. 잠시 뒤 시도해주세요");
+    } catch (e) {
+      toast(describeSaveFailure(e instanceof Error ? e.message : ""));
+    } finally {
+      retryingSaveRef.current = false;
     }
   }, [session, saveMutation, toast]);
 
@@ -1127,15 +1143,32 @@ export function App() {
   // 터치 기기에서는 capture 입력이 카메라 앱을 직접 열어 임베드 화면의
   // 카메라 정책 차단을 우회한다. 데스크톱에서는 파일 선택으로 동작한다.
   const coarsePointer = cameraEnv.coarsePointer;
+  // 권한 요청이 settle될 때까지 유지되는 병렬 요청 가드 (state보다 먼저 막는다)
+  const cameraOpeningRef = useRef(false);
+  const cameraOpenRef = useRef(false);
+  cameraOpenRef.current = cameraOpen;
+  // 진행 중인 가이드 추론 (최종 분석과 같은 모델 큐 경합 방지용)
+  const guideInFlightRef = useRef<Promise<unknown> | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const stopCamera = useCallback(() => {
     guideGenRef.current++; // 진행 중인 가이드 추론 결과 폐기
-    cameraGenRef.current++; // 늦게 반환되는 스트림 폐기
-    streamRef.current?.getTracks().forEach((t) => t.stop());
+    cameraGenRef.current++; // 늦게 반환되는 스트림 폐기 (도착 즉시 stop됨)
+    stopMediaStream(streamRef.current);
     streamRef.current = null;
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      video.srcObject = null;
+    }
     setFlash(false);
+    setPreviewError(null);
     setCameraOpen(false);
-    setCameraOpening(false);
-    setCameraHint("");
+    // 권한 요청이 아직 진행 중이면 opening 표시는 요청 settle 시점에 끈다.
+    // 여기서 끄면 늦은 스트림이 살아 있는 동안 재요청이 병렬로 나간다.
+    if (!cameraOpeningRef.current) {
+      setCameraOpening(false);
+      setCameraHint("");
+    }
     setCameraState((prev) =>
       prev === "ANALYZING" || prev === "CAPTURING" ? prev : "IDLE",
     );
@@ -1172,14 +1205,30 @@ export function App() {
       s.getContext("2d")?.drawImage(c, 0, 0, s.width, s.height);
       analysis = s;
     }
-    // 최종 프레임 hard gate 재검증은 runCheck의 extractFeatures에서 한다
+    // 최종 프레임 품질 재검증은 runCheck의 extractFeatures에서 한다.
+    // 진행 중인 가이드 추론이 같은 모델 큐를 쓰고 있으면, 그 결과가
+    // 최종 분석으로 오귀속되지 않도록 settle을 짧게 기다린다 (상한 2.5초).
     setCameraState("ANALYZING");
-    void runCheck(analysis).finally(() => setCameraState("IDLE"));
+    const inFlight = guideInFlightRef.current;
+    const startAnalysis = () =>
+      void runCheck(analysis).finally(() => setCameraState("IDLE"));
+    if (inFlight) {
+      void Promise.race([
+        inFlight.catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]).then(startAnalysis);
+    } else {
+      startAnalysis();
+    }
     window.setTimeout(stopCamera, 180);
   }, [runCheck, stopCamera, toast]);
 
   const openCamera = useCallback(async () => {
-    if (cameraOpening || cameraOpen) return; // 중복 요청 방지
+    // ref 가드: state 반영 전 같은 tick의 중복 클릭·병렬 권한 요청 방지
+    if (cameraOpeningRef.current || cameraOpenRef.current) return;
+    // 재진입 시 이전 스트림이 남아 있으면 먼저 정리한다
+    stopMediaStream(streamRef.current);
+    streamRef.current = null;
     const gen = ++cameraGenRef.current;
     setCameraError(null);
     setCameraHint("");
@@ -1225,6 +1274,7 @@ export function App() {
     // 아이폰 크롬/사파리에서 네이티브 권한 팝업이 뜬다. 권한 상태
     // 조회 결과로 호출을 차단하지 않고, 모델 로딩과 병렬로 진행한다.
     setCameraState("REQUESTING_CAMERA");
+    cameraOpeningRef.current = true;
     setCameraOpening(true);
     preloadModel();
     // 권한 조회는 진단용으로만 병렬 실행 (호출을 막지 않음)
@@ -1245,61 +1295,44 @@ export function App() {
     }, CAMERA_HINT_MS);
     let lastError: unknown = null;
     try {
-      for (const constraints of CAMERA_ATTEMPTS) {
-        try {
-          const stream = await Promise.race([
-            navigator.mediaDevices.getUserMedia(constraints),
-            new Promise<never>((_, reject) =>
-              setTimeout(
-                () =>
-                  reject(
-                    new DOMException("camera request timeout", "AbortError"),
-                  ),
-                CAMERA_TIMEOUT_MS,
-              ),
-            ),
-          ]);
-          if (cameraGenRef.current !== gen) {
-            // 페이지 이동·닫기 이후 늦게 도착한 스트림은 즉시 정리
-            stream.getTracks().forEach((t) => t.stop());
-            return;
-          }
-          streamRef.current = stream;
-          capturedRef.current = false;
-          stabilizerRef.current = new GuideStabilizer();
-          setGuide(classifyGuideFrame(null));
-          setManualFallback(false);
-          setGuideReadyMs(null);
-          setVideoAspect(null);
-          cameraOpenedAtRef.current = performance.now();
-          diag.streamAcquired = true;
-          diag.modelState = getModelState();
-          setCameraState(modelLoadStarted() ? "CAPTURE_READY" : "MODEL_LOADING");
-          // 스트림 연결은 모달이 실제로 렌더된 뒤 effect에서 한다.
-          setCameraOpen(true);
-          finishDiag("CAMERA_READY");
-          return;
-        } catch (e) {
-          lastError = e;
-          const name = e instanceof DOMException ? e.name : "";
-          // 권한 거부·카메라 없음은 제약을 낮춰도 달라지지 않는다.
-          if (
-            name === "NotAllowedError" ||
-            name === "SecurityError" ||
-            name === "NotFoundError"
-          )
-            break;
-        }
+      // 타임아웃 뒤 늦은 스트림 정리·병렬 재요청 방지는 acquireCameraStream이 맡는다
+      const stream = await acquireCameraStream(
+        (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+        CAMERA_ATTEMPTS,
+        CAMERA_TIMEOUT_MS,
+        () => cameraGenRef.current === gen,
+      );
+      if (cameraGenRef.current !== gen) {
+        // 닫기 이후 늦게 도착한 스트림은 즉시 정리
+        stopMediaStream(stream);
+        return;
       }
+      streamRef.current = stream;
+      capturedRef.current = false;
+      stabilizerRef.current = new GuideStabilizer();
+      setGuide(classifyGuideFrame(null));
+      setManualFallback(false);
+      setPreviewError(null);
+      setGuideReadyMs(null);
+      setVideoAspect(null);
+      cameraOpenedAtRef.current = performance.now();
+      diag.streamAcquired = true;
+      diag.modelState = getModelState();
+      setCameraState(modelLoadStarted() ? "CAPTURE_READY" : "MODEL_LOADING");
+      // 스트림 연결은 모달이 실제로 렌더된 뒤 effect에서 한다.
+      setCameraOpen(true);
+      finishDiag("CAMERA_READY");
+      return;
+    } catch (e) {
+      lastError = e;
     } finally {
       clearTimeout(hintTimer);
-      if (cameraGenRef.current === gen) {
-        setCameraOpening(false);
-        setCameraHint("");
-      }
+      cameraOpeningRef.current = false;
+      setCameraOpening(false);
+      if (cameraGenRef.current === gen) setCameraHint("");
     }
     if (cameraGenRef.current !== gen) return;
-    const name = lastError instanceof DOMException ? lastError.name : "";
+    const name = lastError instanceof Error ? lastError.name : "";
     diag.errorName = name || "unknown";
     diag.errorMessage =
       lastError instanceof Error ? lastError.message.slice(0, 200) : null;
@@ -1320,7 +1353,7 @@ export function App() {
     setCameraState(info.state);
     setCameraError(info);
     finishDiag(info.state);
-  }, [secureCamera, cameraEnv, cameraOpening, cameraOpen]);
+  }, [secureCamera, cameraEnv]);
 
   // 모달 렌더 후 스트림 연결 + 재생. video-box aspect를 스트림과
   // 맞춰 object-fit crop 없이 preview·분석 좌표계를 일치시킨다.
@@ -1337,9 +1370,24 @@ export function App() {
     };
     syncAspect();
     video.addEventListener("loadedmetadata", syncAspect);
+    // 다른 앱이 카메라를 가져가거나 OS가 중단하면 트랙이 종료된다
+    const onTrackEnded = () => {
+      if (streamRef.current !== stream) return;
+      stopCamera();
+      setCameraError({
+        title: "카메라 연결이 끊겼어요",
+        body: "다른 앱이 카메라를 사용하기 시작했거나 시스템이 중단했어요. 카메라를 다시 열거나 사진으로 check를 이용해주세요.",
+        retryable: true,
+      });
+    };
+    stream.getVideoTracks().forEach((t) =>
+      t.addEventListener("ended", onTrackEnded),
+    );
+    video.muted = true;
     void video
       .play()
       .then(() => {
+        setPreviewError(null);
         setCameraState("CAPTURE_READY");
         setDiagnostics((prev) => {
           if (!prev) return prev;
@@ -1355,10 +1403,32 @@ export function App() {
         });
       })
       .catch(() => {
-        /* autoPlay 속성으로 재생되는 환경에서는 무시 */
+        // 재생 실패를 무시하면 검은 화면에서 무한 대기하게 된다.
+        // 수동 촬영·사진 경로와 함께 재시도를 안내한다.
+        setPreviewError(
+          "카메라 미리보기를 재생하지 못했어요. 아래 버튼으로 다시 재생하거나 사진으로 check를 이용해주세요.",
+        );
+        setManualFallback(true);
       });
-    return () => video.removeEventListener("loadedmetadata", syncAspect);
-  }, [cameraOpen]);
+    return () => {
+      video.removeEventListener("loadedmetadata", syncAspect);
+      stream.getVideoTracks().forEach((t) =>
+        t.removeEventListener("ended", onTrackEnded),
+      );
+    };
+  }, [cameraOpen, stopCamera]);
+
+  // 백그라운드로 가면 카메라를 끈다 (고아 스트림·프라이버시).
+  // 권한 요청 중이면 gen 무효화로 늦은 스트림이 도착 즉시 정리된다.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden" && cameraOpenRef.current) {
+        stopCamera();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [stopCamera]);
 
   const toggleAutoCapture = useCallback(() => {
     setAutoCapture((prev) => {
@@ -1385,11 +1455,16 @@ export function App() {
       () => {
         if (!cancelled && guideGenRef.current === gen) setManualFallback(true);
       },
-      CAPTURE_CONFIG.guide.manualFallbackMs,
+      // 모델 로딩이 길어져도 촬영 화면에 갇히지 않게 상한을 둔다
+      Math.min(CAPTURE_CONFIG.guide.manualFallbackMs, 4000),
     );
     const frameCanvas = document.createElement("canvas");
     const step = async () => {
       if (cancelled || guideGenRef.current !== gen) return;
+      if (document.visibilityState === "hidden") {
+        timer = setTimeout(() => void step(), 500);
+        return;
+      }
       const video = videoRef.current;
       const stabilizer = stabilizerRef.current;
       if (!video || !stabilizer || !video.videoWidth || video.readyState < 2) {
@@ -1412,7 +1487,15 @@ export function App() {
           fctx.scale(-1, 1);
           fctx.drawImage(video, 0, 0, gw, gh);
           fctx.restore();
-          const landmarks = await detectLandmarks(frameCanvas);
+          const inference = detectLandmarks(frameCanvas);
+          guideInFlightRef.current = inference;
+          void inference
+            .catch(() => undefined)
+            .finally(() => {
+              if (guideInFlightRef.current === inference)
+                guideInFlightRef.current = null;
+            });
+          const landmarks = await inference;
           if (cancelled || guideGenRef.current !== gen) return;
           const analysisScale = Math.min(
             1,
@@ -1449,10 +1532,12 @@ export function App() {
       } catch (e) {
         if (cancelled || guideGenRef.current !== gen) return;
         if (e instanceof ModelLoadError) {
-          // 모델을 못 불러오면 가이드 없이 수동 촬영만 허용한다
+          // 모델 실패가 카메라 화면을 영구 차단하면 안 된다:
+          // 가이드 없이 수동 촬영을 허용하고, 촬영 후 같은 사진으로
+          // 재분석하거나 사진 경로로 빠질 수 있게 원인을 보여준다.
           setGuide({
             state: "searching",
-            message: guidanceForFailure(e.kind, e.stage).title,
+            message: `${guidanceForFailure(e.kind, e.stage).title} 가이드 없이 촬영할 수 있어요.`,
             captureAllowed: false,
             inPreferredZone: false,
           });
@@ -1484,6 +1569,13 @@ export function App() {
   }, [cameraOpen, captureFrame]);
 
   useEffect(() => () => stopCamera(), [stopCamera]);
+
+  // 지연 저장된 진단 정보를 페이지 이탈 전에 확정한다
+  useEffect(() => {
+    const onPageHide = () => flushDiagnostics();
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, []);
 
   /* ---------- 랜덤 알림 ---------- */
   const alarmEnabled = settings?.alarmEnabled ?? false;
@@ -1641,9 +1733,6 @@ export function App() {
     };
   }, [checks]);
 
-  const selfTests = useMemo(() => runSelfTests(), []);
-  const passedTests = selfTests.filter((t) => t.pass).length;
-
   /* ---------- 결과 카드 공유/저장/복사 ---------- */
   const summaryLine = (r: DisplayResult): string => {
     if (r.categoryScores) {
@@ -1739,7 +1828,18 @@ export function App() {
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   };
 
+  const sharingRef = useRef(false);
   const shareResult = async () => {
+    if (!display || display.status === "retake" || display.score == null) return;
+    if (sharingRef.current) return;
+    sharingRef.current = true;
+    try {
+      await shareResultInner();
+    } finally {
+      sharingRef.current = false;
+    }
+  };
+  const shareResultInner = async () => {
     if (!display || display.status === "retake" || display.score == null) return;
     const blob = await makeShareCard(display, displayImg);
     if (!blob) return;
@@ -1789,7 +1889,10 @@ export function App() {
     void openCamera();
   }, [session, vision.advice, openCamera]);
 
+  const exportingRef = useRef(false);
   const exportRecords = async (format: "json" | "csv") => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
     try {
       const out = await api.exportChecks({ format });
       const blob = new Blob([out.content], {
@@ -1804,7 +1907,9 @@ export function App() {
       setTimeout(() => URL.revokeObjectURL(a.href), 4000);
       toast(`기록 ${out.count}건을 내보냈어요`);
     } catch {
-      toast("내보내기에 실패했어요. 다시 시도해주세요");
+      toast("내보내기에 실패했어요. 네트워크를 확인하고 다시 시도해주세요");
+    } finally {
+      exportingRef.current = false;
     }
   };
 
@@ -1818,9 +1923,63 @@ export function App() {
 
   const runtimeConfig = (
     globalThis as {
-      __OEMO_CONFIG__?: { staging?: boolean; persistentRecords?: boolean };
+      __OEMO_CONFIG__?: {
+        staging?: boolean;
+        persistentRecords?: boolean;
+        authMode?: string;
+      };
     }
   ).__OEMO_CONFIG__;
+
+  // 개발자 평가 production 분리: 실서비스에서는 탭을 숨긴다.
+  // staging·로컬·명시적 ?dev=1 옵트인에서만 열린다 (?dev=0으로 해제).
+  const devToolsEnabled = useMemo(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("dev") === "1")
+        window.localStorage.setItem("oemo-dev-tools", "1");
+      if (params.get("dev") === "0")
+        window.localStorage.removeItem("oemo-dev-tools");
+      return isDeveloperToolsEnabled({
+        config: runtimeConfig,
+        search: window.location.search,
+        hostname: window.location.hostname,
+        storedOptIn: window.localStorage.getItem("oemo-dev-tools") === "1",
+      });
+    } catch {
+      return false;
+    }
+    // runtimeConfig는 페이지 로드 시 고정값이다
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const copyPageLink = useCallback(async () => {
+    const url = window.location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("링크를 복사했어요. Chrome·Safari 주소창에 붙여넣어 열어주세요");
+      return;
+    } catch {
+      /* 클립보드 API 차단 환경은 아래 폴백 */
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = url;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      toast(
+        ok
+          ? "링크를 복사했어요. Chrome·Safari 주소창에 붙여넣어 열어주세요"
+          : "링크 복사에 실패했어요. 주소창의 주소를 직접 복사해주세요",
+      );
+    } catch {
+      toast("링크 복사에 실패했어요. 주소창의 주소를 직접 복사해주세요");
+    }
+  }, [toast]);
 
   return (
     <div className="min-h-screen bg-[var(--bg)] pb-safe">
@@ -1828,7 +1987,7 @@ export function App() {
       <main className="wrap">
         {runtimeConfig?.staging ? (
           <p className="hint" role="note" style={{ marginBottom: 12 }}>
-            staging 테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시
+            테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시
             사라질 수 있어요.
           </p>
         ) : null}
@@ -1842,6 +2001,7 @@ export function App() {
           첫날부터 점수가 나오고, 평소 대비 컨디션은 따로 비교해요.
         </p>
 
+        {devToolsEnabled && (
         <div className="tabs" role="tablist" aria-label="화면 전환">
           <button
             type="button"
@@ -1867,8 +2027,9 @@ export function App() {
             개발자 평가
           </button>
         </div>
+        )}
 
-        {tab === "dev" ? (
+        {tab === "dev" && devToolsEnabled ? (
           <div role="tabpanel" aria-label="개발자 평가">
             <section className="card" aria-labelledby="runtimeDiagTitle" style={{ marginBottom: 16 }}>
               <h2 id="runtimeDiagTitle">실행 환경 진단</h2>
@@ -2251,15 +2412,75 @@ export function App() {
                 </p>
               )}
               {cameraEnv.isKakaoInApp && !cameraError && (
-                <p className="hint" style={{ marginTop: 10 }}>
-                  카카오톡 인앱 브라우저에서는 카메라가 열리지 않을 수 있어요.
-                  오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열면 카메라를 쓸 수
-                  있고, 지금은 사진으로 check도 가능해요.
-                </p>
+                <div className="kakao-fallback" role="note">
+                  <b>카카오톡 안에서는 카메라가 열리지 않을 수 있어요</b>
+                  <p>
+                    외부 브라우저(Chrome·Safari)로 열면 카메라 촬영을 쓸 수
+                    있어요. 오른쪽 위 메뉴(⋯)에서 다른 브라우저로 열기를
+                    선택하거나, 아래 버튼을 이용해보세요. 지금 이 화면에서도
+                    카메라 앱 촬영과 사진으로 check는 가능해요.
+                  </p>
+                  <div className="row">
+                    <a
+                      className="btn btn-primary btn-small"
+                      href={kakaoExternalBrowserUrl(
+                        typeof window !== "undefined"
+                          ? window.location.href
+                          : "",
+                      )}
+                    >
+                      외부 브라우저로 열기
+                    </a>
+                    <button
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => captureRef.current?.click()}
+                    >
+                      카메라 앱으로 촬영
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => galleryRef.current?.click()}
+                    >
+                      사진으로 check
+                    </button>
+                    <button
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      onClick={() => void copyPageLink()}
+                    >
+                      링크 복사
+                    </button>
+                  </div>
+                </div>
               )}
-              {cameraHint && (
+              {cameraOpening && (
                 <div className="notice" role="status">
-                  {cameraHint}
+                  카메라 권한을 확인하고 있어요.
+                  {cameraHint ? ` ${cameraHint}` : ""} 오래 걸리면 사진으로
+                  check를 먼저 이용할 수 있어요.
+                  <div className="row">
+                    <button
+                      className="btn btn-ghost btn-small"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => galleryRef.current?.click()}
+                    >
+                      사진으로 check
+                    </button>
+                    {cameraEnv.isKakaoInApp && (
+                      <button
+                        className="btn btn-ghost btn-small"
+                        type="button"
+                        onClick={() => void copyPageLink()}
+                      >
+                        링크 복사
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
               {cameraError && (
@@ -2323,6 +2544,27 @@ export function App() {
                           onClick={() => galleryRef.current?.click()}
                         >
                           사진으로 check
+                        </button>
+                      </>
+                    )}
+                    {cameraEnv.isKakaoInApp && (
+                      <>
+                        <a
+                          className="btn btn-ghost btn-small"
+                          href={kakaoExternalBrowserUrl(
+                            typeof window !== "undefined"
+                              ? window.location.href
+                              : "",
+                          )}
+                        >
+                          외부 브라우저로 열기
+                        </a>
+                        <button
+                          className="btn btn-ghost btn-small"
+                          type="button"
+                          onClick={() => void copyPageLink()}
+                        >
+                          링크 복사
                         </button>
                       </>
                     )}
@@ -2508,6 +2750,44 @@ export function App() {
                   저장되지 않아요. 첫 check 때 얼굴 분석 모델을 한 번 내려받아요.
                 </span>
               </p>
+              <details className="privacy-details">
+                <summary>개인정보와 데이터 처리 안내</summary>
+                <ul>
+                  <li>
+                    <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
+                    원본 사진은 서버에 저장되지 않아요. 분석이 끝나면 화면
+                    표시용으로만 기기 메모리에 남아요.
+                  </li>
+                  <li>
+                    <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
+                    기록으로 저장돼요. 사진 자체는 저장되지 않아요.
+                  </li>
+                  <li>
+                    <b>추가 분석(Vision)</b> — 동의한 경우에만 얼굴·스타일
+                    영역 이미지(참고 사진을 추가했다면 그 사진 포함)가 분석
+                    목적으로 전송돼요. 전송된 이미지는 기록에 저장되지 않고,
+                    동의하지 않아도 기본 분석을 쓸 수 있어요. 체크를 해제하면
+                    다음 촬영부터 전송되지 않아요.
+                  </li>
+                  <li>
+                    <b>삭제 방법</b> — 기록 목록에서 날짜별 기록을 지우거나,
+                    &ldquo;기록과 기준선 초기화&rdquo;로 전부 지울 수 있어요.
+                    사진 인상 피드백 데이터는 해당 섹션에서 따로 삭제할 수
+                    있어요.
+                  </li>
+                  <li>
+                    <b>기기에 남는 설정</b> — 추가 분석 동의 여부와 자동 촬영
+                    설정, 카메라 오류 진단 정보(사진·기기 식별 정보 없음)가
+                    이 브라우저에만 저장돼요. 브라우저 사이트 데이터를 지우면
+                    함께 삭제돼요.
+                  </li>
+                </ul>
+              </details>
+              <p className="exp-note">
+                점수는 아직 다듬는 중인 실험 지표예요. 객관적인 외모 등급이나
+                다른 사람이 느끼는 호감을 보장하지 않으니, 오늘 스타일링을
+                점검하는 참고로만 봐주세요.
+              </p>
               <input
                 ref={galleryRef}
                 className="sr-only-input"
@@ -2553,7 +2833,7 @@ export function App() {
                       : viewingRecord
                         ? "저장된 기록이에요. 사진은 저장하지 않아서 결과만 보여드려요."
                         : displayExtraction?.pose
-                          ? `랜드마크 478점 측정 완료 · 자세 roll ${displayExtraction.pose.roll.toFixed(1)}° / yaw ${displayExtraction.pose.yaw.toFixed(1)}° / pitch ${displayExtraction.pose.pitch.toFixed(1)}° · 얼굴 너비 ${Math.round((displayExtraction.faceWidthRatio ?? 0) * 100)}%`
+                          ? `얼굴 측정 완료 · 얼굴이 화면 너비의 ${Math.round((displayExtraction.faceWidthRatio ?? 0) * 100)}%를 차지해요`
                           : "측정 완료"}
                 </p>
                 {displayImg && (
@@ -2585,9 +2865,14 @@ export function App() {
                   <div className="retake-box" role="alert">
                     <b>다시 촬영해주세요</b>
                     <ul>
-                      {display.retakeReasons.map((r) => (
-                        <li key={r}>{r}</li>
-                      ))}
+                      {display.retakeReasons.length > 0 ? (
+                        display.retakeReasons.map((r) => <li key={r}>{r}</li>)
+                      ) : (
+                        <li>
+                          얼굴이 잘 보이도록 밝은 곳에서 정면을 보고 다시
+                          촬영해주세요.
+                        </li>
+                      )}
                     </ul>
                   </div>
                 ) : (
@@ -2651,7 +2936,13 @@ export function App() {
                       }
                     >
                       {statusLabel(display)}
-                      {!viewingRecord && session?.saved ? " · 저장 완료" : ""}
+                      {!viewingRecord && session?.saved
+                        ? " · 기록 저장 완료"
+                        : !viewingRecord && session?.pendingSave
+                          ? " · 분석 완료, 기록은 아직 저장 안 됨"
+                          : !viewingRecord && session?.keptExisting
+                            ? " · 기존 기록 유지"
+                            : ""}
                     </span>
 
                     {display.categoryScores && (
@@ -2700,7 +2991,7 @@ export function App() {
                                   ? "전역 균일도와 국소 붉은기·잡티를 분리해 종합했어요."
                                   : k === "harmony"
                                     ? "대칭·황금비율이 아니라 이목구비의 시각적 균형이에요."
-                                    : "Vision rubric 평가를 결정론적으로 변환했어요."
+                                    : "추가 분석 평가를 점수로 변환했어요."
                               }
                               tone={i % 3}
                             />
@@ -2818,9 +3109,8 @@ export function App() {
                     )}
                     <p className="punchline">{punchlineFor(display)}</p>
                     <p className="exp-note">
-                      experimental · 임시 calibration 적용 중이라 객관적인 외모
-                      등급이나 타인의 호감을 보장하는 점수가 아니에요. 알고리즘{" "}
-                      {display.algorithmVersion}
+                      아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나
+                      타인의 호감을 보장하는 점수가 아니에요.
                     </p>
 
                     {!viewingRecord && session?.advice && (
@@ -2924,9 +3214,10 @@ export function App() {
                         <button
                           type="button"
                           className="link-btn"
+                          disabled={saveMutation.isPending}
                           onClick={() => void retrySave()}
                         >
-                          다시 저장
+                          {saveMutation.isPending ? "저장 중…" : "다시 저장"}
                         </button>
                       </div>
                     )}
@@ -2987,7 +3278,7 @@ export function App() {
                 </div>
                 <p className="evidence">
                   {baselineDone
-                    ? "기준선이 완성됐어요. 최근 14일 기준선과 초기 30일 장기 기준선(anchor)을 함께 비교해요."
+                    ? "기준선이 완성됐어요. 최근 14일 기준선과 초기 30일 장기 기준선을 함께 비교해요."
                     : "서로 다른 5일의 유효한 기록부터 평소 대비 개인 컨디션 비교가 가능해요. 느좋력 점수는 기준선과 무관해요. 측정 품질이 낮은 기록은 기준선에 반영되지 않아요."}
                   {data.data?.anchor
                     ? ` 장기 기준선은 ${data.data.anchor.windowStart}~${data.data.anchor.windowEnd} ${data.data.anchor.days}일 기록으로 고정돼 있어요.`
@@ -2997,7 +3288,7 @@ export function App() {
 
               {trend && trend.n30 >= 3 && (
                 <p className="evidence" style={{ marginTop: 10 }}>
-                  추세 (같은 calibration {trend.version}·같은 측정 조건 기록만 비교): 최근 7일
+                  추세 (같은 점수 산정 방식·같은 측정 조건 기록만 비교): 최근 7일
                   평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점 ({trend.n7}일)
                   · 최근 30일 평균 {trend.avg30 != null ? trend.avg30.toFixed(1) : "-"}점
                   ({trend.n30}일)
@@ -3073,6 +3364,7 @@ export function App() {
                             type="button"
                             className="hist-del confirm"
                             aria-label={`${dateLabel(c.dateKey)} 기록 삭제 확인`}
+                            disabled={deleteMutation.isPending}
                             onClick={() => {
                               setConfirmDeleteId(null);
                               if (viewingId === c.id) setViewingId(null);
@@ -3124,6 +3416,7 @@ export function App() {
                     <button
                       type="button"
                       className="link-btn confirm"
+                      disabled={resetMutation.isPending}
                       onClick={() => {
                         setConfirmReset(false);
                         resetMutation.mutate();
@@ -3289,7 +3582,7 @@ export function App() {
                     void api
                       .deletePreferences({})
                       .then(() => {
-                        toast("preference 데이터를 삭제했어요");
+                        toast("선호도 데이터를 삭제했어요");
                         void queryClient.invalidateQueries({
                           queryKey: ["preferenceModel"],
                         });
@@ -3297,7 +3590,7 @@ export function App() {
                       .catch(() => toast("삭제에 실패했어요"));
                   }}
                 >
-                  preference 데이터 삭제
+                  선호도 데이터 삭제
                 </button>
               )}
             </section>
@@ -3316,6 +3609,7 @@ export function App() {
                     className="chip"
                     type="button"
                     aria-pressed={alarmSlot === slot}
+                    disabled={settingsMutation.isPending}
                     onClick={() =>
                       settingsMutation.mutate({ alarmEnabled, alarmSlot: slot })
                     }
@@ -3328,6 +3622,7 @@ export function App() {
                 <button
                   className="btn btn-ghost btn-small"
                   type="button"
+                  disabled={settingsMutation.isPending}
                   onClick={toggleAlarm}
                 >
                   {alarmEnabled ? "알림 끄기" : "알림 켜기"}
@@ -3352,10 +3647,8 @@ export function App() {
             <section className="card algo" aria-labelledby="algoTitle">
               <h2 id="algoTitle">점수 산정 방식</h2>
               <p className="hint">
-                Neujoh Scoring V3 개편 · 알고리즘 {CONFIG.algorithmVersion}
-                (기존 Hybrid가 neujoh-3.0.0이라 버전 충돌을 피해 4.0.0으로 기록)
-                {CONFIG.experimental ? " · experimental (임시 calibration)" : ""} ·
-                자체 검증 {passedTests}/{selfTests.length} 통과
+                점수는 아직 다듬는 중인 실험 지표예요. 아래에서 산정 방식과
+                한계를 확인할 수 있어요.
               </p>
               <details>
                 <summary>파이프라인과 한계 보기</summary>
@@ -3385,14 +3678,14 @@ export function App() {
                   <p>
                     <b>Vision 포함 분석 (동의 시)</b> — 촬영 전 동의하면 얼굴·
                     스타일 영역 이미지가 전송되어 헤어·색감·분위기를 0~4단계
-                    rubric으로 평가하고, 결정론적 변환으로 점수화해요. 정보가
+                    평가 기준으로 평가하고, 정해진 규칙으로 점수화해요. 정보가
                     부족한 항목은 0점이 아니라 미포함으로 처리하고, 핵심
                     항목이 빠지면 전체 점수로 전환하지 않아요. 전송된 이미지는
                     저장되지 않아요.
                   </p>
                   <p>
                     <b>개인 컨디션 (별도 지표)</b> — 붓기·피부·피로 측정값을
-                    최근 14일 기준선과 초기 30일 장기 기준선(anchor)에 비교해
+                    최근 14일 기준선과 초기 30일 장기 기준선에 비교해
                     평소=75점으로 표시해요. 느좋력 점수에 합산되지 않으며,
                     기준선 확보 여부 때문에 같은 사진의 느좋력이 달라지지
                     않아요.
@@ -3406,32 +3699,31 @@ export function App() {
                     </p>
                   )}
                   <p>
-                    <b>품질 게이트</b> — 분석 자체가 불가능한 경우에만 촬영을
+                    <b>촬영 품질 기준</b> — 분석 자체가 불가능한 경우에만 촬영을
                     막아요: 얼굴 없음·2명 이상, 얼굴 잘림, 자세 ±20° 초과, 얼굴
                     너비 프레임의 35~80% 밖, 극단적인 어둠·과노출·블러·가림.
                     허용 범위 안의 기울기·거리·조명 차이는 차단하지 않고
-                    feature별 측정 신뢰도를 낮춰 가중치를 줄이며, 신뢰도가 낮은
-                    feature는 개인 기준선에 반영하지 않아요. 신뢰도 때문에
+                    항목별 측정 신뢰도를 낮춰 반영 비중을 줄이며, 신뢰도가 낮은
+                    항목은 개인 기준선에 반영하지 않아요. 신뢰도 때문에
                     점수를 직접 깎지는 않아요.
                   </p>
                   <p>
-                    <b>한계</b> — 검증 데이터셋이 없어 calibration과 측정 오차
-                    하한은 임시 heuristic이라 결과는 experimental 상태예요. 실제
+                    <b>한계</b> — 검증용 사진 모음이 아직 없어 점수 기준과 측정 오차
+                    하한은 임시로 정한 값이라 결과는 실험 단계예요. 실제
                     사진 반복 촬영 검증은 아직 수행되지 않았고, 점수 분포 목표
                     (중앙값 70~75 등) 달성 여부도 미검증이에요. 자세 각도와 표정은
-                    랜드마크 기하 기반 proxy이고, 붓기·피로 지표는 사진 기반 시각
-                    proxy일 뿐 부종·피로·피부 질환을 진단하지 않아요. 붉은기·
+                    얼굴 위치 측정으로 추정하고, 붓기·피로 지표는 사진에서 보이는
+                    모습으로 추정할 뿐 부종·피로·피부 질환을 진단하지 않아요. 붉은기·
                     잡티 지표는 블러셔·혈색·조명 색상과 완전히 구분되지 않아요.
                     측정 품질
                     수치는 통계적 신뢰구간이나 정확도 확률이 아니에요.
                   </p>
                   <p>
-                    <b>반복 측정 검증</b> — 상단 개발자 평가 탭에서 동일
+                    <b>반복 측정 검증</b> — 개발자 평가 화면에서 동일
                     이미지 반복, 동일 환경 반복 촬영, 조명·거리·자세·표정
-                    변화, 날짜 비교, pairwise preference 실험을 세션 단위로
-                    저장하고 feature 오차·알고리즘 비교·calibration을
-                    분석할 수 있어요. 실험 데이터는 일일 기록·기준선과
-                    분리돼요.
+                    변화, 날짜 비교, 사진 쌍 비교 실험을 세션 단위로
+                    저장하고 측정 오차와 산정 방식을 비교·분석할 수 있어요.
+                    실험 데이터는 일일 기록·기준선과 분리돼요.
                   </p>
                 </div>
               </details>
@@ -3476,6 +3768,42 @@ export function App() {
             </div>
             {flash && <div className="capture-flash" aria-hidden="true" />}
           </div>
+          {previewError && (
+            <div className="preview-error" role="alert">
+              <p>{previewError}</p>
+              <div className="row">
+                <button
+                  className="btn btn-white btn-small"
+                  type="button"
+                  onClick={() => {
+                    const video = videoRef.current;
+                    if (!video) return;
+                    video.muted = true;
+                    void video
+                      .play()
+                      .then(() => setPreviewError(null))
+                      .catch(() =>
+                        setPreviewError(
+                          "미리보기를 다시 재생하지 못했어요. 사진으로 check를 이용해주세요.",
+                        ),
+                      );
+                  }}
+                >
+                  미리보기 다시 재생
+                </button>
+                <button
+                  className="btn btn-dark btn-small"
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    galleryRef.current?.click();
+                  }}
+                >
+                  사진으로 check
+                </button>
+              </div>
+            </div>
+          )}
           <div className="modal-actions">
             <button
               className="btn btn-dark"
@@ -3494,6 +3822,16 @@ export function App() {
               지금 촬영
             </button>
           </div>
+          <button
+            className="modal-photo-link"
+            type="button"
+            onClick={() => {
+              stopCamera();
+              galleryRef.current?.click();
+            }}
+          >
+            카메라 대신 사진으로 check하기
+          </button>
           <p className="guide-note">
             {guide.state === "ready"
               ? autoCapture

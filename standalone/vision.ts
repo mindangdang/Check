@@ -6,43 +6,129 @@
 //   VISION_API_KEY      필수. 없으면 Vision만 비활성화되고 로컬 분석은 정상.
 //   VISION_API_BASE_URL 기본 https://api.openai.com/v1
 //   VISION_MODEL        기본 gpt-4o-mini (이미지 입력 지원 모델이어야 함)
+//   VISION_RATE_PER_MINUTE       사용자 분당 시도 상한 (기본 6, 재시도 포함)
+//   VISION_DAILY_LIMIT           사용자 일일 시도 상한 (기본 30)
+//   VISION_GLOBAL_DAILY_LIMIT    전역 일일 시도 상한 (기본 500)
+//   VISION_TIMEOUT_MS            총시간 예산 (기본: Vercel 50초, 그 외 90초)
 //
 // 정책: 촬영 전 명시적 동의는 기존 액션 스키마(consent: literal true)가
 // 강제한다. 이미지는 ROI만 전송되고 서버에 저장하지 않는다. 제공자 측
 // 보존 정책은 선택한 제공자 계약으로 확인해야 한다 (docs/MIGRATION.md).
-// measurementId 기반 중복 방지는 기존 액션의 멱등 경로가 담당한다.
+// measurementId 필수화와 동시 중복 claim은 액션이 담당하고, 여기서는
+// 비용 캡(분당/일일/전역, 재시도 포함 카운트)과 총시간 예산을 강제한다
+// (SEC-05/RT-03). 카운터는 인메모리라 단일 프로세스(Railway primary)
+// 기준 전역이며, Vercel staging에서는 인스턴스별로 느슨해진다.
 
 import { z } from "zod";
+import { SlidingWindowLimiter } from "./limits";
 import type { InferenceOptions } from "./shims/space-sdk";
 
 export interface VisionConfig {
   apiKey: string | null;
   baseUrl: string;
   model: string;
+  perMinuteLimit: number;
+  dailyLimit: number;
+  globalDailyLimit: number;
+  /** 재시도를 포함한 총시간 예산. Vercel 함수 60초 한도 안에 둔다. */
+  totalTimeoutMs: number;
 }
 
-export function visionConfigFromEnv(env: Record<string, string | undefined>): VisionConfig {
+function envInt(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+): number {
+  const n = Number(env[name] ?? "");
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+export function visionConfigFromEnv(
+  env: Record<string, string | undefined>,
+): VisionConfig {
+  const onVercel = Boolean(env.VERCEL);
+  const timeoutMs = envInt(env, "VISION_TIMEOUT_MS", onVercel ? 50_000 : 90_000);
   return {
     apiKey: env.VISION_API_KEY ?? null,
     baseUrl: (env.VISION_API_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, ""),
     model: env.VISION_MODEL ?? "gpt-4o-mini",
+    perMinuteLimit: envInt(env, "VISION_RATE_PER_MINUTE", 6),
+    dailyLimit: envInt(env, "VISION_DAILY_LIMIT", 30),
+    globalDailyLimit: envInt(env, "VISION_GLOBAL_DAILY_LIMIT", 500),
+    // Vercel에서는 함수 한도(60초)를 넘지 않게 강제 캡한다 (RT-03).
+    totalTimeoutMs: onVercel ? Math.min(timeoutMs, 50_000) : Math.min(timeoutMs, 120_000),
   };
 }
 
-// 사용자별 분당 호출 상한 (인메모리, 단일 프로세스 기준)
-const RATE_LIMIT_PER_MINUTE = 6;
-const callTimes = new Map<string, number[]>();
+// 시도 단위 카운터. 설정값이 바뀌면 새 limiter로 교체한다 (테스트 포함).
+let minuteLimiter: SlidingWindowLimiter | null = null;
+let minuteLimitValue = 0;
+let dailyLimiter: SlidingWindowLimiter | null = null;
+let dailyLimitValue = 0;
+let globalDailyLimiter: SlidingWindowLimiter | null = null;
+let globalDailyLimitValue = 0;
 
-export function checkVisionRateLimit(userId: string, now = Date.now()): boolean {
-  const recent = (callTimes.get(userId) ?? []).filter((t) => now - t < 60_000);
-  if (recent.length >= RATE_LIMIT_PER_MINUTE) {
-    callTimes.set(userId, recent);
+function limiterFor(
+  current: SlidingWindowLimiter | null,
+  currentValue: number,
+  limit: number,
+  windowMs: number,
+): SlidingWindowLimiter {
+  return current && currentValue === limit
+    ? current
+    : new SlidingWindowLimiter(limit, windowMs);
+}
+
+/** 사용자 분당 상한 (기존 테스트/호출부 호환용). */
+export function checkVisionRateLimit(
+  userId: string,
+  now = Date.now(),
+  limit = 6,
+): boolean {
+  minuteLimiter = limiterFor(minuteLimiter, minuteLimitValue, limit, 60_000);
+  minuteLimitValue = limit;
+  return minuteLimiter.check(userId, now).allowed;
+}
+
+/**
+ * 제공자 시도 1회를 캡에 기록한다. 분당/일일/전역 중 하나라도
+ * 초과하면 false. 재시도도 각각 기록되므로 재시도로 캡을 우회할 수 없다.
+ */
+export function consumeVisionAttempt(
+  config: VisionConfig,
+  userId: string,
+  now = Date.now(),
+): boolean {
+  minuteLimiter = limiterFor(minuteLimiter, minuteLimitValue, config.perMinuteLimit, 60_000);
+  minuteLimitValue = config.perMinuteLimit;
+  dailyLimiter = limiterFor(dailyLimiter, dailyLimitValue, config.dailyLimit, 24 * 60 * 60_000);
+  dailyLimitValue = config.dailyLimit;
+  globalDailyLimiter = limiterFor(
+    globalDailyLimiter,
+    globalDailyLimitValue,
+    config.globalDailyLimit,
+    24 * 60 * 60_000,
+  );
+  globalDailyLimitValue = config.globalDailyLimit;
+  // 전부 허용될 때만 기록한다 (부분 기록으로 캡이 새지 않게 peek 후 check).
+  if (
+    !minuteLimiter.peek(userId, now).allowed ||
+    !dailyLimiter.peek(userId, now).allowed ||
+    !globalDailyLimiter.peek("__global__", now).allowed
+  ) {
     return false;
   }
-  recent.push(now);
-  callTimes.set(userId, recent);
+  minuteLimiter.check(userId, now);
+  dailyLimiter.check(userId, now);
+  globalDailyLimiter.check("__global__", now);
   return true;
 }
+
+// 동시 실행 캡: 사용자 2, 전역 8. 초과는 큐잉하지 않고 즉시 거부한다.
+const inFlightByUser = new Map<string, number>();
+let inFlightGlobal = 0;
+const MAX_CONCURRENT_PER_USER = 2;
+const MAX_CONCURRENT_GLOBAL = 8;
 
 export function createInference(config: VisionConfig, userId: string) {
   return {
@@ -52,67 +138,116 @@ export function createInference(config: VisionConfig, userId: string) {
           "VISION_UNAVAILABLE: Vision 분석이 이 서버에 설정되지 않았어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
         );
       }
-      if (!checkVisionRateLimit(userId)) {
-        throw new Error("VISION_RATE_LIMITED: Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요.");
+      const userInFlight = inFlightByUser.get(userId) ?? 0;
+      if (userInFlight >= MAX_CONCURRENT_PER_USER || inFlightGlobal >= MAX_CONCURRENT_GLOBAL) {
+        throw new Error(
+          "VISION_RATE_LIMITED: Vision 분석이 이미 진행 중이에요. 잠시 후 다시 시도해주세요.",
+        );
       }
-      const jsonSchema = z.toJSONSchema(options.schema as z.ZodType);
-      const timeoutMs = Math.min((options.timeout_secs ?? 60) * 1000, 180_000);
-      const content: unknown[] = [
-        {
-          type: "text",
-          text: `${prompt}\n\n반드시 아래 JSON Schema를 만족하는 JSON 객체 하나만 반환하라. 코드 펜스나 설명 문장을 붙이지 마라.\n${JSON.stringify(jsonSchema)}`,
-        },
-        ...(options.images ?? []).map((img) => ({
-          type: "image_url",
-          image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
-        })),
-      ];
-      const captions = (options.images ?? [])
-        .map((img, i) => (img.caption ? `이미지 ${i + 1}: ${img.caption}` : null))
-        .filter(Boolean)
-        .join("\n");
-      if (captions) content.push({ type: "text", text: captions });
-
-      let lastError: unknown = null;
-      // bounded retry: 네트워크/5xx/스키마 불일치 시 최대 2회 재시도
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const res = await fetch(`${config.baseUrl}/chat/completions`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${config.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: config.model,
-              messages: [
-                ...(options.system ? [{ role: "system", content: options.system }] : []),
-                { role: "user", content },
-              ],
-              response_format: { type: "json_object" },
-            }),
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          if (!res.ok) {
-            const text = await res.text().catch(() => "");
-            throw new Error(`Vision provider ${res.status}: ${text.slice(0, 200)}`);
-          }
-          const body = (await res.json()) as {
-            choices?: { message?: { content?: string } }[];
-          };
-          const raw = body.choices?.[0]?.message?.content;
-          if (!raw) throw new Error("Vision provider returned no content");
-          const parsed: unknown = JSON.parse(raw);
-          return options.schema.parse(parsed);
-        } catch (e) {
-          lastError = e;
-          if (attempt < 2)
-            await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-        }
+      inFlightByUser.set(userId, userInFlight + 1);
+      inFlightGlobal += 1;
+      try {
+        return await completeWithinBudget(config, userId, prompt, options);
+      } finally {
+        const remaining = (inFlightByUser.get(userId) ?? 1) - 1;
+        if (remaining <= 0) inFlightByUser.delete(userId);
+        else inFlightByUser.set(userId, remaining);
+        inFlightGlobal -= 1;
       }
-      throw new Error(
-        `VISION_FAILED: Vision 분석에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요. (${String(lastError).slice(0, 160)})`,
-      );
     },
   };
+}
+
+async function completeWithinBudget<T>(
+  config: VisionConfig,
+  userId: string,
+  prompt: string,
+  options: InferenceOptions<T>,
+): Promise<T> {
+  const jsonSchema = z.toJSONSchema(options.schema as z.ZodType);
+  // 액션이 요청한 timeout과 서버 총예산 중 작은 쪽이 전체 상한이다.
+  const requestedMs = (options.timeout_secs ?? 60) * 1000;
+  const budgetMs = Math.min(requestedMs, config.totalTimeoutMs);
+  const deadline = Date.now() + budgetMs;
+  const content: unknown[] = [
+    {
+      type: "text",
+      text: `${prompt}\n\n반드시 아래 JSON Schema를 만족하는 JSON 객체 하나만 반환하라. 코드 펜스나 설명 문장을 붙이지 마라.\n${JSON.stringify(jsonSchema)}`,
+    },
+    ...(options.images ?? []).map((img) => ({
+      type: "image_url",
+      image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
+    })),
+  ];
+  const captions = (options.images ?? [])
+    .map((img, i) => (img.caption ? `이미지 ${i + 1}: ${img.caption}` : null))
+    .filter(Boolean)
+    .join("\n");
+  if (captions) content.push({ type: "text", text: captions });
+
+  let lastErrorKind = "unknown";
+  // bounded retry: 네트워크/5xx/스키마 불일치 시 최대 2회 재시도하되,
+  // 총시간 예산을 넘기지 않고 각 시도를 캡에 기록한다.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 5_000) break;
+    if (!consumeVisionAttempt(config, userId)) {
+      throw new Error(
+        "VISION_RATE_LIMITED: Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요.",
+      );
+    }
+    try {
+      const res = await fetch(`${config.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${config.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: config.model,
+          messages: [
+            ...(options.system ? [{ role: "system", content: options.system }] : []),
+            { role: "user", content },
+          ],
+          response_format: { type: "json_object" },
+        }),
+        signal: AbortSignal.timeout(remainingMs),
+      });
+      if (!res.ok) {
+        // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
+        await res.text().catch(() => "");
+        lastErrorKind = `provider_${res.status}`;
+        // 4xx(인증/요청 오류)는 재시도해도 같으므로 중단한다.
+        if (res.status < 500 && res.status !== 429) break;
+        continue;
+      }
+      const body = (await res.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const raw = body.choices?.[0]?.message?.content;
+      if (!raw) {
+        lastErrorKind = "empty_response";
+        continue;
+      }
+      const parsed: unknown = JSON.parse(raw);
+      return options.schema.parse(parsed);
+    } catch (e) {
+      lastErrorKind =
+        e instanceof Error && e.name === "TimeoutError"
+          ? "timeout"
+          : "request_failed";
+    }
+    if (attempt < 2) {
+      const backoff = 500 * (attempt + 1);
+      if (deadline - Date.now() > backoff + 5_000) {
+        await new Promise((r) => setTimeout(r, backoff));
+      }
+    }
+  }
+  console.error(
+    JSON.stringify({ event: "vision_failed", kind: lastErrorKind, model: config.model }),
+  );
+  throw new Error(
+    "VISION_FAILED: Vision 분석에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+  );
 }

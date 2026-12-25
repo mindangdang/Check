@@ -12,7 +12,13 @@
 import { existsSync } from "node:fs";
 import { join, normalize } from "node:path";
 import { createApp, securityHeaders } from "./app";
-import { openUserDb } from "./db";
+import {
+  checkDbReady,
+  closeAllUserDbs,
+  migrateExistingUserDbs,
+  openUserDb,
+} from "./db";
+import { dbOptionsFromEnv } from "./db-shared";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DATA_DIR = process.env.DATA_DIR ?? join(process.cwd(), "data");
@@ -20,10 +26,36 @@ const MIGRATIONS_DIR = process.env.MIGRATIONS_DIR ?? join(process.cwd(), "drizzl
 const CLIENT_DIR = process.env.CLIENT_DIR ?? join(process.cwd(), "standalone", "dist", "client");
 const LOGIN_HTML = process.env.LOGIN_HTML ?? join(process.cwd(), "standalone", "public", "login.html");
 
+const dbOptions = dbOptionsFromEnv(process.env);
 const app = createApp({
   env: process.env,
-  openDb: (userId) => openUserDb(DATA_DIR, MIGRATIONS_DIR, userId),
+  openDb: (userId) => openUserDb(DATA_DIR, MIGRATIONS_DIR, userId, dbOptions),
+  checkDbReady: () => checkDbReady(DATA_DIR, MIGRATIONS_DIR),
 });
+
+// 기동 거부 조건 (fail-closed): env 검증 실패 또는 기존 DB migration
+// 실패 시 리슨하지 않는다. 잘못된 설정으로 조용히 ephemeral 동작하거나
+// 반쯤 마이그레이션된 DB로 서빙하는 것을 막는다.
+if (app.envIssues.length > 0) {
+  console.error(
+    JSON.stringify({ event: "startup_refused_env", issues: app.envIssues }),
+  );
+  process.exit(1);
+}
+try {
+  const migrated = migrateExistingUserDbs(DATA_DIR, MIGRATIONS_DIR);
+  console.log(
+    JSON.stringify({ event: "migrations_applied", existingUserDbs: migrated }),
+  );
+} catch (e) {
+  console.error(
+    JSON.stringify({
+      event: "startup_refused_migration",
+      message: e instanceof Error ? e.message : String(e),
+    }),
+  );
+  process.exit(1);
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -78,8 +110,17 @@ async function serveStatic(pathname: string): Promise<Response> {
 
 const server = Bun.serve({
   port: PORT,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
+    // 실제 소켓 IP를 내부 헤더로 덮어쓴다 (클라이언트가 보낸 값 제거).
+    // 프록시 뒤(Railway)에서는 x-forwarded-for를 app이 신뢰 정책대로 읽는다.
+    const headers = new Headers(req.headers);
+    headers.delete("x-client-ip");
+    const socketIp = srv.requestIP(req)?.address;
+    if (socketIp && !process.env.RAILWAY_ENVIRONMENT && process.env.TRUST_PROXY !== "1") {
+      headers.set("x-client-ip", socketIp);
+    }
+    req = new Request(req, { headers });
     const handled = await app.handle(req);
     if (handled) return handled;
     if (url.pathname === "/login") {
@@ -111,3 +152,12 @@ console.log(
     dataDir: DATA_DIR,
   }),
 );
+
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(signal, () => {
+    console.log(JSON.stringify({ event: "shutdown", signal }));
+    server.stop(true);
+    closeAllUserDbs();
+    process.exit(0);
+  });
+}
