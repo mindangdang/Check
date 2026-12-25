@@ -29,9 +29,19 @@ import {
   isNum,
   type NeujohCategoryKey,
 } from "./scoring";
+import {
+  STYLING_CATEGORY_LABELS,
+  isStylingCategoryKey,
+  resolveStylingContext,
+  type StylingCategoryKey,
+  type StylingContext,
+  type StylingProfile,
+} from "./advisor";
+
+export type { StylingContext, StylingProfile } from "./advisor";
 
 export const RUBRIC_VERSION = "vision-rubric-1.0.0";
-export const VISION_PROMPT_VERSION = "vision-prompt-1.0.0";
+export const VISION_PROMPT_VERSION = "vision-prompt-1.1.0";
 /** 플랫폼 멀티모달 모델 식별자 (ctx.inference 경유, 버전 고정 불가 시 이 값으로 기록) */
 export const VISION_MODEL_VERSION = "platform-multimodal-ctx-inference";
 
@@ -305,4 +315,92 @@ export function visionJobReducer(
     default:
       return state;
   }
+}
+
+/* ---------- 개인화 맥락(StylingContext) 프롬프트 반영 ----------
+ * occasion/desiredVibe와 선호·제외 카테고리, 메이크업 선호, 가용
+ * 시간만 prompt에 넣는다. 성별 선호는 점수 편향을 막기 위해 넣지
+ * 않으며(추천 기본 카테고리 판단은 서버 랭킹이 담당), 이름·연락처
+ * 같은 불필요한 개인정보는 어떤 경우에도 포함하지 않는다.
+ * 사용자 입력 문자열은 줄바꿈·제어문자를 제거하고 길이를 제한해
+ * prompt 구조를 깨지 못하게 한다. */
+function sanitizePromptText(v: string | null | undefined, maxLen: number): string | null {
+  if (typeof v !== "string") return null;
+  const cleaned = v
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+  return cleaned.length ? cleaned : null;
+}
+
+function categoryLabels(categories: string[] | undefined): string | null {
+  if (!Array.isArray(categories)) return null;
+  const labels = categories
+    .filter(isStylingCategoryKey)
+    .map((c: StylingCategoryKey) => STYLING_CATEGORY_LABELS[c]);
+  return labels.length ? [...new Set(labels)].join("·") : null;
+}
+
+/**
+ * StylingContext를 Vision prompt 줄로 변환한다. 맥락이 없으면 빈
+ * 배열. measurementId 연결과 응답 schema 검증은 액션/standalone이
+ * 기존대로 담당한다.
+ */
+export function buildStylingContextPromptLines(
+  context?: StylingContext | null,
+  profile?: StylingProfile | null,
+  legacy?: {
+    occasion?: string | null;
+    desiredStyle?: string | null;
+    makeup?: boolean | null;
+  },
+): string[] {
+  const resolved = resolveStylingContext(profile, context, legacy);
+  const ctx = resolved.context;
+  const lines: string[] = [];
+  const occasion = sanitizePromptText(ctx.occasion, 40);
+  const desiredVibe = sanitizePromptText(ctx.desiredVibe, 60);
+  const preferredVibes = (ctx.preferredVibes ?? [])
+    .map((v) => sanitizePromptText(v, 40))
+    .filter((v): v is string => v != null)
+    .slice(0, 5);
+  const preferred = categoryLabels(ctx.preferredCategories);
+  const excluded = categoryLabels(ctx.excludedCategories);
+  if (occasion) lines.push(`외출 목적: ${occasion}`);
+  if (desiredVibe) lines.push(`원하는 분위기: ${desiredVibe}`);
+  if (preferredVibes.length) {
+    lines.push(`선호하는 분위기: ${preferredVibes.join("·")}`);
+  }
+  if (preferred) lines.push(`선호 카테고리: ${preferred}`);
+  if (excluded) {
+    lines.push(`제외 카테고리: ${excluded} (이 영역은 추천하지 말 것)`);
+  }
+  if (ctx.makeupPreference === "none") {
+    lines.push(
+      "메이크업 선호: 관심 없음 (립·메이크업 추천을 만들지 말고 피부·헤어·그루밍·패션 대안을 쓸 것)",
+    );
+  } else if (ctx.makeupPreference === "minimal") {
+    lines.push("메이크업 선호: 최소한만 (얇고 자연스러운 수정만 제안할 것)");
+  } else if (ctx.makeupPreference === "regular") {
+    lines.push("메이크업 선호: 즐기는 편 (립·메이크업 수정을 포함해도 됨)");
+  }
+  if (
+    typeof ctx.availableTimeSeconds === "number" &&
+    Number.isFinite(ctx.availableTimeSeconds) &&
+    ctx.availableTimeSeconds >= 0
+  ) {
+    lines.push(
+      `가용 시간: 약 ${Math.floor(ctx.availableTimeSeconds)}초 안에 끝낼 수 있는 수정을 우선할 것`,
+    );
+  }
+  if (lines.length) {
+    lines.push(
+      "개인화 규칙: 명시 선호 > 상황·관찰 근거 > 기본값 순으로 반영하라. " +
+        "제외 카테고리는 상위 추천에 넣지 말고, 확인되지 않은 특징이나 기준선 없는 평소 대비 변화를 만들지 마라. " +
+        "단일 사진으로 퍼스널컬러를 확정하지 말고, 립 추천에는 HEX 스와치를 포함하라. " +
+        "성별을 추정하거나 성별 표현을 점수 가감점 기준으로 쓰지 마라.",
+    );
+  }
+  return lines;
 }

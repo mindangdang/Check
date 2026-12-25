@@ -100,7 +100,9 @@ export function detectBaseline(db: SqliteAdapter): string[] {
     tableExists(db, "experiment_measurements") &&
     tableExists(db, "experiment_pairs") &&
     tableExists(db, "experiment_configs");
-  if (hasExperiments) applied.push("0005");
+  if (!hasExperiments) return applied;
+  applied.push("0005");
+  if (columnExists(db, "settings", "styling_profile")) applied.push("0006");
   return applied;
 }
 
