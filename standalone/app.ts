@@ -19,6 +19,7 @@ export { CSP, securityHeaders } from "./headers";
 import {
   recordsArePersistent,
   resolveRuntimeAuth,
+  stagingTokenMatches,
   type RuntimeAuth,
 } from "./runtime-config";
 import { createInference, visionConfigFromEnv, type VisionConfig } from "./vision";
@@ -54,7 +55,8 @@ export function createApp(deps: AppDeps): App {
     if (!origin || !corsOrigins.includes(origin)) return {};
     return {
       "access-control-allow-origin": origin,
-      "access-control-allow-headers": "authorization, content-type",
+      "access-control-allow-headers":
+        "authorization, content-type, x-staging-token",
       "access-control-allow-methods": "POST, GET, OPTIONS",
       vary: "Origin",
     };
@@ -72,7 +74,18 @@ export function createApp(deps: AppDeps): App {
   }
 
   async function resolveUserId(req: Request): Promise<string | null> {
-    if (auth.mode === "staging") return auth.stagingUserId;
+    if (auth.mode === "staging") {
+      // SEC-01: 토큰 없는 staging 접근은 전부 거부한다 (파괴적 액션 포함).
+      if (
+        !stagingTokenMatches(
+          auth.stagingAccessToken,
+          req.headers.get("x-staging-token"),
+        )
+      ) {
+        return null;
+      }
+      return auth.stagingUserId;
+    }
     if (auth.authConfig) {
       return verifyBearerToken(auth.authConfig, req.headers.get("authorization"));
     }
@@ -86,6 +99,20 @@ export function createApp(deps: AppDeps): App {
     if (!action) return json({ error: "unknown action" }, 404, req);
     if (auth.mode === "unconfigured") {
       return json({ error: auth.reason ?? "인증이 설정되지 않았습니다." }, 503, req);
+    }
+    // SEC-03: 상태변경 액션은 JSON 본문만 받고, Origin이 있으면
+    // same-origin 또는 CORS allowlist와 일치해야 한다. text/plain
+    // simple request CSRF와 cross-origin 호출을 여기서 차단한다.
+    const contentType = req.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().startsWith("application/json")) {
+      return json({ error: "application/json 요청만 허용돼요." }, 415, req);
+    }
+    const origin = req.headers.get("origin");
+    if (origin) {
+      const selfOrigin = new URL(req.url).origin;
+      if (origin !== selfOrigin && !corsOrigins.includes(origin)) {
+        return json({ error: "허용되지 않은 origin이에요." }, 403, req);
+      }
     }
     const userId = await resolveUserId(req);
     if (!userId) return json({ error: "로그인이 필요해요." }, 401, req);

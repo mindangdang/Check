@@ -10,6 +10,23 @@ import { QueryClient } from "@tanstack/react-query";
 import type { CSSProperties, ReactNode } from "react";
 
 export const ACCESS_TOKEN_KEY = "oemocekeu.accessToken";
+export const STAGING_TOKEN_KEY = "oemocekeu.stagingToken";
+
+/** 링크 fragment(#staging_token=...)로 전달된 staging 토큰을 저장하고
+ *  주소창에서 제거한다. fragment는 서버로 전송되지 않는다. */
+function captureStagingTokenFromFragment(): void {
+  try {
+    const hash = location.hash.replace(/^#/, "");
+    const token = new URLSearchParams(hash).get("staging_token");
+    if (token) {
+      localStorage.setItem(STAGING_TOKEN_KEY, token);
+      history.replaceState(null, "", location.pathname + location.search);
+    }
+  } catch {
+    // localStorage 불가 환경이면 프롬프트 경로로 폴백한다.
+  }
+}
+captureStagingTokenFromFragment();
 
 interface RuntimeConfig {
   apiBaseUrl?: string;
@@ -42,18 +59,43 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
       get(_target, prop) {
         if (typeof prop !== "string") return undefined;
         return async (args: unknown) => {
-          const token = localStorage.getItem(ACCESS_TOKEN_KEY);
-          const res = await fetch(`${apiBaseUrl()}/api/actions/${prop}`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              ...(token ? { authorization: `Bearer ${token}` } : {}),
-            },
-            body: JSON.stringify({ args: args ?? {} }),
-          });
+          const call = async () => {
+            const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+            const stagingToken = localStorage.getItem(STAGING_TOKEN_KEY);
+            return fetch(`${apiBaseUrl()}/api/actions/${prop}`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                ...(token ? { authorization: `Bearer ${token}` } : {}),
+                ...(stagingToken
+                  ? { "x-staging-token": stagingToken }
+                  : {}),
+              },
+              body: JSON.stringify({ args: args ?? {} }),
+            });
+          };
+          let res = await call();
           if (res.status === 401) {
-            localStorage.removeItem(ACCESS_TOKEN_KEY);
-            location.assign("/login");
+            const cfg = (
+              globalThis as { __OEMO_CONFIG__?: { staging?: boolean } }
+            ).__OEMO_CONFIG__;
+            if (cfg?.staging) {
+              // staging 게이트: 토큰을 입력받아 한 번만 재시도한다.
+              const entered = prompt("staging 접근 토큰을 입력하세요");
+              if (entered) {
+                localStorage.setItem(STAGING_TOKEN_KEY, entered.trim());
+                res = await call();
+              }
+            }
+          }
+          if (res.status === 401) {
+            const cfg = (
+              globalThis as { __OEMO_CONFIG__?: { staging?: boolean } }
+            ).__OEMO_CONFIG__;
+            if (!cfg?.staging) {
+              localStorage.removeItem(ACCESS_TOKEN_KEY);
+              location.assign("/login");
+            }
             throw new SpaceActionError("로그인이 필요해요.", 401);
           }
           const body = (await res.json().catch(() => null)) as
