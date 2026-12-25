@@ -26,6 +26,7 @@ import {
   readBodyWithLimit,
 } from "./limits";
 import {
+  adminUserIds,
   allowedUserIds,
   evaluationEnabled,
   recordsArePersistent,
@@ -67,6 +68,18 @@ export const EVALUATION_ACTIONS = new Set([
   "listExperimentConfigs",
   "deleteExperimentConfig",
   "listPreferencePairs",
+]);
+
+/** 관리자 전용 Training Studio 액션. scoreLearned는 일반 채점이라 제외. */
+export const TRAINING_ACTIONS = new Set([
+  "listTrainingSamples",
+  "registerTrainingSample",
+  "deleteTrainingSample",
+  "saveTrainingPair",
+  "listTrainingPairs",
+  "trainLearnedModel",
+  "listLearnedModels",
+  "activateLearnedModel",
 ]);
 
 const ERROR_STATUS: Record<string, number> = {
@@ -130,6 +143,7 @@ export function createApp(deps: AppDeps): App {
   const persistent = recordsArePersistent(env);
   const allowlist = allowedUserIds(env);
   const evalEnabled = evaluationEnabled(env);
+  const admins = adminUserIds(env);
 
   // 버킷별 rate limiter (사용자/IP 분리). Vision은 더 엄격하다.
   const userLimiters = new Map<string, SlidingWindowLimiter>();
@@ -269,6 +283,17 @@ export function createApp(deps: AppDeps): App {
     const userId = await resolveUserId(req);
     if (!userId) {
       return errorJson(req, requestId, 401, "UNAUTHORIZED", "로그인이 필요해요.");
+    }
+    if (TRAINING_ACTIONS.has(name)) {
+      // 관리자 게이트: production에서는 ADMIN_USER_IDS에 있는 사용자만.
+      // staging(토큰 보유=관리자)·dev 로컬은 허용한다.
+      const isAdmin =
+        auth.mode === "staging" ||
+        auth.mode === "dev" ||
+        admins.has(userId);
+      if (!isAdmin) {
+        return errorJson(req, requestId, 403, "FORBIDDEN", "관리자 전용 기능이에요.");
+      }
     }
     if (allowlist && !allowlist.has(userId)) {
       logEvent({ event: "action_rejected_allowlist", action: name, requestId });

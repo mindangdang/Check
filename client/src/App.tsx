@@ -99,6 +99,7 @@ import {
   type CameraState,
 } from "./camera";
 import { Evaluation } from "./Evaluation";
+import { TrainingStudio } from "./TrainingStudio";
 import {
   ModelLoadError,
   detectLandmarks,
@@ -4402,6 +4403,7 @@ export function App() {
               })()}
             </section>
             <Evaluation checks={checks} toast={toast} />
+            <TrainingStudio toast={toast} />
           </div>
           </div>
         ) : devRoute ? (
