@@ -1,0 +1,150 @@
+// Synthetic feature tests (bun test). 실제 이미지 기반 검증이 아니다 —
+// image-level validation 절차는 docs/VALIDATION.md 참조.
+import { describe, expect, test } from "bun:test";
+import {
+  buildFaceScoreResult,
+  computeFinalScore,
+  computeHybridScore,
+  extractBaseline,
+  generalizedMean,
+  measuredFromLegacy,
+  runSelfTests,
+  trainPreferenceModel,
+  visualFromLegacy,
+  type BaselineSnapshot,
+  type HistoryRow,
+} from "../server/src/shared/scoring";
+import { srgbToLab } from "../client/src/face/extract";
+
+describe("self tests", () => {
+  for (const t of runSelfTests()) {
+    test(t.name, () => expect(t.pass).toBe(true));
+  }
+});
+
+describe("CIELAB conversion (sRGB linearization 포함)", () => {
+  test("white → L≈100, a≈b≈0", () => {
+    const lab = srgbToLab(255, 255, 255);
+    expect(lab.L).toBeGreaterThan(99);
+    expect(Math.abs(lab.a)).toBeLessThan(0.1);
+    expect(Math.abs(lab.b)).toBeLessThan(0.1);
+  });
+  test("black → L=0", () => {
+    expect(srgbToLab(0, 0, 0).L).toBeCloseTo(0, 5);
+  });
+  test("mid gray 128 → L≈53.6 (linearization 없으면 크게 어긋남)", () => {
+    expect(srgbToLab(128, 128, 128).L).toBeCloseTo(53.6, 0);
+  });
+  test("pure red → a* 양수 큼", () => {
+    expect(srgbToLab(255, 0, 0).a).toBeGreaterThan(70);
+  });
+});
+
+describe("client/server 동일 입력 동일 결과", () => {
+  test("같은 순수 함수를 두 번 호출하면 완전히 동일", () => {
+    const feats = {
+      cheekWidthRatio: 0.72, lowerFaceWidth: 1.45, jawSharpness: 0.5,
+      eyeOpenness: 0.3, redness: 2, skinUniformity: -6, glossDeviation: 0,
+      underEyeDiff: 5, eyeContour: 0.3, skinTexture: 0.3,
+      symmetryError: 0.035, rednessAreaRatio: 0.02, rednessIntensity: 3, blemishAreaRatio: 0.015,
+    };
+    const conf: Record<string, number> = {};
+    Object.keys(feats).forEach((k) => { conf[k] = 0.9; });
+    const history: HistoryRow[] = Array.from({ length: 14 }, (_, i) => ({
+      dateKey: `2026-12-${String(23 - i).padStart(2, "0")}`,
+      slot: "morning" as const,
+      qualityOk: true,
+      features: feats,
+    }));
+    const mk = () =>
+      buildFaceScoreResult({
+        visual: visualFromLegacy({
+          skinUniformity: -4, eyeVitality: 0.29, facialBalance: -0.03,
+          contour: 0.6, skinTexture: -0.25,
+          localVariation: -2.5, glossOptimal: -2,
+        }),
+        measured: measuredFromLegacy(feats, conf),
+        quality: { capture: 0.95, pose: 0.95, lighting: 0.95, retakeReasons: [] },
+        history,
+        todayKey: "2026-12-24",
+        slot: "morning",
+      });
+    expect(JSON.stringify(mk())).toBe(JSON.stringify(mk()));
+  });
+
+  test("baseline transition 단조 증가", () => {
+    const alphas = [4, 5, 7, 10, 14].map((days) => {
+      const history: HistoryRow[] = Array.from({ length: days }, (_, i) => ({
+        dateKey: `2026-12-${String(23 - i).padStart(2, "0")}`,
+        slot: "morning" as const,
+        qualityOk: true,
+        features: { underEyeDiff: 5 },
+      }));
+      const base = extractBaseline(history, { todayKey: "2026-12-24", slot: "morning" });
+      return computeFinalScore(80, 60, base).alpha;
+    });
+    for (let i = 1; i < alphas.length; i++) {
+      expect(alphas[i] ?? 0).toBeGreaterThanOrEqual(alphas[i - 1] ?? 0);
+    }
+    expect(alphas[0]).toBe(0);
+  });
+});
+
+describe("hybrid fusion (neujoh-3.0.0)", () => {
+  const fullBaseline: BaselineSnapshot = {
+    adaptive: {}, anchor: null, effectiveDays: 14, anchorDays: 0,
+    slotSplit: true, reliability: 1, anchorWindow: null,
+  };
+  test("p 후보 비교: 낮은 항목 민감도 순서", () => {
+    const e = [
+      { value: 95, weight: 0.25 },
+      { value: 90, weight: 0.45 },
+      { value: 40, weight: 0.3 },
+    ];
+    const vals = [0.3, 0.5, 0.7, 1.0].map((p) => generalizedMean(e, p) ?? NaN);
+    for (let i = 1; i < vals.length; i++) {
+      expect(vals[i] ?? 0).toBeGreaterThan(vals[i - 1] ?? 0);
+    }
+  });
+  test("100점 희소성: 두 영역 최고 + 한 영역 보통이면 97 미만", () => {
+    expect(computeHybridScore(100, 100, 100, fullBaseline).score).toBe(100);
+    expect(computeHybridScore(100, 100, 80, fullBaseline).score).toBeLessThan(97);
+    expect(computeHybridScore(95, 95, 95, fullBaseline).score).toBeLessThan(100);
+  });
+  test("snapshot 재현: 동일 feature+기준선으로 동일 점수", () => {
+    const feats = {
+      cheekWidthRatio: 0.72, lowerFaceWidth: 1.45, jawSharpness: 0.5,
+      eyeOpenness: 0.3, redness: 2, skinUniformity: -6, glossDeviation: 0,
+      underEyeDiff: 5, eyeContour: 0.3, skinTexture: 0.3,
+      symmetryError: 0.035, rednessAreaRatio: 0.02, rednessIntensity: 3, blemishAreaRatio: 0.015,
+    };
+    const conf: Record<string, number> = {};
+    Object.keys(feats).forEach((k) => { conf[k] = 0.9; });
+    const history: HistoryRow[] = Array.from({ length: 14 }, (_, i) => ({
+      dateKey: `2026-12-${String(23 - i).padStart(2, "0")}`,
+      slot: "morning" as const, qualityOk: true, features: feats,
+    }));
+    const mk = () => buildFaceScoreResult({
+      visual: visualFromLegacy({
+        skinUniformity: -4, eyeVitality: 0.29, facialBalance: -0.03,
+        contour: 0.6, skinTexture: -0.25,
+        localVariation: -2.5, glossOptimal: -2,
+      }),
+      measured: measuredFromLegacy(feats, conf),
+      quality: { capture: 0.95, pose: 0.95, lighting: 0.95, retakeReasons: [] },
+      history, todayKey: "2026-12-24", slot: "morning",
+    });
+    const a = mk();
+    const b = mk();
+    expect(a.score).toBe(b.score);
+    expect(a.components).toEqual(b.components);
+    expect(a.weights.condition).toBeGreaterThan(0.2);
+  });
+  test("preference tie 제외 + 미적용", () => {
+    const model = trainPreferenceModel([
+      { choice: "tie", featuresA: { underEyeDiff: 2 }, featuresB: { underEyeDiff: 9 } },
+    ]);
+    expect(model.usablePairs).toBe(0);
+    expect(model.applied).toBe(false);
+  });
+});

@@ -1,0 +1,9 @@
+# Railway 배포 설정. 서비스에 /data 볼륨을 연결하고
+# standalone/.env.example의 환경 변수를 설정해야 한다.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "standalone/Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+restartPolicyType = "ON_FAILURE"

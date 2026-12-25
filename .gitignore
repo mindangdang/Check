@@ -1,0 +1,32 @@
+# 의존성 / 빌드 산출물
+node_modules/
+.bun-cache/
+dist/
+client/dist/
+server/dist/
+standalone/dist/
+*.tsbuildinfo*
+
+# 개인 데이터 / secret — 절대 커밋하지 않는다
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+!standalone/.env.example
+
+# Muse 플랫폼 내부 상태 (레포에 포함하지 않음)
+.harness/
+.space-build/
+.space-build-*/
+audits/
+icon.webp
+.xmds-icon
+space.json
+DATA-PLAN.md
+AGENTS.md
+
+.DS_Store
+*.tar.gz

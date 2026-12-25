@@ -1,0 +1,26 @@
+{
+  // 독립(GitHub 레포) 실행용 타입체크 설정.
+  // Muse 플랫폼에서는 @hatch/space-sdk가 설치돼 client/server tsconfig를
+  // 그대로 쓰지만, 독립 환경에는 SDK가 없으므로 빌드 시 alias와 동일하게
+  // standalone/shims/*로 타입을 연결한다 (standalone/build.ts 참조).
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM"],
+    "jsx": "react-jsx",
+    "types": ["bun-types", "react", "react-dom"],
+    "incremental": false,
+    "paths": {
+      "@hatch/space-sdk": ["./standalone/shims/space-sdk.ts"],
+      "@hatch/space-sdk/client": ["./standalone/shims/client.tsx"],
+      "@hatch/space-sdk/fields": ["./standalone/shims/fields.ts"]
+    }
+  },
+  "include": [
+    "client/src/**/*",
+    "server/src/**/*",
+    "standalone/**/*.ts",
+    "standalone/**/*.tsx",
+    "tests/**/*"
+  ],
+  "exclude": ["node_modules", "standalone/dist", "client/dist", "server/dist"]
+}

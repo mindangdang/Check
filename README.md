@@ -1,0 +1,60 @@
+# 외모체크
+
+얼굴 사진으로 느좋력 점수와 피부·헤어·스타일링 피드백을 보여주고, 날짜별
+기록을 저장해 개인 기준선과 비교하는 웹 서비스. 얼굴 분석은 기기 안에서
+실행되고 원본 사진은 기본적으로 서버에 전송되지 않는다. Vision 스타일링
+분석은 촬영 전 명시적 동의 시에만 ROI 이미지를 전송한다.
+
+## 독립 실행 (Muse 플랫폼 없이)
+
+기존 React/TypeScript 클라이언트와 서버 액션을 수정 없이 재사용하고,
+플랫폼 종속 부분만 `standalone/` 런타임으로 대체한다. 자세한 종속성
+감사·배포·데이터 이전 절차는 [docs/MIGRATION.md](docs/MIGRATION.md) 참조.
+
+```bash
+bun install
+cp .env.example .env   # 값 채우기 (로컬 개발은 AUTH_MODE=dev 가능)
+bun run build          # standalone/dist/ 에 클라이언트+서버 번들
+bun run start          # http://localhost:3000
+bun test               # 전체 테스트
+bun run typecheck      # 독립 환경 타입체크 (tsconfig.standalone.json)
+```
+
+이 레포는 프론트엔드·백엔드·공유 스코어링 엔진·테스트·문서를 모두 담은
+단일 레포다. 루트 `package.json`이 독립 실행용 manifest이며, CI
+(`.github/workflows/ci.yml`)가 push/PR마다 타입체크·테스트·빌드를 검증한다.
+개인 기록 DB(`*.db`)와 secret(`.env`)은 커밋하지 않는다. 레포 생성·push
+절차는 [docs/GITHUB-REPO.md](docs/GITHUB-REPO.md) 참조.
+
+로컬 개발 빠른 시작 (인증 없이, 개발 전용):
+
+```bash
+AUTH_MODE=dev bun run dev
+```
+
+## 배포
+
+- 권장 초기 구성: Railway 단일 서비스(Dockerfile `standalone/Dockerfile`)
+  + `/data` 볼륨 + Supabase Auth + Vision API 키. HTTPS는 플랫폼 TLS가
+  제공하며, 카메라(`getUserMedia`)와 MediaPipe 모델 자산은 same-origin
+  에서 동작한다.
+- 프론트엔드만 Vercel에 분리할 수도 있으나, 카메라·모델·API same-origin
+  구성이 단순하고 안정적이라 초기에는 단일 서비스를 권장한다.
+
+## 구조
+
+```
+client/        React 클라이언트 (카메라, 얼굴 분석, 결과, 실험 대시보드)
+server/        서버 액션 + 공유 스코어링 엔진(server/src/shared)
+drizzle/       DB schema migration
+tests/         자동화 테스트 (bun test)
+standalone/    독립 런타임: HTTP API, 인증, 사용자별 DB, Vision, 빌드
+docs/          알고리즘·카메라·마이그레이션 문서
+.github/       CI 워크플로 (타입체크·테스트·빌드)
+```
+
+## 데이터
+
+사용자별 SQLite 파일(`DATA_DIR/users/<sha256(userId)>.db`)에 기록·기준선·
+실험 데이터가 분리 저장된다. 백업은 `bun run backup`, 소스 내보내기는
+`bun run export-source` (DB·secret 제외).

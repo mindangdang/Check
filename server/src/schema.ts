@@ -1,0 +1,148 @@
+// Drizzle schema for 외모체크 (neujoh-3.0.0 hybrid).
+//
+// checks: 하루 대표 기록 1개 (date_key UNIQUE). 원본 사진·전체 랜드마크는
+// 저장하지 않고, 점수 재현에 필요한 최소 파생값(MeasurementSnapshot JSON)만
+// 저장한다. 과거 기록은 당시 알고리즘 결과로 보존되며, snapshot이 없는
+// 레거시 행은 legacy 상태로 취급한다 (누락값 임의 생성 금지).
+// anchor_baseline: 초기 30일 창으로 형성된 장기 기준선 snapshot (단일 행).
+// settings: 알림 설정 단일 행.
+
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const checks = sqliteTable("checks", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dateKey: text("date_key").notNull().unique(),
+  slot: text("slot", { enum: ["morning", "evening"] }).notNull(),
+  status: text("status", { enum: ["valid", "provisional"] }).notNull(),
+  score: integer("score").notNull(),
+  visualScore: real("visual_score").notNull(),
+  conditionScore: real("condition_score"),
+  confidence: real("confidence").notNull(),
+  categories: text("categories").notNull(),
+  contributions: text("contributions"),
+  baselineDays: integer("baseline_days").notNull(),
+  highlights: text("highlights").notNull(),
+  improvementPoints: text("improvement_points").notNull(),
+  visualIndicators: text("visual_indicators").notNull(),
+  features: text("features").notNull(),
+  qualityOk: integer("quality_ok", { mode: "boolean" }).notNull(),
+  algorithmVersion: text("algorithm_version").notNull(),
+  featureSchemaVersion: text("feature_schema_version")
+    .notNull()
+    .default("legacy-1.0.0"),
+  calibrationVersion: text("calibration_version")
+    .notNull()
+    .default("legacy-1.0.0"),
+  capturedAt: integer("captured_at"),
+  timezone: text("timezone"),
+  snapshot: text("snapshot"),
+  measurementId: text("measurement_id"),
+  payloadHash: text("payload_hash"),
+  modelVersion: text("model_version"),
+  configVersion: text("config_version"),
+  revision: integer("revision").notNull().default(1),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const anchorBaseline = sqliteTable("anchor_baseline", {
+  id: integer("id").primaryKey(),
+  snapshot: text("snapshot").notNull(),
+  formedAt: integer("formed_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** 기준선 전역 revision (optimistic concurrency). 모든 기록 변경이
+ * 같은 batch에서 이 값을 증가시켜 읽기-계산-쓰기 경쟁을 감지한다. */
+export const baselineState = sqliteTable("baseline_state", {
+  id: integer("id").primaryKey(),
+  revision: integer("revision").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** Pairwise preference: 동의 기반 파생 feature 쌍 + 선택만 저장.
+ * 사진·랜드마크·임베딩은 저장하지 않는다. */
+export const preferencePairs = sqliteTable("preference_pairs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  choice: text("choice", { enum: ["a", "b", "tie"] }).notNull(),
+  featuresA: text("features_a").notNull(),
+  featuresB: text("features_b").notNull(),
+  algorithmVersion: text("algorithm_version").notNull(),
+  featureSchemaVersion: text("feature_schema_version").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** Developer Evaluation 실험 측정. 일일 대표 기록(checks)·기준선과
+ * 완전히 분리되며, 어떤 기준선 계산도 이 테이블을 읽지 않는다.
+ * snapshot JSON에 파생 feature·기준선 snapshot·점수를 보존한다. */
+export const experimentMeasurements = sqliteTable("experiment_measurements", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sessionId: text("session_id").notNull(),
+  experimentType: text("experiment_type", {
+    enum: [
+      "same_image_repeat",
+      "same_environment_repeat",
+      "lighting_variation",
+      "distance_variation",
+      "pose_variation",
+      "expression_variation",
+      "cross_date_comparison",
+      "pairwise_preference",
+    ],
+  }).notNull(),
+  measurementId: text("measurement_id").notNull().unique(),
+  payloadHash: text("payload_hash").notNull(),
+  capturedAt: integer("captured_at").notNull(),
+  dateKey: text("date_key").notNull(),
+  status: text("status", { enum: ["valid", "provisional", "retake"] }).notNull(),
+  score: integer("score"),
+  legacyScore: integer("legacy_score"),
+  snapshot: text("snapshot").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** Pairwise preference 실험 선택 (측정 2건 참조). */
+export const experimentPairs = sqliteTable("experiment_pairs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  sessionId: text("session_id").notNull(),
+  measurementIdA: text("measurement_id_a").notNull(),
+  measurementIdB: text("measurement_id_b").notNull(),
+  choice: text("choice", { enum: ["a", "b", "tie"] }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/** 실험용 파라미터 configuration (프로덕션 기본값과 분리). */
+export const experimentConfigs = sqliteTable("experiment_configs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull().unique(),
+  params: text("params").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const settings = sqliteTable("settings", {
+  id: integer("id").primaryKey(),
+  alarmEnabled: integer("alarm_enabled", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  alarmSlot: text("alarm_slot", { enum: ["morning", "day", "night"] })
+    .notNull()
+    .default("morning"),
+});

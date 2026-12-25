@@ -1,0 +1,2925 @@
+// Actions for 외모체크 (neujoh-4.0.0 V3).
+//
+// 원자성: saveCheck의 checks upsert + anchor 형성 + baseline revision
+// 증가는 baseline revision guard가 걸린 단일 db.batch로 실행된다.
+// guard가 맞지 않으면 어떤 문장도 적용되지 않고 충돌 오류를 반환한다.
+// Idempotency: measurementId + payload hash. 같은 key·같은 payload는
+// 기존 기록을 반환하고, 같은 key·다른 payload는 충돌 오류다.
+//
+// 얼굴 분석은 클라이언트에서 수행되고 원본 사진·전체 랜드마크는 서버에
+// 오지 않는다. 서버는 제출된 파생 feature를 검증하고, 공유 스코어링
+// 모듈로 기준선·점수를 재계산한 canonical result만 저장한다.
+// 재계산은 수학적 정합성 검증이며 feature 자체의 진위를 보장하지 않는다.
+//
+// 실험 데이터(experiment_*)는 checks·기준선과 완전히 분리된다. 실험
+// 저장 경로는 checks/anchor/baseline revision을 건드리지 않고, 기준선
+// 계산 경로는 실험 테이블을 읽지 않는다.
+//
+// 접근 제어: 모든 액션은 verified owner(ctx.viewer.isOwner)만 허용하는
+// fail-closed다 (개인 얼굴 파생 데이터). 쓰기 액션은 viewer 없는 호출과
+// non-owner를 FORBIDDEN으로 거부하고, 초기 로드 읽기(listChecks·
+// getPreferenceModel)는 데이터 없이 forbidden 상태만 반환한다. 플랫폼
+// DB 격리의 실측 검증 전까지 공개 배포는 BLOCKED다.
+
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { and, asc, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import * as schema from "./schema";
+import {
+  ALGORITHM_VERSION,
+  CALIBRATION_VERSION,
+  CONFIG,
+  CONFIG_VERSION,
+  FEATURE_DEFS,
+  FEATURE_KEYS,
+  FEATURE_SCHEMA_VERSION,
+  MODEL_VERSION,
+  SUPPORTED_ALGORITHM_VERSIONS,
+  VISUAL_RANGES,
+  addDays,
+  buildFaceScoreResult,
+  computeLocalCategories,
+  configHash,
+  extractBaseline,
+  isNum,
+  isValidDateKey,
+  isValidFeatureValue,
+  normalizeFeatureValues,
+  resolveScoringParams,
+  trainPreferenceModel,
+  type BaselineSnapshot,
+  type HistoryRow,
+  type MeasuredFeature,
+  type NeujohCategoryKey,
+  type PreferencePair,
+  type ScoringParams,
+  type VisualKey,
+} from "./shared/scoring";
+import {
+  RUBRIC_SUB_CRITERIA,
+  RUBRIC_VERSION,
+  VISION_MODEL_VERSION,
+  VISION_PROMPT_VERSION,
+  combineVisionScore,
+  type VisionRubric,
+} from "./shared/vision";
+import {
+  CAPTURE_CONFIG_VERSION,
+  baselineEligibleFeatures,
+  evaluateCaptureGate,
+  type CaptureConditions,
+} from "./shared/capture";
+import { ADVISOR_VERSION } from "./shared/advisor";
+import {
+  EXPERIMENT_TYPES,
+  analyzeExperiments,
+  measurementsToCsv,
+  type ExperimentMeasurement,
+  type ExperimentPair,
+  type ExperimentType,
+} from "./shared/evaluation";
+
+const categoryScores = z.object({
+  puffiness: z.number().min(0).max(100).nullable(),
+  skin: z.number().min(0).max(100).nullable(),
+  fatigue: z.number().min(0).max(100).nullable(),
+});
+const contributionsSchema = z.object({
+  puffiness: z.number().min(0).max(1),
+  skin: z.number().min(0).max(1),
+  fatigue: z.number().min(0).max(1),
+});
+const qualitySummarySchema = z.object({
+  captureQuality: z.number(),
+  poseQuality: z.number(),
+  lightingQuality: z.number(),
+  featureCoverage: z.number(),
+  effectiveCoverage: z.number(),
+  overallQuality: z.number(),
+  baselineReliability: z.number(),
+});
+const componentsSchema = z
+  .object({
+    geometry: z.number().nullable(),
+    appearance: z.number().nullable(),
+    condition: z.number().nullable(),
+  })
+  .nullable();
+const weightsSchema = z
+  .object({
+    geometry: z.number(),
+    appearance: z.number(),
+    condition: z.number(),
+  })
+  .nullable();
+
+const checkRecord = z.object({
+  id: z.number(),
+  dateKey: z.string(),
+  slot: z.enum(["morning", "evening"]),
+  status: z.enum(["valid", "provisional"]),
+  score: z.number(),
+  visualScore: z.number(),
+  conditionScore: z.number().nullable(),
+  confidence: z.number(),
+  categories: categoryScores,
+  contributions: contributionsSchema.nullable(),
+  baselineDays: z.number(),
+  highlights: z.array(z.string()),
+  improvementPoints: z.array(z.string()),
+  visualIndicators: z.record(z.string(), z.number().nullable()),
+  features: z.record(z.string(), z.number()),
+  qualityOk: z.boolean(),
+  algorithmVersion: z.string(),
+  featureSchemaVersion: z.string(),
+  calibrationVersion: z.string(),
+  capturedAt: z.number().nullable(),
+  timezone: z.string().nullable(),
+  revision: z.number(),
+  corrupt: z.boolean(),
+  alpha: z.number().nullable(),
+  components: componentsSchema,
+  weights: weightsSchema,
+  legacyScore: z.number().nullable(),
+  measurementId: z.string().nullable(),
+  modelVersion: z.string().nullable(),
+  configVersion: z.string().nullable(),
+  qualitySummary: qualitySummarySchema.nullable(),
+  /** V3: basic(로컬 H·S) / enhanced(Vision 포함) / legacy(구 알고리즘 기록) */
+  scoreKind: z.enum(["basic", "enhanced", "legacy"]),
+  localScore: z.number().nullable(),
+  enhancedScore: z.number().nullable(),
+  categoryScores: z
+    .object({
+      harmony: z.number().nullable(),
+      skin: z.number().nullable(),
+      hairFraming: z.number().nullable(),
+      colorStyling: z.number().nullable(),
+      vibe: z.number().nullable(),
+    })
+    .nullable(),
+  skinSubScores: z
+    .object({
+      uniformity: z.number().nullable(),
+      redness: z.number().nullable(),
+      blemish: z.number().nullable(),
+      texture: z.number().nullable(),
+      shine: z.number().nullable(),
+      coverage: z.number(),
+    })
+    .nullable(),
+  visionStatus: z.enum([
+    "skipped", "pending", "running", "ready", "partial", "failed", "cancelled", "none",
+  ]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+type CheckRecordOut = z.infer<typeof checkRecord>;
+/** 촬영 조건 파생값 (사진·랜드마크 아님). snapshot provenance와
+ * 촬영 조건 검증 분석용이며 점수 재계산 입력은 아니다. */
+const captureConditionsSchema = z
+  .object({
+    faceCount: z.number().int().min(0).max(10),
+    rollDeg: z.number().finite().min(-180).max(180),
+    yawDeg: z.number().finite().min(-180).max(180),
+    pitchDeg: z.number().finite().min(-180).max(180),
+    faceWidthRatio: z.number().finite().min(0).max(2),
+    faceWidthPx: z.number().finite().min(0).max(10000),
+    clipped: z.boolean(),
+    meanFaceL: z.number().finite().min(0).max(100),
+    overFrac: z.number().finite().min(0).max(1),
+    shadowDiff: z.number().finite().min(0).max(100),
+    blurRatio: z.number().finite().min(0).max(2),
+    occlusion: z.number().finite().min(0).max(1),
+    earMean: z.number().finite().min(0).max(1),
+    mouthOpen: z.number().finite().min(0).max(2),
+    hasColorRoi: z.boolean(),
+  })
+  .strict();
+type CheckRow = typeof schema.checks.$inferSelect;
+
+const settingsShape = z
+  .object({
+    alarmEnabled: z.boolean(),
+    alarmSlot: z.enum(["morning", "day", "night"]),
+  })
+  .strict();
+/** 스타일링 어드바이저 구조화 출력 (shared/advisor.ts AppearanceAdvice와 동일 계약) */
+const appearanceAdviceSchema = z.object({
+  summary: z.string().max(500),
+  context: z.object({
+    makeupDetected: z.boolean().nullable(),
+    hairVisible: z.boolean(),
+    outfitVisible: z.boolean(),
+    referenceAvailable: z.boolean(),
+  }),
+  observations: z
+    .array(
+      z.object({
+        region: z.string().max(40),
+        observation: z.string().max(400),
+        baselineDifference: z.string().max(400).nullable(),
+        visualEffect: z.string().max(400),
+        evidence: z.array(z.string().max(200)).max(5),
+        confidence: z.number().min(0).max(1),
+      }),
+    )
+    .max(12),
+  recommendations: z
+    .array(
+      z.object({
+        category: z.enum(["lip", "hair", "makeup", "outfit", "grooming"]),
+        title: z.string().max(120),
+        targetRegion: z.string().max(60),
+        reason: z.string().max(500),
+        instructions: z.array(z.string().max(300)).min(1).max(5),
+        expectedVisualEffect: z.string().max(400),
+        estimatedTimeSeconds: z.number().min(5).max(1800).nullable(),
+        confidence: z.number().min(0).max(1),
+        priority: z.number().min(0).max(1),
+        colorSwatches: z
+          .array(
+            z.object({
+              name: z.string().max(40),
+              hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+            }),
+          )
+          .max(4)
+          .optional(),
+      }),
+    )
+    .max(8),
+  limitations: z.array(z.string().max(300)).max(6),
+});
+
+const anchorInfo = z
+  .object({
+    days: z.number(),
+    windowStart: z.string(),
+    windowEnd: z.string(),
+  })
+  .nullable();
+
+function isOwner(ctx: Ctx): boolean {
+  const viewer = ctx.viewer;
+  return viewer !== undefined && viewer !== null && viewer.isOwner === true;
+}
+
+function requireOwner(ctx: Ctx): void {
+  // Fail closed: verified owner만 허용한다. SDK 계약상 소유자 페이지
+  // 호출과 소유자의 Muse(delegate)는 isOwner=true인 viewer를 받고,
+  // viewer 없는 호출(Space가 시작한 task, helper 작업)과 non-owner
+  // viewer는 거부한다. 클라이언트가 보내는 owner 여부나 user ID는
+  // 권한 근거로 사용하지 않는다. 감사·helper 환경처럼 owner viewer가
+  // 없는 호출은 FORBIDDEN이 정상이며, 플랫폼 격리의 실측 검증 전까지
+  // 공개 배포는 BLOCKED다 (docs/BACKEND-INTEGRITY.md).
+  if (!isOwner(ctx)) {
+    throw new Error("FORBIDDEN: 이 기록은 소유자만 접근할 수 있어요.");
+  }
+}
+function fail(code: string, message: string): never {
+  throw new Error(`${code}: ${message}`);
+}
+
+interface ParsedRow {
+  record: CheckRecordOut;
+  history: HistoryRow;
+  overallQuality: number;
+}
+
+function parseJsonField<T>(raw: string | null, fallback: T): { value: T; ok: boolean } {
+  if (raw == null) return { value: fallback, ok: true };
+  try {
+    return { value: JSON.parse(raw) as T, ok: true };
+  } catch {
+    return { value: fallback, ok: false };
+  }
+}
+
+function parseRow(row: CheckRow): ParsedRow {
+  const cats = parseJsonField<Record<string, number | null>>(row.categories, {});
+  const contrib = parseJsonField<Record<string, number> | null>(row.contributions, null);
+  const highlights = parseJsonField<string[]>(row.highlights, []);
+  const improvements = parseJsonField<string[]>(row.improvementPoints, []);
+  const visualInd = parseJsonField<Record<string, number | null>>(row.visualIndicators, {});
+  const feats = parseJsonField<Record<string, unknown>>(row.features, {});
+  const snapshot = parseJsonField<Record<string, unknown> | null>(row.snapshot, null);
+  const corrupt =
+    !cats.ok || !contrib.ok || !highlights.ok || !improvements.ok ||
+    !visualInd.ok || !feats.ok || !snapshot.ok ||
+    typeof feats.value !== "object" || feats.value === null || Array.isArray(feats.value);
+  if (corrupt) {
+    // 손상 기록은 조용히 정상화하지 않는다: 기준선 제외 + 구조화 로그
+    console.error(
+      JSON.stringify({ event: "corrupt_check_row", id: row.id, dateKey: row.dateKey }),
+    );
+  }
+  const featureValues = normalizeFeatureValues(
+    corrupt ? {} : (feats.value as Record<string, unknown>),
+  );
+  const featuresOut: Record<string, number> = {};
+  for (const [k, v] of Object.entries(featureValues)) {
+    if (isNum(v)) featuresOut[k] = v;
+  }
+  const snap = snapshot.value;
+  const qs =
+    snap && typeof snap === "object" && snap.qualitySummary &&
+    typeof snap.qualitySummary === "object"
+      ? (snap.qualitySummary as Record<string, unknown>)
+      : null;
+  const qualitySummary =
+    qs &&
+    ["captureQuality", "poseQuality", "lightingQuality", "featureCoverage",
+     "overallQuality", "baselineReliability"].every((k) => isNum(qs[k]))
+      ? {
+          captureQuality: qs.captureQuality as number,
+          poseQuality: qs.poseQuality as number,
+          lightingQuality: qs.lightingQuality as number,
+          featureCoverage: qs.featureCoverage as number,
+          effectiveCoverage: isNum(qs.effectiveCoverage)
+            ? qs.effectiveCoverage
+            : (qs.featureCoverage as number),
+          overallQuality: qs.overallQuality as number,
+          baselineReliability: qs.baselineReliability as number,
+        }
+      : null;
+  const scoringSnap =
+    snap && typeof snap.scoringSnapshot === "object" && snap.scoringSnapshot
+      ? (snap.scoringSnapshot as Record<string, unknown>)
+      : null;
+  const numOrNull = (v: unknown) => (isNum(v) ? v : null);
+  const components = scoringSnap
+    ? {
+        geometry: numOrNull(scoringSnap.geometry),
+        appearance: numOrNull(scoringSnap.appearance),
+        condition: numOrNull(scoringSnap.condition),
+      }
+    : null;
+  const weightsRaw =
+    scoringSnap && typeof scoringSnap.weights === "object" && scoringSnap.weights
+      ? (scoringSnap.weights as Record<string, unknown>)
+      : null;
+  const weights =
+    weightsRaw &&
+    ["geometry", "appearance", "condition"].every((k) => isNum(weightsRaw[k]))
+      ? {
+          geometry: weightsRaw.geometry as number,
+          appearance: weightsRaw.appearance as number,
+          condition: weightsRaw.condition as number,
+        }
+      : null;
+  const reliabilityRaw =
+    snap && typeof snap.featureReliability === "object" && snap.featureReliability
+      ? (snap.featureReliability as Record<string, unknown>)
+      : {};
+  const featureReliability: Record<string, number> = {};
+  for (const [k, v] of Object.entries(reliabilityRaw)) {
+    if (FEATURE_DEFS[k] && isNum(v)) featureReliability[k] = v;
+  }
+  const v3 =
+    snap && typeof snap.v3 === "object" && snap.v3
+      ? (snap.v3 as Record<string, unknown>)
+      : null;
+  const numField = (obj: Record<string, unknown> | null, k: string) =>
+    obj && isNum(obj[k]) ? (obj[k] as number) : null;
+  const catScoresRaw =
+    v3 && typeof v3.categoryScores === "object" && v3.categoryScores
+      ? (v3.categoryScores as Record<string, unknown>)
+      : null;
+  const skinSubRaw =
+    v3 && typeof v3.skinSubScores === "object" && v3.skinSubScores
+      ? (v3.skinSubScores as Record<string, unknown>)
+      : null;
+  const visionStatusRaw = v3 && typeof v3.visionAnalysisStatus === "string"
+    ? v3.visionAnalysisStatus
+    : "none";
+  const cat = (k: string) => {
+    const v = cats.value?.[k];
+    return isNum(v) && v >= 0 && v <= 100 ? v : null;
+  };
+  const record: CheckRecordOut = {
+    id: row.id,
+    dateKey: row.dateKey,
+    slot: row.slot,
+    status: row.status,
+    score: row.score,
+    visualScore: row.visualScore,
+    conditionScore: row.conditionScore,
+    confidence: row.confidence,
+    categories: { puffiness: cat("puffiness"), skin: cat("skin"), fatigue: cat("fatigue") },
+    contributions:
+      contrib.value &&
+      ["puffiness", "skin", "fatigue"].every((k) => isNum(contrib.value?.[k]))
+        ? {
+            puffiness: contrib.value.puffiness ?? 0,
+            skin: contrib.value.skin ?? 0,
+            fatigue: contrib.value.fatigue ?? 0,
+          }
+        : null,
+    baselineDays: row.baselineDays,
+    highlights: Array.isArray(highlights.value)
+      ? highlights.value.filter((s): s is string => typeof s === "string").slice(0, 6)
+      : [],
+    improvementPoints: Array.isArray(improvements.value)
+      ? improvements.value.filter((s): s is string => typeof s === "string").slice(0, 6)
+      : [],
+    visualIndicators:
+      visualInd.value && typeof visualInd.value === "object" ? visualInd.value : {},
+    features: featuresOut,
+    qualityOk: row.qualityOk,
+    algorithmVersion: row.algorithmVersion,
+    featureSchemaVersion: row.featureSchemaVersion,
+    calibrationVersion: row.calibrationVersion,
+    capturedAt: row.capturedAt,
+    timezone: row.timezone,
+    revision: row.revision,
+    corrupt,
+    alpha: snap && isNum(snap.alpha) ? snap.alpha : null,
+    components,
+    weights,
+    legacyScore: scoringSnap ? numOrNull(scoringSnap.legacyScore) : null,
+    measurementId: row.measurementId,
+    modelVersion: row.modelVersion,
+    configVersion: row.configVersion,
+    qualitySummary,
+    scoreKind: !v3
+      ? "legacy"
+      : v3.scoreKind === "enhanced"
+        ? "enhanced"
+        : "basic",
+    localScore: numField(v3, "localScore"),
+    enhancedScore: numField(v3, "enhancedScore"),
+    categoryScores: catScoresRaw
+      ? {
+          harmony: numField(catScoresRaw, "harmony"),
+          skin: numField(catScoresRaw, "skin"),
+          hairFraming: numField(catScoresRaw, "hairFraming"),
+          colorStyling: numField(catScoresRaw, "colorStyling"),
+          vibe: numField(catScoresRaw, "vibe"),
+        }
+      : null,
+    skinSubScores: skinSubRaw
+      ? {
+          uniformity: numField(skinSubRaw, "uniformity"),
+          redness: numField(skinSubRaw, "redness"),
+          blemish: numField(skinSubRaw, "blemish"),
+          texture: numField(skinSubRaw, "texture"),
+          shine: numField(skinSubRaw, "shine"),
+          coverage: numField(skinSubRaw, "coverage") ?? 0,
+        }
+      : null,
+    visionStatus: (
+      ["skipped", "pending", "running", "ready", "partial", "failed", "cancelled"].includes(
+        visionStatusRaw,
+      )
+        ? visionStatusRaw
+        : "none"
+    ) as CheckRecordOut["visionStatus"],
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+  return {
+    record,
+    overallQuality: qualitySummary?.overallQuality ?? row.confidence,
+    history: {
+      dateKey: row.dateKey,
+      slot: row.slot,
+      qualityOk: row.qualityOk && !corrupt,
+      features: featureValues,
+      featureReliability,
+      featureSchemaVersion: row.featureSchemaVersion,
+      corrupt,
+    },
+  };
+}
+
+interface PersistedAnchor {
+  stats: BaselineSnapshot["anchor"];
+  days: number;
+  window: { start: string; end: string };
+}
+
+async function loadAnchor(ctx: Ctx): Promise<PersistedAnchor | null> {
+  const db = ctx.db<typeof schema>();
+  const [row] = await db
+    .select()
+    .from(schema.anchorBaseline)
+    .where(eq(schema.anchorBaseline.id, 1));
+  if (!row) return null;
+  const parsed = parseJsonField<PersistedAnchor | null>(row.snapshot, null);
+  if (!parsed.ok || !parsed.value || !parsed.value.window) {
+    console.error(JSON.stringify({ event: "corrupt_anchor_row" }));
+    return null;
+  }
+  return parsed.value;
+}
+
+/** 기준선 계산용 이력: 최근 60일 + 초기 40건(anchor 창 판정) */
+async function loadBaselineHistory(
+  ctx: Ctx,
+  todayKey: string,
+): Promise<HistoryRow[]> {
+  const db = ctx.db<typeof schema>();
+  const recent = await db
+    .select()
+    .from(schema.checks)
+    .where(lt(schema.checks.dateKey, todayKey))
+    .orderBy(desc(schema.checks.dateKey))
+    .limit(60);
+  const earliest = await db
+    .select()
+    .from(schema.checks)
+    .orderBy(asc(schema.checks.dateKey))
+    .limit(40);
+  const byDate = new Map<string, CheckRow>();
+  for (const r of [...earliest, ...recent]) byDate.set(r.dateKey, r);
+  return [...byDate.values()].map((r) => parseRow(r).history);
+}
+
+function stableStringify(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  return `{${entries
+    .map(([k, val]) => `${JSON.stringify(k)}:${stableStringify(val)}`)
+    .join(",")}}`;
+}
+async function payloadHashOf(payload: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(stableStringify(payload));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+async function ensureBaselineState(ctx: Ctx): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.baselineState)
+    .values({ id: 1, revision: 0, updatedAt: new Date() })
+    .onConflictDoNothing();
+  const [row] = await db
+    .select()
+    .from(schema.baselineState)
+    .where(eq(schema.baselineState.id, 1));
+  return row?.revision ?? 0;
+}
+function bumpRevisionStatement(ctx: Ctx, expected: number | null) {
+  const db = ctx.db<typeof schema>();
+  return expected == null
+    ? db
+        .update(schema.baselineState)
+        .set({
+          revision: sql`${schema.baselineState.revision} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.baselineState.id, 1))
+    : db
+        .update(schema.baselineState)
+        .set({
+          revision: sql`${schema.baselineState.revision} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.baselineState.id, 1),
+            eq(schema.baselineState.revision, expected),
+          ),
+        );
+}
+
+const measuredFeatureSchema = z
+  .object({
+  value: z.number().finite().nullable(),
+  reliability: z.number().min(0).max(1),
+  valid: z.boolean(),
+    reasons: z.array(z.string().max(120)).max(5),
+  })
+  .strict();
+
+
+/* ---------- Developer Evaluation (실험 데이터 격리) ----------
+ * 실험 측정은 experiment_measurements에만 저장된다. 이 경로는 checks,
+ * anchor_baseline, baseline_state를 쓰지 않으며, 기준선은 일일 기록에서
+ * 읽기 전용으로 계산해 snapshot으로만 보존한다. */
+const experimentTypeSchema = z.enum(EXPERIMENT_TYPES);
+const sessionIdSchema = z
+  .string()
+  .min(8)
+  .max(80)
+  .regex(/^[A-Za-z0-9_-]+$/, "sessionId 형식이 올바르지 않아요.");
+const experimentMeasurementInput = z
+  .object({
+    measurementId: z.string().min(8).max(80),
+    capturedAt: z.number().int().positive(),
+    dateKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    slot: z.enum(["morning", "evening"]),
+    timezone: z.string().min(1).max(60),
+    conditionLabel: z.string().max(80).nullable().optional(),
+    conditionValue: z.number().finite().nullable().optional(),
+    algorithmVersion: z.string().min(1).max(40),
+    featureSchemaVersion: z.string().min(1).max(40),
+    calibrationVersion: z.string().min(1).max(40),
+    modelVersion: z.string().min(1).max(80).optional(),
+    configVersion: z.string().min(1).max(40).optional(),
+    measured: z.record(z.string().max(40), measuredFeatureSchema),
+    visual: z.record(z.string().max(40), measuredFeatureSchema),
+    quality: z
+      .object({
+        capture: z.number().min(0).max(1),
+        pose: z.number().min(0).max(1),
+        lighting: z.number().min(0).max(1),
+        retakeReasons: z.array(z.string().max(200)).max(10),
+      })
+      .strict(),
+    latencyMs: z.number().finite().min(0).max(120000).nullable().optional(),
+    memoryBytes: z.number().int().min(0).max(17179869184).nullable().optional(),
+    pose: z
+      .object({
+        roll: z.number().finite().min(-180).max(180),
+        yaw: z.number().finite().min(-180).max(180),
+        pitch: z.number().finite().min(-180).max(180),
+      })
+      .strict()
+      .nullable()
+      .optional(),
+    faceWidthRatio: z.number().finite().min(0).max(2).nullable().optional(),
+    shadowDiff: z.number().finite().min(0).max(100).nullable().optional(),
+    captureConditions: captureConditionsSchema.nullable().optional(),
+  })
+  .strict();
+type ExperimentMeasurementInput = z.infer<typeof experimentMeasurementInput>;
+
+const baselineStatSchema = z.object({
+  median: z.number(),
+  sigma: z.number(),
+  mad: z.number(),
+  n: z.number(),
+});
+const baselineSnapshotSchema = z
+  .object({
+    adaptive: z.record(z.string(), baselineStatSchema),
+    anchor: z.record(z.string(), baselineStatSchema).nullable(),
+    effectiveDays: z.number(),
+    anchorDays: z.number(),
+    slotSplit: z.boolean(),
+    reliability: z.number(),
+    anchorWindow: z
+      .object({ start: z.string(), end: z.string() })
+      .nullable(),
+  })
+  .nullable();
+const experimentMeasurementSchema = z.object({
+  id: z.number(),
+  sessionId: z.string(),
+  experimentType: experimentTypeSchema,
+  measurementId: z.string(),
+  capturedAt: z.number(),
+  dateKey: z.string(),
+  slot: z.enum(["morning", "evening"]),
+  conditionLabel: z.string().nullable(),
+  conditionValue: z.number().nullable(),
+  status: z.enum(["valid", "provisional", "retake"]),
+  score: z.number().nullable(),
+  legacyScore: z.number().nullable(),
+  components: z.object({
+    geometry: z.number().nullable(),
+    appearance: z.number().nullable(),
+    condition: z.number().nullable(),
+  }),
+  categories: categoryScores,
+  features: z.record(z.string(), z.number().nullable()),
+  featureReliability: z.record(z.string(), z.number()),
+  visualRaw: z.record(z.string(), z.number().nullable()),
+  visualReliability: z.record(z.string(), z.number()),
+  quality: z.object({
+    capture: z.number(),
+    pose: z.number(),
+    lighting: z.number(),
+    retakeReasons: z.array(z.string()),
+  }),
+  qualitySummary: qualitySummarySchema.nullable(),
+  baselineSnapshot: baselineSnapshotSchema,
+  pose: z
+    .object({ roll: z.number(), yaw: z.number(), pitch: z.number() })
+    .nullable(),
+  faceWidthRatio: z.number().nullable(),
+  shadowDiff: z.number().nullable(),
+  captureConditions: captureConditionsSchema.nullable().optional(),
+  latencyMs: z.number().nullable(),
+  memoryBytes: z.number().nullable(),
+  algorithmVersion: z.string(),
+  featureSchemaVersion: z.string(),
+  calibrationVersion: z.string(),
+  modelVersion: z.string(),
+  configVersion: z.string(),
+  configHash: z.string(),
+  createdAt: z.string(),
+});
+type ExperimentMeasurementOut = z.infer<typeof experimentMeasurementSchema>;
+const experimentPairSchema = z.object({
+  id: z.number(),
+  sessionId: z.string(),
+  measurementIdA: z.string(),
+  measurementIdB: z.string(),
+  choice: z.enum(["a", "b", "tie"]),
+  createdAt: z.string(),
+});
+
+const weightTriple = z
+  .object({
+    geometry: z.number().finite().min(0).max(2).optional(),
+    appearance: z.number().finite().min(0).max(2).optional(),
+    condition: z.number().finite().min(0).max(2).optional(),
+  })
+  .strict();
+const conditionWeightTriple = z
+  .object({
+    puffiness: z.number().finite().min(0).max(2).optional(),
+    skin: z.number().finite().min(0).max(2).optional(),
+    fatigue: z.number().finite().min(0).max(2).optional(),
+  })
+  .strict();
+const scoringParamsSchema = z
+  .object({
+    featureWeightMultipliers: z
+      .record(z.string().max(40), z.number().finite().min(0).max(5))
+      .optional(),
+    componentWeights: weightTriple.optional(),
+    conditionWeights: conditionWeightTriple.optional(),
+    fusionParameter: z.number().finite().min(0.05).max(2).optional(),
+    noiseFloorScale: z.number().finite().min(0.1).max(10).optional(),
+    mappingSlope: z.number().finite().min(0.05).max(3).optional(),
+    mappingCenter: z.number().finite().min(-2).max(3).optional(),
+    visualExponent: z.number().finite().min(0.05).max(1.5).optional(),
+    visualCenterShift: z.number().finite().min(-2).max(2).optional(),
+    visualSigmaScale: z.number().finite().min(0.2).max(5).optional(),
+    optimalToleranceScale: z.number().finite().min(0.2).max(5).optional(),
+    adaptiveWeight: z.number().finite().min(0).max(1).optional(),
+    coverageThreshold: z.number().finite().min(0).max(1).optional(),
+    effectiveCoverageThreshold: z.number().finite().min(0).max(1).optional(),
+    bonusEnabled: z.boolean().optional(),
+    bonusMax: z.number().finite().min(0).max(10).optional(),
+  })
+  .strict();
+
+function validateExperimentInput(args: ExperimentMeasurementInput): void {
+  if (!isValidDateKey(args.dateKey)) fail("INVALID_DATE", "유효하지 않은 날짜예요.");
+  if (!(SUPPORTED_ALGORITHM_VERSIONS as readonly string[]).includes(args.algorithmVersion))
+    fail("UNSUPPORTED_ALGORITHM_VERSION", "지원하지 않는 알고리즘 버전이에요.");
+  if (args.featureSchemaVersion !== FEATURE_SCHEMA_VERSION)
+    fail("UNSUPPORTED_FEATURE_SCHEMA", "지원하지 않는 feature 스키마 버전이에요.");
+  if (args.calibrationVersion !== CALIBRATION_VERSION)
+    fail("UNSUPPORTED_CALIBRATION_VERSION", "지원하지 않는 calibration 버전이에요.");
+  if (args.modelVersion != null && args.modelVersion !== MODEL_VERSION)
+    fail("UNSUPPORTED_MODEL_VERSION", "지원하지 않는 모델 버전이에요.");
+  if (args.configVersion != null && args.configVersion !== CONFIG_VERSION)
+    fail("UNSUPPORTED_CONFIG_VERSION", "지원하지 않는 설정 버전이에요.");
+  const now = Date.now();
+  // 서로 다른 날짜 사진 비교를 위해 과거 촬영 시각을 허용한다.
+  if (args.capturedAt > now + 24 * 3600_000 || args.capturedAt < Date.UTC(2000, 0, 1))
+    fail("CAPTURED_AT_OUT_OF_RANGE", "촬영 시각이 허용 범위를 벗어났어요.");
+  let tzDate: string;
+  try {
+    tzDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: args.timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date(args.capturedAt));
+  } catch {
+    fail("INVALID_TIMEZONE", "유효하지 않은 시간대예요.");
+  }
+  if (tzDate !== args.dateKey)
+    fail("DATE_TIMEZONE_MISMATCH", "날짜와 촬영 시각(시간대)이 일치하지 않아요.");
+  if (Object.keys(args.measured).length > FEATURE_KEYS.length)
+    fail("PAYLOAD_TOO_LARGE", "feature 개수가 허용 범위를 넘었어요.");
+  for (const k of Object.keys(args.measured)) {
+    if (!FEATURE_DEFS[k]) fail("UNKNOWN_FEATURE", `허용되지 않은 feature예요: ${k}`);
+    const m = args.measured[k];
+    if (m?.valid && !isValidFeatureValue(k, m.value))
+      fail("FEATURE_OUT_OF_RANGE", `feature 값이 유효 범위 밖이에요: ${k}`);
+  }
+  const visualKeys = Object.keys(VISUAL_RANGES);
+  if (Object.keys(args.visual).length > visualKeys.length)
+    fail("PAYLOAD_TOO_LARGE", "visual 지표 개수가 허용 범위를 넘었어요.");
+  for (const k of Object.keys(args.visual)) {
+    if (!visualKeys.includes(k)) fail("UNKNOWN_VISUAL", `허용되지 않은 지표예요: ${k}`);
+    const v = args.visual[k];
+    const range = VISUAL_RANGES[k as VisualKey];
+    if (v?.valid && (!isNum(v.value) || v.value < range[0] || v.value > range[1]))
+      fail("VISUAL_OUT_OF_RANGE", `visual 지표 값이 유효 범위 밖이에요: ${k}`);
+  }
+}
+
+interface PreparedExperiment {
+  measurement: ExperimentMeasurement;
+  payloadHash: string;
+}
+
+async function prepareExperimentMeasurement(
+  ctx: Ctx,
+  sessionId: string,
+  experimentType: ExperimentType,
+  args: ExperimentMeasurementInput,
+  baselineCache: Map<string, { history: HistoryRow[]; anchor: PersistedAnchor | null }>,
+): Promise<PreparedExperiment> {
+  validateExperimentInput(args);
+  let cached = baselineCache.get(args.dateKey);
+  if (!cached) {
+    const [history, anchor] = await Promise.all([
+      loadBaselineHistory(ctx, args.dateKey),
+      loadAnchor(ctx),
+    ]);
+    cached = { history, anchor };
+    baselineCache.set(args.dateKey, cached);
+  }
+  // 사진 날짜 이후에 형성된 anchor를 과거 사진 평가에 쓰지 않는다.
+  const anchorForDate =
+    cached.anchor && args.dateKey > cached.anchor.window.end
+      ? cached.anchor
+      : null;
+  const result = buildFaceScoreResult({
+    visual: args.visual as Partial<Record<VisualKey, MeasuredFeature>>,
+    measured: args.measured,
+    quality: args.quality,
+    history: cached.history,
+    todayKey: args.dateKey,
+    slot: args.slot,
+    persistedAnchor: anchorForDate
+      ? { stats: anchorForDate.stats ?? {}, days: anchorForDate.days, window: anchorForDate.window }
+      : null,
+  });
+  const features: Record<string, number | null> = {};
+  const featureReliability: Record<string, number> = {};
+  for (const k of FEATURE_KEYS) {
+    const m = args.measured[k];
+    features[k] = m?.valid && isNum(m.value) ? m.value : null;
+    featureReliability[k] = m?.reliability ?? 0;
+  }
+  const visualRaw: Partial<Record<VisualKey, number | null>> = {};
+  const visualReliability: Partial<Record<VisualKey, number>> = {};
+  for (const k of Object.keys(VISUAL_RANGES) as VisualKey[]) {
+    visualRaw[k] = args.visual[k]?.value ?? null;
+    visualReliability[k] = args.visual[k]?.reliability ?? 0;
+  }
+  const measurement: ExperimentMeasurement = {
+    sessionId,
+    experimentType,
+    measurementId: args.measurementId,
+    capturedAt: args.capturedAt,
+    dateKey: args.dateKey,
+    slot: args.slot,
+    conditionLabel: args.conditionLabel?.trim() ? args.conditionLabel.trim() : null,
+    conditionValue: args.conditionValue ?? null,
+    status: result.status,
+    score: result.score,
+    legacyScore: result.legacyScore,
+    components: result.components,
+    localCategories: result.localCategories,
+    skinSubScores: result.skinSubScores,
+    categories: result.categories,
+    features,
+    featureReliability,
+    visualRaw,
+    visualReliability,
+    quality: args.quality,
+    qualitySummary: result.qualitySummary,
+    baselineSnapshot: result.baseline,
+    pose: args.pose ?? null,
+    faceWidthRatio: args.faceWidthRatio ?? null,
+    shadowDiff: args.shadowDiff ?? null,
+    captureConditions: (args.captureConditions ?? null) as CaptureConditions | null,
+    latencyMs: args.latencyMs ?? null,
+    memoryBytes: args.memoryBytes ?? null,
+    algorithmVersion: ALGORITHM_VERSION,
+    featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+    calibrationVersion: CALIBRATION_VERSION,
+    modelVersion: MODEL_VERSION,
+    configVersion: CONFIG_VERSION,
+    configHash: configHash(),
+  };
+  const payloadHash = await payloadHashOf({
+    sessionId,
+    experimentType,
+    measurementId: args.measurementId,
+    capturedAt: args.capturedAt,
+    dateKey: args.dateKey,
+    slot: args.slot,
+    timezone: args.timezone,
+    conditionLabel: measurement.conditionLabel,
+    conditionValue: measurement.conditionValue,
+    measured: args.measured,
+    visual: args.visual,
+    quality: args.quality,
+    latencyMs: measurement.latencyMs,
+    pose: measurement.pose,
+    faceWidthRatio: measurement.faceWidthRatio,
+    shadowDiff: measurement.shadowDiff,
+    captureConditions: measurement.captureConditions ?? null,
+  });
+  return { measurement, payloadHash };
+}
+
+type ExperimentRow = typeof schema.experimentMeasurements.$inferSelect;
+
+function parseExperimentRow(row: ExperimentRow): ExperimentMeasurementOut | null {
+  const parsed = parseJsonField<Partial<ExperimentMeasurement> | null>(row.snapshot, null);
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") {
+    console.error(
+      JSON.stringify({ event: "corrupt_experiment_row", id: row.id, sessionId: row.sessionId }),
+    );
+    return null;
+  }
+  const m = parsed.value;
+  const numOrNull = (v: unknown) => (isNum(v) ? v : null);
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    experimentType: row.experimentType,
+    measurementId: row.measurementId,
+    capturedAt: row.capturedAt,
+    dateKey: row.dateKey,
+    slot: m.slot === "evening" ? "evening" : "morning",
+    conditionLabel: typeof m.conditionLabel === "string" ? m.conditionLabel : null,
+    conditionValue: numOrNull(m.conditionValue),
+    status: row.status,
+    score: row.score,
+    legacyScore: row.legacyScore,
+    components: {
+      geometry: numOrNull(m.components?.geometry),
+      appearance: numOrNull(m.components?.appearance),
+      condition: numOrNull(m.components?.condition),
+    },
+    categories: {
+      puffiness: numOrNull(m.categories?.puffiness),
+      skin: numOrNull(m.categories?.skin),
+      fatigue: numOrNull(m.categories?.fatigue),
+    },
+    features: (m.features ?? {}) as Record<string, number | null>,
+    featureReliability: (m.featureReliability ?? {}) as Record<string, number>,
+    visualRaw: (m.visualRaw ?? {}) as Record<string, number | null>,
+    visualReliability: (m.visualReliability ?? {}) as Record<string, number>,
+    quality: m.quality ?? { capture: 0, pose: 0, lighting: 0, retakeReasons: [] },
+    qualitySummary: m.qualitySummary ?? null,
+    baselineSnapshot: m.baselineSnapshot
+      ? {
+          adaptive: Object.fromEntries(
+            Object.entries(m.baselineSnapshot.adaptive ?? {}).filter(([, v]) => v != null),
+          ) as Record<string, { median: number; sigma: number; mad: number; n: number }>,
+          anchor: m.baselineSnapshot.anchor
+            ? (Object.fromEntries(
+                Object.entries(m.baselineSnapshot.anchor).filter(([, v]) => v != null),
+              ) as Record<string, { median: number; sigma: number; mad: number; n: number }>)
+            : null,
+          effectiveDays: m.baselineSnapshot.effectiveDays,
+          anchorDays: m.baselineSnapshot.anchorDays,
+          slotSplit: m.baselineSnapshot.slotSplit,
+          reliability: m.baselineSnapshot.reliability,
+          anchorWindow: m.baselineSnapshot.anchorWindow,
+        }
+      : null,
+    pose: m.pose ?? null,
+    faceWidthRatio: numOrNull(m.faceWidthRatio),
+    shadowDiff: numOrNull(m.shadowDiff),
+    captureConditions: m.captureConditions ?? null,
+    latencyMs: numOrNull(m.latencyMs),
+    memoryBytes: numOrNull(m.memoryBytes),
+    algorithmVersion: m.algorithmVersion ?? ALGORITHM_VERSION,
+    featureSchemaVersion: m.featureSchemaVersion ?? FEATURE_SCHEMA_VERSION,
+    calibrationVersion: m.calibrationVersion ?? CALIBRATION_VERSION,
+    modelVersion: m.modelVersion ?? MODEL_VERSION,
+    configVersion: m.configVersion ?? CONFIG_VERSION,
+    configHash: m.configHash ?? "",
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/** 실험 측정 batch 저장. measurementId+payload hash idempotency를
+ * 적용하고, checks/baseline revision은 건드리지 않는다. */
+async function insertExperimentMeasurements(
+  ctx: Ctx,
+  prepared: PreparedExperiment[],
+  extraStatements: BatchItem<"sqlite">[] = [],
+): Promise<{ saved: number; replayed: number; measurements: ExperimentMeasurementOut[] }> {
+  const db = ctx.db<typeof schema>();
+  const ids = prepared.map((p) => p.measurement.measurementId);
+  if (new Set(ids).size !== ids.length) {
+    fail("DUPLICATE_MEASUREMENT_ID", "같은 measurementId가 중복 전송됐어요.");
+  }
+  const existing = ids.length
+    ? await db
+        .select()
+        .from(schema.experimentMeasurements)
+        .where(sql`${schema.experimentMeasurements.measurementId} IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`)
+    : [];
+  const existingById = new Map(existing.map((r) => [r.measurementId, r]));
+  for (const p of prepared) {
+    const prior = existingById.get(p.measurement.measurementId);
+    if (prior && prior.payloadHash !== p.payloadHash) {
+      fail(
+        "IDEMPOTENCY_CONFLICT",
+        "같은 measurementId로 다른 실험 payload가 전송됐어요.",
+      );
+    }
+  }
+  const fresh = prepared.filter(
+    (p) => !existingById.has(p.measurement.measurementId),
+  );
+  const statements: BatchItem<"sqlite">[] = [
+    ...fresh.map(
+      (p) =>
+        db
+          .insert(schema.experimentMeasurements)
+          .values({
+            sessionId: p.measurement.sessionId,
+            experimentType: p.measurement.experimentType,
+            measurementId: p.measurement.measurementId,
+            payloadHash: p.payloadHash,
+            capturedAt: p.measurement.capturedAt,
+            dateKey: p.measurement.dateKey,
+            status: p.measurement.status,
+            score: p.measurement.score,
+            legacyScore: p.measurement.legacyScore,
+            snapshot: JSON.stringify(p.measurement),
+            createdAt: new Date(),
+          })
+          .onConflictDoNothing() as unknown as BatchItem<"sqlite">,
+    ),
+    ...extraStatements,
+  ];
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  const rows = ids.length
+    ? await db
+        .select()
+        .from(schema.experimentMeasurements)
+        .where(sql`${schema.experimentMeasurements.measurementId} IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`)
+    : [];
+  const rowById = new Map(rows.map((r) => [r.measurementId, r]));
+  const measurements: ExperimentMeasurementOut[] = [];
+  for (const p of prepared) {
+    const row = rowById.get(p.measurement.measurementId);
+    if (!row) fail("SAVE_FAILED", "실험 측정을 저장하지 못했어요. 다시 시도해주세요.");
+    if (row.payloadHash !== p.payloadHash) {
+      fail(
+        "IDEMPOTENCY_CONFLICT",
+        "같은 measurementId로 다른 실험 payload가 전송됐어요.",
+      );
+    }
+    const parsed = parseExperimentRow(row);
+    if (!parsed) fail("SAVE_FAILED", "실험 측정을 읽지 못했어요.");
+    measurements.push(parsed);
+  }
+  return {
+    saved: fresh.length,
+    replayed: prepared.length - fresh.length,
+    measurements,
+  };
+}
+
+async function loadAllExperiments(ctx: Ctx): Promise<{
+  measurements: ExperimentMeasurementOut[];
+  pairs: ExperimentPair[];
+  corruptCount: number;
+}> {
+  const db = ctx.db<typeof schema>();
+  const measurements: ExperimentMeasurementOut[] = [];
+  let corruptCount = 0;
+  let cursorId = 0;
+  for (;;) {
+    const rows = await db
+      .select()
+      .from(schema.experimentMeasurements)
+      .where(sql`${schema.experimentMeasurements.id} > ${cursorId}`)
+      .orderBy(asc(schema.experimentMeasurements.id))
+      .limit(500);
+    if (!rows.length) break;
+    for (const row of rows) {
+      const parsed = parseExperimentRow(row);
+      if (parsed) measurements.push(parsed);
+      else corruptCount++;
+    }
+    cursorId = rows[rows.length - 1]?.id ?? cursorId;
+    if (rows.length < 500) break;
+  }
+  const pairRows = await db
+    .select()
+    .from(schema.experimentPairs)
+    .orderBy(asc(schema.experimentPairs.id))
+    .limit(5000);
+  return {
+    measurements,
+    corruptCount,
+    pairs: pairRows.map((r) => ({
+      id: r.id,
+      sessionId: r.sessionId,
+      measurementIdA: r.measurementIdA,
+      measurementIdB: r.measurementIdB,
+      choice: r.choice,
+      createdAt: r.createdAt.toISOString(),
+    })),
+  };
+}
+
+export const Actions = {
+  listChecks: defineAction({
+    description:
+      "저장된 일별 얼굴 체크 기록을 dateKey 커서 페이지네이션으로 조회하고, 알림 설정과 anchor 기준선 정보를 함께 반환한다.",
+    request: z
+      .object({
+        limit: z.number().int().positive().max(100).default(60),
+        cursor: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .strict(),
+    response: z.object({
+      checks: z.array(checkRecord),
+      nextCursor: z.string().nullable(),
+      totalCount: z.number(),
+      settings: settingsShape,
+      anchor: anchorInfo,
+      baselineRevision: z.number(),
+      // 비소유자 호출은 데이터 없이 forbidden 상태만 반환한다 (fail-closed
+      // 유지, 예상 가능한 상태를 서버 오류로 만들지 않음).
+      forbidden: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return {
+          checks: [],
+          nextCursor: null,
+          totalCount: 0,
+          settings: { alarmEnabled: false, alarmSlot: "morning" as const },
+          anchor: null,
+          baselineRevision: 0,
+          forbidden: true,
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const conds = [];
+      if (args.cursor) conds.push(lt(schema.checks.dateKey, args.cursor));
+      if (args.from) conds.push(gte(schema.checks.dateKey, args.from));
+      if (args.to) conds.push(lte(schema.checks.dateKey, args.to));
+      const rows = await db
+        .select()
+        .from(schema.checks)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(schema.checks.dateKey))
+        .limit(args.limit + 1);
+      const page = rows.slice(0, args.limit);
+      const [countRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.checks)
+        .where(conds.length ? and(...conds) : undefined);
+      const [setting] = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const anchor = await loadAnchor(ctx);
+      const baselineRevision = await ensureBaselineState(ctx);
+      return {
+        baselineRevision,
+        checks: page.map((r) => parseRow(r).record),
+        nextCursor:
+          rows.length > args.limit ? (page[page.length - 1]?.dateKey ?? null) : null,
+        totalCount: countRow?.n ?? 0,
+        settings: {
+          alarmEnabled: setting?.alarmEnabled ?? false,
+          alarmSlot: setting?.alarmSlot ?? "morning",
+        },
+        anchor: anchor
+          ? {
+              days: anchor.days,
+              windowStart: anchor.window.start,
+              windowEnd: anchor.window.end,
+            }
+          : null,
+        forbidden: false,
+      };
+    },
+  }),
+
+  saveCheck: defineAction({
+    description:
+      "오늘의 얼굴 체크 feature를 검증하고 서버에서 기준선·점수를 재계산한 canonical 결과를 하루 대표 기록으로 저장한다. 사진은 받지 않는다.",
+    request: z
+      .object({
+        dateKey: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        slot: z.enum(["morning", "evening"]),
+        capturedAt: z.number().int().positive(),
+        timezone: z.string().min(1).max(60),
+        algorithmVersion: z.string().min(1).max(40),
+        featureSchemaVersion: z.string().min(1).max(40),
+        calibrationVersion: z.string().min(1).max(40),
+        modelVersion: z.string().min(1).max(80).optional(),
+        configVersion: z.string().min(1).max(40).optional(),
+        measurementId: z.string().min(8).max(80).optional(),
+        measured: z.record(z.string().max(40), measuredFeatureSchema),
+        visual: z.record(z.string().max(40), measuredFeatureSchema),
+        quality: z
+          .object({
+            capture: z.number().min(0).max(1),
+            pose: z.number().min(0).max(1),
+            lighting: z.number().min(0).max(1),
+            retakeReasons: z.array(z.string().max(200)).max(10),
+          })
+          .strict(),
+        clientScore: z.number().int().min(0).max(100).nullable().optional(),
+        expectedRevision: z.number().int().positive().optional(),
+        expectedBaselineRevision: z.number().int().min(0).optional(),
+        forceReplace: z.boolean().optional(),
+        captureConditions: captureConditionsSchema.optional(),
+        /** 촬영 전 Vision 동의 여부 (snapshot 상태 기록용, payload hash 제외) */
+        visionConsent: z.boolean().optional(),
+      })
+      .strict(),
+    response: z.object({
+      check: checkRecord,
+      replaced: z.boolean(),
+      keptExisting: z.boolean(),
+      clientScoreMismatch: z.boolean(),
+      anchorFormed: z.boolean(),
+      idempotentReplay: z.boolean(),
+      baselineRevision: z.number(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      // ---- 검증 ----
+      if (!isValidDateKey(args.dateKey)) fail("INVALID_DATE", "유효하지 않은 날짜예요.");
+      if (!(SUPPORTED_ALGORITHM_VERSIONS as readonly string[]).includes(args.algorithmVersion))
+        fail("UNSUPPORTED_ALGORITHM_VERSION", "지원하지 않는 알고리즘 버전이에요. 새로고침 후 다시 시도해주세요.");
+      if (args.featureSchemaVersion !== FEATURE_SCHEMA_VERSION)
+        fail("UNSUPPORTED_FEATURE_SCHEMA", "지원하지 않는 feature 스키마 버전이에요.");
+      if (args.calibrationVersion !== CALIBRATION_VERSION)
+        fail("UNSUPPORTED_CALIBRATION_VERSION", "지원하지 않는 calibration 버전이에요.");
+      if (args.modelVersion != null && args.modelVersion !== MODEL_VERSION)
+        fail("UNSUPPORTED_MODEL_VERSION", "지원하지 않는 모델 버전이에요.");
+      if (args.configVersion != null && args.configVersion !== CONFIG_VERSION)
+        fail("UNSUPPORTED_CONFIG_VERSION", "지원하지 않는 설정 버전이에요.");
+      const now = Date.now();
+      if (args.capturedAt > now + 24 * 3600_000 || args.capturedAt < now - 48 * 3600_000)
+        fail("CAPTURED_AT_OUT_OF_RANGE", "촬영 시각이 현재와 너무 달라요.");
+      let tzDate: string;
+      try {
+        tzDate = new Intl.DateTimeFormat("en-CA", {
+          timeZone: args.timezone,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).format(new Date(args.capturedAt));
+      } catch {
+        fail("INVALID_TIMEZONE", "유효하지 않은 시간대예요.");
+      }
+      if (tzDate !== args.dateKey)
+        fail("DATE_TIMEZONE_MISMATCH", "날짜와 촬영 시각(시간대)이 일치하지 않아요.");
+      if (args.quality.retakeReasons.length)
+        fail("QUALITY_GATE_FAILED", "촬영 품질 기준을 충족하지 못한 측정이에요.");
+      // 촬영 조건이 제출된 경우 서버에서도 hard gate를 재검증한다.
+      // (feature 진위 보장이 아니라 게이트 정합성 검증이다)
+      if (args.captureConditions) {
+        const gate = evaluateCaptureGate(args.captureConditions);
+        if (!gate.captureAllowed) {
+          fail(
+            "QUALITY_GATE_FAILED",
+            gate.hardReasons[0]?.message ??
+              "촬영 품질 기준을 충족하지 못한 측정이에요.",
+          );
+        }
+      }
+      const measuredKeys = Object.keys(args.measured);
+      if (measuredKeys.length > FEATURE_KEYS.length)
+        fail("PAYLOAD_TOO_LARGE", "feature 개수가 허용 범위를 넘었어요.");
+      for (const k of measuredKeys) {
+        if (!FEATURE_DEFS[k]) fail("UNKNOWN_FEATURE", `허용되지 않은 feature예요: ${k}`);
+        const m = args.measured[k];
+        if (m?.valid && !isValidFeatureValue(k, m.value))
+          fail("FEATURE_OUT_OF_RANGE", `feature 값이 유효 범위 밖이에요: ${k}`);
+      }
+      const visualKeys = Object.keys(VISUAL_RANGES);
+      if (Object.keys(args.visual).length > visualKeys.length)
+        fail("PAYLOAD_TOO_LARGE", "visual 지표 개수가 허용 범위를 넘었어요.");
+      for (const k of Object.keys(args.visual)) {
+        if (!visualKeys.includes(k)) fail("UNKNOWN_VISUAL", `허용되지 않은 지표예요: ${k}`);
+        const v = args.visual[k];
+        const range = VISUAL_RANGES[k as VisualKey];
+        if (v?.valid && (!isNum(v.value) || v.value < range[0] || v.value > range[1]))
+          fail("VISUAL_OUT_OF_RANGE", `visual 지표 값이 유효 범위 밖이에요: ${k}`);
+      }
+
+      // ---- Idempotency: 같은 measurementId 재전송 처리 ----
+      const payloadHash = await payloadHashOf({
+        dateKey: args.dateKey,
+        slot: args.slot,
+        capturedAt: args.capturedAt,
+        timezone: args.timezone,
+        algorithmVersion: args.algorithmVersion,
+        featureSchemaVersion: args.featureSchemaVersion,
+        calibrationVersion: args.calibrationVersion,
+        measured: args.measured,
+        visual: args.visual,
+        quality: args.quality,
+        captureConditions: args.captureConditions ?? null,
+      });
+      const currentBaselineRevision = await ensureBaselineState(ctx);
+      if (args.measurementId) {
+        const [prior] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        if (prior) {
+          if (prior.payloadHash !== payloadHash) {
+            fail(
+              "IDEMPOTENCY_CONFLICT",
+              "같은 measurementId로 다른 측정 payload가 전송됐어요.",
+            );
+          }
+          return {
+            check: parseRow(prior).record,
+            replaced: false,
+            keptExisting: false,
+            clientScoreMismatch:
+              args.clientScore != null && args.clientScore !== prior.score,
+            anchorFormed: false,
+            idempotentReplay: true,
+            baselineRevision: currentBaselineRevision,
+          };
+        }
+      }
+      if (
+        args.expectedBaselineRevision != null &&
+        args.expectedBaselineRevision !== currentBaselineRevision
+      ) {
+        fail(
+          "BASELINE_REVISION_CONFLICT",
+          "기준선이 먼저 변경됐어요. 기록을 새로고침한 뒤 다시 저장해주세요.",
+        );
+      }
+
+      // ---- canonical 재계산 ----
+      const [history, anchor] = await Promise.all([
+        loadBaselineHistory(ctx, args.dateKey),
+        loadAnchor(ctx),
+      ]);
+      const result = buildFaceScoreResult({
+        visual: args.visual as Partial<Record<VisualKey, MeasuredFeature>>,
+        measured: args.measured,
+        quality: args.quality,
+        history,
+        todayKey: args.dateKey,
+        slot: args.slot,
+        persistedAnchor: anchor
+          ? { stats: anchor.stats ?? {}, days: anchor.days, window: anchor.window }
+          : null,
+      });
+      if (result.status === "retake" || result.score == null) {
+        fail(
+          "MEASUREMENT_QUALITY_TOO_LOW",
+          result.retakeReasons[0] ?? "측정 품질이 낮아 저장하지 않았어요.",
+        );
+      }
+      const qualityOk =
+        result.qualitySummary.overallQuality >= CONFIG.baseline.qualityOkThreshold &&
+        result.qualitySummary.featureCoverage >= CONFIG.categoryCoverageMin;
+
+      const featureValues: Record<string, number> = {};
+      const featureReliability: Record<string, number> = {};
+      for (const k of FEATURE_KEYS) {
+        const m = args.measured[k];
+        if (!m) continue;
+        featureReliability[k] = m.reliability;
+        if (m.valid && isNum(m.value)) featureValues[k] = m.value;
+      }
+      const visualRaw: Record<string, number | null> = {};
+      const visualReliability: Record<string, number> = {};
+      for (const k of visualKeys) {
+        visualRaw[k] = args.visual[k]?.value ?? null;
+        visualReliability[k] = args.visual[k]?.reliability ?? 0;
+      }
+      const snapshot = {
+        measurementId: args.measurementId ?? null,
+        dateKey: args.dateKey,
+        featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+        algorithmVersion: ALGORITHM_VERSION,
+        calibrationVersion: CALIBRATION_VERSION,
+        modelVersion: MODEL_VERSION,
+        configVersion: CONFIG_VERSION,
+        configHash: configHash(),
+        capturedAt: args.capturedAt,
+        timezone: args.timezone,
+        features: featureValues,
+        featureReliability,
+        captureConfigVersion: CAPTURE_CONFIG_VERSION,
+        captureConditions: args.captureConditions ?? null,
+        // 촬영 가능/점수 산출 가능/기준선 반영 가능의 분리 기록
+        baselineEligibility: {
+          recordQualityOk: qualityOk,
+          ...baselineEligibleFeatures(args.measured, FEATURE_KEYS),
+        },
+        visualRawFeatures: visualRaw,
+        visualReliability,
+        qualitySummary: result.qualitySummary,
+        // V3 snapshot: 기본/enhanced 구분, 카테고리, Vision 상태와 버전.
+        // Vision 완료 시 analyzeStyleVision이 이 객체를 갱신한다.
+        v3: {
+          scoreKind: "basic" as const,
+          localScore: result.localScore,
+          enhancedScore: null as number | null,
+          categoryScores: {
+            harmony: result.localCategories.harmony,
+            skin: result.localCategories.skin,
+            hairFraming: null as number | null,
+            colorStyling: null as number | null,
+            vibe: null as number | null,
+          },
+          skinSubScores: result.skinSubScores,
+          visionAnalysisStatus: args.visionConsent ? "pending" : "skipped",
+          rubricVersion: RUBRIC_VERSION,
+          visionModelVersion: null as string | null,
+          promptVersion: VISION_PROMPT_VERSION,
+          baselineComparison: {
+            conditionScore: result.dailyConditionScore,
+            categories: result.categories,
+            baselineDays: result.baselineDays,
+          },
+        },
+        alpha: result.alpha,
+        categoryCoverage: result.categoryCoverage,
+        baselineSnapshot: result.baseline
+          ? {
+              adaptive: result.baseline.adaptive,
+              anchor: result.baseline.anchor,
+              effectiveDays: result.baseline.effectiveDays,
+              anchorDays: result.baseline.anchorDays,
+              slotSplit: result.baseline.slotSplit,
+              reliability: result.baseline.reliability,
+              revision: currentBaselineRevision,
+            }
+          : null,
+        scoringSnapshot: {
+          geometry: result.components.geometry,
+          appearance: result.components.appearance,
+          condition: result.components.condition,
+          weights: result.weights,
+          fusionParameter: result.fusionParameter,
+          rawScore: result.rawScore,
+          bonus: result.bonus,
+          finalScore: result.score,
+          legacyScore: result.legacyScore,
+          shapley: result.shapley,
+          conditionUnavailableReason: result.conditionUnavailableReason,
+        },
+      };
+      const values = {
+        dateKey: args.dateKey,
+        slot: args.slot,
+        status: result.status,
+        score: result.score,
+        // visual_score 컬럼은 V3에서 피부 표현(S_local) 점수를 담는다
+        visualScore: result.localCategories.skin ?? result.score,
+        conditionScore: result.dailyConditionScore,
+        confidence: result.confidence,
+        categories: JSON.stringify(result.categories),
+        contributions: result.contributions ? JSON.stringify(result.contributions) : null,
+        baselineDays: result.baselineDays,
+        highlights: JSON.stringify(result.highlights.slice(0, 6)),
+        improvementPoints: JSON.stringify(result.improvementPoints.slice(0, 6)),
+        visualIndicators: JSON.stringify(result.visualIndicators),
+        features: JSON.stringify(featureValues),
+        qualityOk,
+        algorithmVersion: ALGORITHM_VERSION,
+        featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+        calibrationVersion: CALIBRATION_VERSION,
+        capturedAt: args.capturedAt,
+        timezone: args.timezone,
+        snapshot: JSON.stringify(snapshot),
+        measurementId: args.measurementId ?? null,
+        payloadHash,
+        modelVersion: MODEL_VERSION,
+        configVersion: CONFIG_VERSION,
+        updatedAt: new Date(),
+      };
+
+      // ---- 교체 정책 / revision 충돌 ----
+      const [existing] = await db
+        .select()
+        .from(schema.checks)
+        .where(eq(schema.checks.dateKey, args.dateKey));
+      if (existing && args.expectedRevision != null &&
+          args.expectedRevision !== existing.revision) {
+        fail("REVISION_CONFLICT", "다른 측정이 먼저 저장됐어요. 기록을 새로고침해주세요.");
+      }
+      // 하루 대표 정책: 유효성 > coverage > 품질 > 최신 촬영. 점수 자체는
+      // 교체 우선순위가 아니다 (selection bias 방지).
+      if (existing && !args.forceReplace) {
+        const existingParsed = parseRow(existing);
+        const existingQuality = existingParsed.overallQuality;
+        const existingCoverage =
+          existingParsed.record.qualitySummary?.featureCoverage ?? 0;
+        if (
+          result.qualitySummary.overallQuality < existingQuality - 0.05 ||
+          result.qualitySummary.featureCoverage < existingCoverage - 0.1
+        ) {
+          return {
+            check: existingParsed.record,
+            replaced: false,
+            keptExisting: true,
+            clientScoreMismatch:
+              args.clientScore != null && args.clientScore !== result.score,
+            anchorFormed: false,
+            idempotentReplay: false,
+            baselineRevision: currentBaselineRevision,
+          };
+        }
+      }
+
+      // ---- anchor 형성 판정 (오늘 기록 포함, 초기 30일 창 고정) ----
+      let anchorInsert: PersistedAnchor | null = null;
+      if (!anchor) {
+        const candidate: HistoryRow = {
+          dateKey: args.dateKey,
+          slot: args.slot,
+          qualityOk,
+          features: featureValues,
+          featureReliability,
+          featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+        };
+        const withToday = [
+          candidate,
+          ...history.filter((h) => h.dateKey !== args.dateKey),
+        ];
+        const derived = extractBaseline(withToday, {
+          todayKey: addDays(args.dateKey, 1),
+          slot: args.slot,
+        });
+        if (derived.anchor && derived.anchorWindow) {
+          anchorInsert = {
+            stats: derived.anchor,
+            days: derived.anchorDays,
+            window: derived.anchorWindow,
+          };
+        }
+      }
+
+      /* 원자적 저장: checks upsert + anchor 형성 + baseline revision 증가를
+       * revision guard가 걸린 단일 batch로 실행한다. guard 불일치 시 어떤
+       * 문장도 적용되지 않는다 (읽기-계산-쓰기 경쟁 감지). */
+      // expectedBaselineRevision을 생략한 호출도 계산 전에 읽은 revision을
+      // guard로 사용한다. 어떤 호출 경로에서도 stale baseline으로 쓴
+      // 결과가 guard 없이 저장되지 않는다.
+      const expected = args.expectedBaselineRevision ?? currentBaselineRevision;
+      const guard = sql`EXISTS (SELECT 1 FROM baseline_state WHERE id = 1 AND revision = ${expected})`;
+      const nowMs = Date.now();
+      const upsert = db.all<Record<string, unknown>>(sql`
+        INSERT INTO checks (
+          date_key, slot, status, score, visual_score, condition_score,
+          confidence, categories, contributions, baseline_days, highlights,
+          improvement_points, visual_indicators, features, quality_ok,
+          algorithm_version, feature_schema_version, calibration_version,
+          captured_at, timezone, snapshot, measurement_id, payload_hash,
+          model_version, config_version, revision, created_at, updated_at
+        )
+        SELECT
+          ${values.dateKey}, ${values.slot}, ${values.status}, ${values.score},
+          ${values.visualScore}, ${values.conditionScore}, ${values.confidence},
+          ${values.categories}, ${values.contributions}, ${values.baselineDays},
+          ${values.highlights}, ${values.improvementPoints},
+          ${values.visualIndicators}, ${values.features},
+          ${values.qualityOk ? 1 : 0}, ${values.algorithmVersion},
+          ${values.featureSchemaVersion}, ${values.calibrationVersion},
+          ${values.capturedAt}, ${values.timezone}, ${values.snapshot},
+          ${values.measurementId}, ${values.payloadHash}, ${values.modelVersion},
+          ${values.configVersion}, 1, ${nowMs}, ${nowMs}
+        WHERE ${guard}
+        ON CONFLICT(date_key) DO UPDATE SET
+          slot = excluded.slot, status = excluded.status, score = excluded.score,
+          visual_score = excluded.visual_score,
+          condition_score = excluded.condition_score,
+          confidence = excluded.confidence, categories = excluded.categories,
+          contributions = excluded.contributions,
+          baseline_days = excluded.baseline_days, highlights = excluded.highlights,
+          improvement_points = excluded.improvement_points,
+          visual_indicators = excluded.visual_indicators,
+          features = excluded.features, quality_ok = excluded.quality_ok,
+          algorithm_version = excluded.algorithm_version,
+          feature_schema_version = excluded.feature_schema_version,
+          calibration_version = excluded.calibration_version,
+          captured_at = excluded.captured_at, timezone = excluded.timezone,
+          snapshot = excluded.snapshot, measurement_id = excluded.measurement_id,
+          payload_hash = excluded.payload_hash,
+          model_version = excluded.model_version,
+          config_version = excluded.config_version,
+          revision = checks.revision + 1, updated_at = excluded.updated_at
+        WHERE ${guard}
+        RETURNING *
+      `);
+      const statements: BatchItem<"sqlite">[] = [
+        upsert as unknown as BatchItem<"sqlite">,
+      ];
+      if (anchorInsert) {
+        statements.push(
+          db.run(sql`
+            INSERT INTO anchor_baseline (id, snapshot, formed_at)
+            SELECT 1, ${JSON.stringify(anchorInsert)}, ${nowMs}
+            WHERE ${guard}
+            ON CONFLICT(id) DO NOTHING
+          `) as unknown as BatchItem<"sqlite">,
+        );
+      }
+      statements.push(
+        bumpRevisionStatement(ctx, expected) as unknown as BatchItem<"sqlite">,
+      );
+      const [first, ...rest] = statements;
+      if (!first) fail("SAVE_FAILED", "기록을 저장하지 못했어요. 다시 시도해주세요.");
+      let results: unknown[];
+      try {
+        results = await db.batch([first, ...rest]);
+      } catch (e) {
+        // measurement_id UNIQUE 경합: 동시 재전송이면 replay로 수렴시킨다
+        if (args.measurementId && String(e).includes("measurement_id")) {
+          const [prior] = await db
+            .select()
+            .from(schema.checks)
+            .where(eq(schema.checks.measurementId, args.measurementId));
+          if (prior && prior.payloadHash === payloadHash) {
+            return {
+              check: parseRow(prior).record,
+              replaced: false,
+              keptExisting: false,
+              clientScoreMismatch:
+                args.clientScore != null && args.clientScore !== prior.score,
+              anchorFormed: false,
+              idempotentReplay: true,
+              baselineRevision: await ensureBaselineState(ctx),
+            };
+          }
+          fail("IDEMPOTENCY_CONFLICT", "같은 measurementId로 다른 측정 payload가 전송됐어요.");
+        }
+        throw e;
+      }
+      const rawRows = results[0] as Record<string, unknown>[];
+      if (!rawRows?.length) {
+        // 동시 재전송 경합: 같은 measurementId+payload가 먼저 저장됐다면
+        // 충돌이 아니라 idempotent replay로 수렴시킨다.
+        if (args.measurementId) {
+          const [prior] = await db
+            .select()
+            .from(schema.checks)
+            .where(eq(schema.checks.measurementId, args.measurementId));
+          if (prior && prior.payloadHash === payloadHash) {
+            return {
+              check: parseRow(prior).record,
+              replaced: false,
+              keptExisting: false,
+              clientScoreMismatch:
+                args.clientScore != null && args.clientScore !== prior.score,
+              anchorFormed: false,
+              idempotentReplay: true,
+              baselineRevision: await ensureBaselineState(ctx),
+            };
+          }
+          if (prior) {
+            fail("IDEMPOTENCY_CONFLICT", "같은 measurementId로 다른 측정 payload가 전송됐어요.");
+          }
+        }
+        fail(
+          "BASELINE_REVISION_CONFLICT",
+          "기준선이 먼저 변경됐어요. 기록을 새로고침한 뒤 다시 저장해주세요.",
+        );
+      }
+      const [row] = await db
+        .select()
+        .from(schema.checks)
+        .where(eq(schema.checks.dateKey, args.dateKey));
+      if (!row) fail("SAVE_FAILED", "기록을 저장하지 못했어요. 다시 시도해주세요.");
+      ctx.invalidateQueries();
+      return {
+        check: parseRow(row).record,
+        replaced: existing != null,
+        keptExisting: false,
+        clientScoreMismatch:
+          args.clientScore != null && args.clientScore !== result.score,
+        anchorFormed: anchorInsert != null,
+        idempotentReplay: false,
+        baselineRevision: currentBaselineRevision + 1,
+      };
+    },
+  }),
+
+  deleteCheck: defineAction({
+    description: "저장된 일별 얼굴 체크 기록 하나를 삭제한다. anchor 창 안의 기록이면 anchor도 무효화한다.",
+    request: z.object({ id: z.number().int().positive() }).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await ensureBaselineState(ctx);
+      const [row] = await db
+        .select()
+        .from(schema.checks)
+        .where(eq(schema.checks.id, args.id));
+      if (row) {
+        const anchor = await loadAnchor(ctx);
+        const inAnchorWindow =
+          anchor && row.dateKey >= anchor.window.start && row.dateKey <= anchor.window.end;
+        const statements: BatchItem<"sqlite">[] = [
+          db.delete(schema.checks).where(eq(schema.checks.id, args.id)) as unknown as BatchItem<"sqlite">,
+        ];
+        if (inAnchorWindow) {
+          statements.push(
+            db.delete(schema.anchorBaseline).where(eq(schema.anchorBaseline.id, 1)) as unknown as BatchItem<"sqlite">,
+          );
+        }
+        statements.push(bumpRevisionStatement(ctx, null) as unknown as BatchItem<"sqlite">);
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  resetChecks: defineAction({
+    description:
+      "모든 얼굴 체크 기록, 개인 기준선(anchor), preference·실험 파생 데이터를 삭제한다.",
+    request: z.object({}).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await ensureBaselineState(ctx);
+      await db.batch([
+        db.delete(schema.checks),
+        db.delete(schema.anchorBaseline),
+        db.delete(schema.preferencePairs),
+        db.delete(schema.experimentMeasurements),
+        db.delete(schema.experimentPairs),
+        db.delete(schema.experimentConfigs),
+        bumpRevisionStatement(ctx, null),
+      ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  resetAnchor: defineAction({
+    description:
+      "장기 anchor 기준선만 명시적으로 재설정한다. 다음 저장 때 초기 30일 창 기록으로 다시 형성된다.",
+    request: z.object({}).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await ensureBaselineState(ctx);
+      await db.batch([
+        db.delete(schema.anchorBaseline).where(eq(schema.anchorBaseline.id, 1)),
+        bumpRevisionStatement(ctx, null),
+      ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  exportChecks: defineAction({
+    description: "개인 체크 기록 전체를 JSON 또는 CSV 문자열로 내보낸다.",
+    request: z.object({ format: z.enum(["json", "csv"]) }).strict(),
+    response: z.object({
+      format: z.enum(["json", "csv"]),
+      content: z.string(),
+      count: z.number(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const all: CheckRecordOut[] = [];
+      let cursor: string | undefined;
+      for (;;) {
+        const rows = await db
+          .select()
+          .from(schema.checks)
+          .where(cursor ? lt(schema.checks.dateKey, cursor) : undefined)
+          .orderBy(desc(schema.checks.dateKey))
+          .limit(100);
+        if (!rows.length) break;
+        all.push(...rows.map((r) => parseRow(r).record));
+        cursor = rows[rows.length - 1]?.dateKey;
+        if (rows.length < 100) break;
+      }
+      all.reverse();
+      if (args.format === "json") {
+        const prefRows = await db
+          .select()
+          .from(schema.preferencePairs)
+          .orderBy(asc(schema.preferencePairs.id));
+        return {
+          format: args.format,
+          count: all.length,
+          content: JSON.stringify(
+            {
+              exportedAt: new Date().toISOString(),
+              checks: all,
+              preferencePairs: prefRows.map((r) => ({
+                id: r.id,
+                choice: r.choice,
+                featuresA: parseJsonField(r.featuresA, {}).value,
+                featuresB: parseJsonField(r.featuresB, {}).value,
+                algorithmVersion: r.algorithmVersion,
+                featureSchemaVersion: r.featureSchemaVersion,
+                createdAt: r.createdAt.toISOString(),
+              })),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+      const cols = [
+        "dateKey", "slot", "status", "score", "visualScore", "conditionScore",
+        "confidence", "baselineDays", "qualityOk", "algorithmVersion",
+        ...FEATURE_KEYS.map((k) => `feature.${k}`),
+      ];
+      const esc = (v: unknown) => {
+        const s = v == null ? "" : String(v);
+        return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [cols.join(",")];
+      for (const c of all) {
+        lines.push(
+          cols
+            .map((col) =>
+              col.startsWith("feature.")
+                ? esc(c.features[col.slice(8)])
+                : esc(c[col as keyof CheckRecordOut]),
+            )
+            .join(","),
+        );
+      }
+      return { format: args.format, count: all.length, content: lines.join("\n") };
+    },
+  }),
+
+  savePreferencePair: defineAction({
+    description:
+      "동의 기반 pairwise preference(두 사진의 파생 feature와 선택)를 저장한다. 사진은 받지 않는다.",
+    request: z
+      .object({
+        consent: z.literal(true),
+        choice: z.enum(["a", "b", "tie"]),
+        featuresA: z.record(z.string().max(40), z.number().finite()),
+        featuresB: z.record(z.string().max(40), z.number().finite()),
+        algorithmVersion: z.string().min(1).max(40),
+        featureSchemaVersion: z.string().min(1).max(40),
+      })
+      .strict(),
+    response: z.object({ ok: z.boolean(), pairCount: z.number() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      if (args.algorithmVersion !== ALGORITHM_VERSION)
+        fail("UNSUPPORTED_ALGORITHM_VERSION", "지원하지 않는 알고리즘 버전이에요.");
+      if (args.featureSchemaVersion !== FEATURE_SCHEMA_VERSION)
+        fail("UNSUPPORTED_FEATURE_SCHEMA", "지원하지 않는 feature 스키마 버전이에요.");
+      const clean = (raw: Record<string, number>): Record<string, number> => {
+        if (Object.keys(raw).length > FEATURE_KEYS.length)
+          fail("PAYLOAD_TOO_LARGE", "feature 개수가 허용 범위를 넘었어요.");
+        const out: Record<string, number> = {};
+        for (const [k, v] of Object.entries(raw)) {
+          if (!FEATURE_DEFS[k]) fail("UNKNOWN_FEATURE", `허용되지 않은 feature예요: ${k}`);
+          if (!isValidFeatureValue(k, v))
+            fail("FEATURE_OUT_OF_RANGE", `feature 값이 유효 범위 밖이에요: ${k}`);
+          out[k] = v;
+        }
+        return out;
+      };
+      await db.insert(schema.preferencePairs).values({
+        choice: args.choice,
+        featuresA: JSON.stringify(clean(args.featuresA)),
+        featuresB: JSON.stringify(clean(args.featuresB)),
+        algorithmVersion: args.algorithmVersion,
+        featureSchemaVersion: args.featureSchemaVersion,
+        createdAt: new Date(),
+      });
+      const [countRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.preferencePairs);
+      ctx.invalidateQueries();
+      return { ok: true, pairCount: countRow?.n ?? 0 };
+    },
+  }),
+
+  getPreferenceModel: defineAction({
+    description:
+      "저장된 preference 쌍으로 Bradley–Terry 모델을 학습해 상태(미적용 여부 포함)를 반환한다.",
+    request: z.object({}).strict(),
+    response: z.object({
+      pairCount: z.number(),
+      usablePairs: z.number(),
+      beta: z.number(),
+      applied: z.boolean(),
+      inSampleAccuracy: z.number().nullable(),
+      reason: z.string(),
+    }),
+    async handler(ctx) {
+      if (!isOwner(ctx)) {
+        return {
+          pairCount: 0,
+          usablePairs: 0,
+          beta: 0,
+          applied: false,
+          inSampleAccuracy: null,
+          reason: "소유자만 접근할 수 있어요.",
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.preferencePairs)
+        .orderBy(asc(schema.preferencePairs.id))
+        .limit(2000);
+      const pairs: PreferencePair[] = rows.map((r) => ({
+        choice: r.choice,
+        featuresA: parseJsonField<Record<string, number>>(r.featuresA, {}).value,
+        featuresB: parseJsonField<Record<string, number>>(r.featuresB, {}).value,
+      }));
+      const model = trainPreferenceModel(pairs);
+      return {
+        pairCount: model.pairCount,
+        usablePairs: model.usablePairs,
+        beta: model.beta,
+        applied: model.applied,
+        inSampleAccuracy: model.inSampleAccuracy,
+        reason: model.reason,
+      };
+    },
+  }),
+
+  deletePreferences: defineAction({
+    description: "preference 쌍과 개인화 파생 데이터를 모두 삭제한다.",
+    request: z.object({}).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.preferencePairs);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveExperimentMeasurements: defineAction({
+    description:
+      "개발자 평가 실험 측정을 일일 기록·기준선과 분리된 실험 테이블에 저장한다. 서버가 기준선 snapshot과 점수를 재계산하며 사진은 받지 않는다.",
+    request: z
+      .object({
+        sessionId: sessionIdSchema,
+        experimentType: experimentTypeSchema,
+        measurements: z.array(experimentMeasurementInput).min(1).max(50),
+      })
+      .strict(),
+    response: z.object({
+      saved: z.number(),
+      replayed: z.number(),
+      measurements: z.array(experimentMeasurementSchema),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const cache = new Map();
+      const prepared: PreparedExperiment[] = [];
+      for (const input of args.measurements) {
+        prepared.push(
+          await prepareExperimentMeasurement(
+            ctx,
+            args.sessionId,
+            args.experimentType,
+            input,
+            cache,
+          ),
+        );
+      }
+      const out = await insertExperimentMeasurements(ctx, prepared);
+      ctx.invalidateQueries();
+      return out;
+    },
+  }),
+
+  saveExperimentPair: defineAction({
+    description:
+      "Pairwise preference 실험의 두 측정과 선택을 실험 테이블에 저장한다. 동의가 필요하고 사진은 받지 않는다.",
+    request: z
+      .object({
+        sessionId: sessionIdSchema,
+        consent: z.literal(true),
+        choice: z.enum(["a", "b", "tie"]),
+        a: experimentMeasurementInput,
+        b: experimentMeasurementInput,
+      })
+      .strict(),
+    response: z.object({
+      saved: z.number(),
+      replayed: z.number(),
+      measurements: z.array(experimentMeasurementSchema),
+      pair: experimentPairSchema,
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      if (args.a.measurementId === args.b.measurementId) {
+        fail("DUPLICATE_MEASUREMENT_ID", "비교할 두 측정의 ID가 같아요.");
+      }
+      const db = ctx.db<typeof schema>();
+      const [existingPair] = await db
+        .select()
+        .from(schema.experimentPairs)
+        .where(
+          and(
+            eq(schema.experimentPairs.sessionId, args.sessionId),
+            eq(schema.experimentPairs.measurementIdA, args.a.measurementId),
+            eq(schema.experimentPairs.measurementIdB, args.b.measurementId),
+          ),
+        );
+      if (existingPair && existingPair.choice !== args.choice) {
+        fail("IDEMPOTENCY_CONFLICT", "같은 비교 쌍에 다른 선택이 이미 저장돼 있어요.");
+      }
+      const cache = new Map();
+      const prepared = [
+        await prepareExperimentMeasurement(ctx, args.sessionId, "pairwise_preference", args.a, cache),
+        await prepareExperimentMeasurement(ctx, args.sessionId, "pairwise_preference", args.b, cache),
+      ];
+      const pairStatement = db
+        .insert(schema.experimentPairs)
+        .values({
+          sessionId: args.sessionId,
+          measurementIdA: args.a.measurementId,
+          measurementIdB: args.b.measurementId,
+          choice: args.choice,
+          createdAt: new Date(),
+        })
+        .onConflictDoNothing() as unknown as BatchItem<"sqlite">;
+      const out = await insertExperimentMeasurements(ctx, prepared, [pairStatement]);
+      const [pairRow] = await db
+        .select()
+        .from(schema.experimentPairs)
+        .where(
+          and(
+            eq(schema.experimentPairs.sessionId, args.sessionId),
+            eq(schema.experimentPairs.measurementIdA, args.a.measurementId),
+            eq(schema.experimentPairs.measurementIdB, args.b.measurementId),
+          ),
+        );
+      if (!pairRow) fail("SAVE_FAILED", "비교 선택을 저장하지 못했어요.");
+      if (pairRow.choice !== args.choice) {
+        fail("IDEMPOTENCY_CONFLICT", "같은 비교 쌍에 다른 선택이 이미 저장돼 있어요.");
+      }
+      ctx.invalidateQueries();
+      return {
+        ...out,
+        pair: {
+          id: pairRow.id,
+          sessionId: pairRow.sessionId,
+          measurementIdA: pairRow.measurementIdA,
+          measurementIdB: pairRow.measurementIdB,
+          choice: pairRow.choice,
+          createdAt: pairRow.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  listExperiments: defineAction({
+    description:
+      "실험 측정과 pairwise 선택을 조회한다. 일일 기록·기준선과는 분리된 데이터다.",
+    request: z
+      .object({
+        limit: z.number().int().positive().max(500).default(500),
+        cursorId: z.number().int().positive().optional(),
+        experimentType: experimentTypeSchema.optional(),
+        sessionId: sessionIdSchema.optional(),
+      })
+      .strict(),
+    response: z.object({
+      measurements: z.array(experimentMeasurementSchema),
+      pairs: z.array(experimentPairSchema),
+      totalCount: z.number(),
+      nextCursorId: z.number().nullable(),
+      corruptCount: z.number(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const conds = [];
+      if (args.cursorId) conds.push(sql`${schema.experimentMeasurements.id} < ${args.cursorId}`);
+      if (args.experimentType)
+        conds.push(eq(schema.experimentMeasurements.experimentType, args.experimentType));
+      if (args.sessionId)
+        conds.push(eq(schema.experimentMeasurements.sessionId, args.sessionId));
+      const rows = await db
+        .select()
+        .from(schema.experimentMeasurements)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(schema.experimentMeasurements.id))
+        .limit(args.limit + 1);
+      const page = rows.slice(0, args.limit);
+      const measurements: ExperimentMeasurementOut[] = [];
+      let corruptCount = 0;
+      for (const row of page) {
+        const parsed = parseExperimentRow(row);
+        if (parsed) measurements.push(parsed);
+        else corruptCount++;
+      }
+      const [countRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.experimentMeasurements)
+        .where(
+          args.experimentType || args.sessionId
+            ? and(
+                ...(args.experimentType
+                  ? [eq(schema.experimentMeasurements.experimentType, args.experimentType)]
+                  : []),
+                ...(args.sessionId
+                  ? [eq(schema.experimentMeasurements.sessionId, args.sessionId)]
+                  : []),
+              )
+            : undefined,
+        );
+      const pairRows = await db
+        .select()
+        .from(schema.experimentPairs)
+        .where(
+          args.sessionId
+            ? eq(schema.experimentPairs.sessionId, args.sessionId)
+            : undefined,
+        )
+        .orderBy(desc(schema.experimentPairs.id))
+        .limit(2000);
+      return {
+        measurements,
+        pairs: pairRows.map((r) => ({
+          id: r.id,
+          sessionId: r.sessionId,
+          measurementIdA: r.measurementIdA,
+          measurementIdB: r.measurementIdB,
+          choice: r.choice,
+          createdAt: r.createdAt.toISOString(),
+        })),
+        totalCount: countRow?.n ?? 0,
+        nextCursorId:
+          rows.length > args.limit ? (page[page.length - 1]?.id ?? null) : null,
+        corruptCount,
+      };
+    },
+  }),
+
+  deleteExperiments: defineAction({
+    description:
+      "실험 측정과 pairwise 선택을 삭제한다. sessionId를 주면 해당 세션만, 없으면 전체 실험 데이터를 삭제한다. 일일 기록은 건드리지 않는다.",
+    request: z.object({ sessionId: sessionIdSchema.optional() }).strict(),
+    response: z.object({ deletedMeasurements: z.number(), deletedPairs: z.number() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const [mCount] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.experimentMeasurements)
+        .where(
+          args.sessionId
+            ? eq(schema.experimentMeasurements.sessionId, args.sessionId)
+            : undefined,
+        );
+      const [pCount] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.experimentPairs)
+        .where(
+          args.sessionId
+            ? eq(schema.experimentPairs.sessionId, args.sessionId)
+            : undefined,
+        );
+      await db.batch([
+        args.sessionId
+          ? db.delete(schema.experimentPairs).where(eq(schema.experimentPairs.sessionId, args.sessionId))
+          : db.delete(schema.experimentPairs),
+        args.sessionId
+          ? db.delete(schema.experimentMeasurements).where(eq(schema.experimentMeasurements.sessionId, args.sessionId))
+          : db.delete(schema.experimentMeasurements),
+      ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+      ctx.invalidateQueries();
+      return {
+        deletedMeasurements: mCount?.n ?? 0,
+        deletedPairs: pCount?.n ?? 0,
+      };
+    },
+  }),
+
+  exportExperiments: defineAction({
+    description:
+      "실험 결과를 JSON(측정·쌍·configuration·분석 요약) 또는 CSV(측정 표)로 내보낸다.",
+    request: z.object({ format: z.enum(["json", "csv"]) }).strict(),
+    response: z.object({
+      format: z.enum(["json", "csv"]),
+      content: z.string(),
+      count: z.number(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const { measurements, pairs, corruptCount } = await loadAllExperiments(ctx);
+      if (args.format === "csv") {
+        return {
+          format: args.format,
+          count: measurements.length,
+          content: measurementsToCsv(measurements),
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const configRows = await db
+        .select()
+        .from(schema.experimentConfigs)
+        .orderBy(asc(schema.experimentConfigs.id));
+      const prefRows = await db
+        .select()
+        .from(schema.preferencePairs)
+        .orderBy(asc(schema.preferencePairs.id));
+      const analysis = analyzeExperiments(measurements, {
+        pairs,
+        preferencePairs: prefRows.map((r) => ({
+          choice: r.choice,
+          featuresA: parseJsonField<Record<string, number>>(r.featuresA, {}).value,
+          featuresB: parseJsonField<Record<string, number>>(r.featuresB, {}).value,
+        })),
+      });
+      return {
+        format: args.format,
+        count: measurements.length,
+        content: JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            note: "실험 데이터는 일일 대표 기록·개인 기준선과 분리되어 있으며 원본 사진은 포함되지 않습니다.",
+            corruptCount,
+            measurements,
+            pairs,
+            configs: configRows.map((r) => ({
+              id: r.id,
+              name: r.name,
+              params: parseJsonField(r.params, {}).value,
+              createdAt: r.createdAt.toISOString(),
+              updatedAt: r.updatedAt.toISOString(),
+            })),
+            analysis: {
+              overview: analysis.overview,
+              sessions: analysis.sessions,
+              determinism: analysis.determinism,
+              features: analysis.features,
+              calibration: analysis.calibration,
+              legacyComparison: analysis.legacyComparison,
+              preference: {
+                experimentHybrid: analysis.preference.experimentHybrid,
+                experimentLegacy: analysis.preference.experimentLegacy,
+              },
+              conditionSensitivity: analysis.conditionSensitivity,
+              covariateCorrelations: analysis.covariateCorrelations,
+              correlations: analysis.correlations,
+            },
+          },
+          null,
+          2,
+        ),
+      };
+    },
+  }),
+
+  saveExperimentConfig: defineAction({
+    description:
+      "실험용 스코어링 파라미터 configuration을 이름으로 저장한다. 프로덕션 기본값에는 적용되지 않는다.",
+    request: z
+      .object({
+        name: z.string().trim().min(1).max(60),
+        params: scoringParamsSchema,
+      })
+      .strict(),
+    response: z.object({
+      config: z.object({
+        id: z.number(),
+        name: z.string(),
+        params: scoringParamsSchema,
+        createdAt: z.string(),
+        updatedAt: z.string(),
+      }),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const allowed = new Set([...FEATURE_KEYS, ...Object.keys(VISUAL_RANGES)]);
+      for (const k of Object.keys(args.params.featureWeightMultipliers ?? {})) {
+        if (!allowed.has(k)) fail("UNKNOWN_FEATURE", `허용되지 않은 feature예요: ${k}`);
+      }
+      const resolved = resolveScoringParams(args.params as ScoringParams);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .insert(schema.experimentConfigs)
+        .values({
+          name: args.name,
+          params: JSON.stringify(resolved),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: schema.experimentConfigs.name,
+          set: { params: JSON.stringify(resolved), updatedAt: new Date() },
+        })
+        .returning();
+      if (!row) fail("SAVE_FAILED", "실험 configuration을 저장하지 못했어요.");
+      ctx.invalidateQueries();
+      return {
+        config: {
+          id: row.id,
+          name: row.name,
+          params: parseJsonField(row.params, {}).value as z.infer<typeof scoringParamsSchema>,
+          createdAt: row.createdAt.toISOString(),
+          updatedAt: row.updatedAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  listExperimentConfigs: defineAction({
+    description: "저장된 실험용 파라미터 configuration 목록을 조회한다.",
+    request: z.object({}).strict(),
+    response: z.object({
+      configs: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          params: scoringParamsSchema,
+          createdAt: z.string(),
+          updatedAt: z.string(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.experimentConfigs)
+        .orderBy(desc(schema.experimentConfigs.updatedAt))
+        .limit(100);
+      return {
+        configs: rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          params: parseJsonField(r.params, {}).value as z.infer<typeof scoringParamsSchema>,
+          createdAt: r.createdAt.toISOString(),
+          updatedAt: r.updatedAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  deleteExperimentConfig: defineAction({
+    description: "실험용 파라미터 configuration 하나를 삭제한다.",
+    request: z.object({ id: z.number().int().positive() }).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.experimentConfigs)
+        .where(eq(schema.experimentConfigs.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listPreferencePairs: defineAction({
+    description:
+      "저장된 pairwise preference 파생 쌍을 평가 지표 계산용으로 조회한다. 사진은 포함되지 않는다.",
+    request: z.object({}).strict(),
+    response: z.object({
+      pairs: z.array(
+        z.object({
+          choice: z.enum(["a", "b", "tie"]),
+          featuresA: z.record(z.string(), z.number()),
+          featuresB: z.record(z.string(), z.number()),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.preferencePairs)
+        .orderBy(asc(schema.preferencePairs.id))
+        .limit(2000);
+      return {
+        pairs: rows.map((r) => ({
+          choice: r.choice,
+          featuresA: parseJsonField<Record<string, number>>(r.featuresA, {}).value,
+          featuresB: parseJsonField<Record<string, number>>(r.featuresB, {}).value,
+        })),
+      };
+    },
+  }),
+
+  analyzeStyleVision: defineAction({
+    description:
+      "촬영 전 명시적으로 동의한 경우에만 얼굴·스타일 ROI 사진을 플랫폼 멀티모달 모델로 분석해 rubric 기반 Vision 카테고리 점수와 스타일링 조언을 반환한다. 사진은 저장하지 않으며, 저장된 기록이 있으면 서버가 로컬 점수를 재계산해 enhanced 점수를 canonical하게 적용한다.",
+    request: z
+      .object({
+        consent: z.literal(true),
+        measurementId: z.string().min(8).max(80).optional(),
+        image: z.object({
+          dataBase64: z.string().min(100).max(3_000_000),
+          mimeType: z.string(),
+        }),
+        faceImage: z
+          .object({
+            dataBase64: z.string().min(100).max(3_000_000),
+            mimeType: z.string(),
+          })
+          .nullable()
+          .optional(),
+        referenceImage: z
+          .object({
+            dataBase64: z.string().min(100).max(3_000_000),
+            mimeType: z.string(),
+          })
+          .nullable()
+          .optional(),
+        occasion: z.string().max(40).nullable().optional(),
+        desiredStyle: z.string().max(60).nullable().optional(),
+        makeup: z.boolean().nullable().optional(),
+        scoreSummary: z.string().max(1500).optional(),
+        /** 기록이 없는 세션(수정 후 재촬영 등) 표시용 로컬 카테고리.
+         * 저장된 기록이 있으면 서버 재계산값이 우선한다. */
+        localCategories: z
+          .object({
+            harmony: z.number().min(0).max(100).nullable(),
+            skin: z.number().min(0).max(100).nullable(),
+          })
+          .optional(),
+      })
+      .strict(),
+    response: z.object({
+      advisorVersion: z.string(),
+      rubricVersion: z.string(),
+      visionModelVersion: z.string(),
+      promptVersion: z.string(),
+      advice: appearanceAdviceSchema,
+      rubric: z.record(
+        z.string(),
+        z.object({
+          subCriteria: z.array(
+            z.object({
+              key: z.string(),
+              label: z.string(),
+              level: z.number().int().min(0).max(4).nullable(),
+              evidence: z.string(),
+            }),
+          ),
+          confidence: z.number(),
+          limitations: z.array(z.string()),
+        }),
+      ),
+      categoryScores: z.object({
+        harmony: z.number().nullable(),
+        skin: z.number().nullable(),
+        hairFraming: z.number().nullable(),
+        colorStyling: z.number().nullable(),
+        vibe: z.number().nullable(),
+      }),
+      enhancedScore: z.number().nullable(),
+      complete: z.boolean(),
+      visionStatus: z.enum(["ready", "partial", "cancelled"]),
+      persisted: z.boolean(),
+      record: checkRecord.nullable(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+
+      // 멱등성: 같은 measurementId로 이미 완료된 Vision 결과가 있으면
+      // 모델을 다시 호출하지 않고 저장된 결과를 반환한다.
+      if (args.measurementId) {
+        const [prior] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        if (prior) {
+          const snap = parseJsonField<Record<string, unknown> | null>(
+            prior.snapshot,
+            null,
+          ).value;
+          const v3 =
+            snap && typeof snap.v3 === "object" && snap.v3
+              ? (snap.v3 as Record<string, unknown>)
+              : null;
+          if (
+            v3 &&
+            v3.visionAnalysisStatus === "ready" &&
+            v3.rubric &&
+            v3.advice &&
+            v3.categoryScores
+          ) {
+            const record = parseRow(prior).record;
+            return {
+              advisorVersion: ADVISOR_VERSION,
+              rubricVersion: RUBRIC_VERSION,
+              visionModelVersion: VISION_MODEL_VERSION,
+              promptVersion: VISION_PROMPT_VERSION,
+              advice: v3.advice as z.infer<typeof appearanceAdviceSchema>,
+              rubric: v3.rubric as VisionRubric,
+              categoryScores: record.categoryScores ?? {
+                harmony: null, skin: null, hairFraming: null,
+                colorStyling: null, vibe: null,
+              },
+              enhancedScore: record.enhancedScore,
+              complete: true,
+              visionStatus: "ready" as const,
+              persisted: true,
+              record,
+            };
+          }
+          if (v3 && v3.visionAnalysisStatus === "cancelled") {
+            fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+          }
+        }
+      }
+
+      const images: {
+        dataBase64: string;
+        mimeType: "image/jpeg" | "image/png";
+        caption: string;
+      }[] = [];
+      const pushImage = (
+        img: { dataBase64: string; mimeType: string },
+        caption: string,
+      ) => {
+        if (img.mimeType !== "image/jpeg" && img.mimeType !== "image/png") {
+          fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
+        }
+        images.push({
+          dataBase64: img.dataBase64,
+          mimeType: img.mimeType as "image/jpeg" | "image/png",
+          caption,
+        });
+      };
+      pushImage(args.image, "현재 모습 (Style ROI: 얼굴·헤어·목선·상의 일부)");
+      if (args.faceImage) {
+        pushImage(args.faceImage, "현재 모습 (Face ROI: 얼굴 중심 확대)");
+      }
+      if (args.referenceImage) {
+        pushImage(args.referenceImage, "사용자가 평소 잘 나왔다고 생각하는 참고 사진");
+      }
+      const contextLines = [
+        args.occasion ? `외출 목적: ${args.occasion}` : null,
+        args.desiredStyle ? `원하는 분위기: ${args.desiredStyle}` : null,
+        args.makeup === true
+          ? "사용자 신고: 현재 메이크업 한 상태"
+          : args.makeup === false
+            ? "사용자 신고: 현재 메이크업 안 한 상태 (화장을 강요하지 말 것)"
+            : null,
+        args.scoreSummary
+          ? `로컬 정량 측정 요약 (기본 분석, 이 값을 바꾸지 말 것): ${args.scoreSummary}`
+          : null,
+        args.referenceImage
+          ? "마지막 이미지는 참고 사진이다. 같은 부위를 비교해 오늘 달라진 점을 설명하라."
+          : "참고 사진은 없다. 평소 모습과의 비교는 정량 측정 요약 범위에서만 하라.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const rubricCategorySchema = (keys: string[]) =>
+        z.object({
+          subCriteria: z
+            .array(
+              z.object({
+                key: z.enum(keys as [string, ...string[]]),
+                level: z.number().int().min(0).max(4).nullable(),
+                evidence: z.string().max(300),
+              }),
+            )
+            .min(1)
+            .max(3),
+          confidence: z.number().min(0).max(1),
+          limitations: z.array(z.string().max(300)).max(4),
+        });
+      const visionOutputSchema = z.object({
+        advice: appearanceAdviceSchema,
+        rubric: z.object({
+          harmony: rubricCategorySchema(RUBRIC_SUB_CRITERIA.harmony.map((c) => c.key)),
+          skin: rubricCategorySchema(RUBRIC_SUB_CRITERIA.skin.map((c) => c.key)),
+          hairFraming: rubricCategorySchema(RUBRIC_SUB_CRITERIA.hairFraming.map((c) => c.key)),
+          colorStyling: rubricCategorySchema(RUBRIC_SUB_CRITERIA.colorStyling.map((c) => c.key)),
+          vibe: rubricCategorySchema(RUBRIC_SUB_CRITERIA.vibe.map((c) => c.key)),
+        }),
+      });
+      const rubricGuide = (
+        Object.entries(RUBRIC_SUB_CRITERIA) as [
+          NeujohCategoryKey,
+          { key: string; label: string }[],
+        ][]
+      )
+        .map(
+          ([cat, subs]) =>
+            `- ${cat}: ${subs.map((sub) => `${sub.key}(${sub.label})`).join(", ")}`,
+        )
+        .join("\n");
+
+      const output = await ctx.inference.complete(
+        [
+          "첨부한 현재 모습 사진을 보고 (1) 영역별 rubric 평가와 (2) 외출 직전 바로 수정할 수 있는 스타일링 조언을 구조화해 반환하라.",
+          "",
+          contextLines,
+          "",
+          "Rubric 세부 기준:",
+          rubricGuide,
+          "",
+          "Rubric 규칙:",
+          "- 각 세부 기준에 0~4 level을 매긴다. 0=조화가 매우 제한적, 1=개선 여지가 큼, 2=일반적으로 조화로움, 3=높은 수준의 조화, 4=해당 스타일에서 매우 뛰어난 조화.",
+          "- level 2가 보통의 좋은 상태다. 모든 항목에 3~4를 주지 마라. level 4는 드물어야 한다.",
+          "- 정보가 부족한 세부 기준(예: 상의가 안 보임, 헤어가 프레임 밖)은 0점이 아니라 level=null로 둔다.",
+          "- 각 level에는 사진에서 실제로 관찰한 근거(evidence)를 쓴다. 근거 없는 점수를 만들지 않는다.",
+          "- 표정의 자연스러움·미소 여부는 매력 평가 기준이 아니다. 무표정·미소·시크한 표정 어느 쪽도 가산·감점하지 않는다.",
+          "- 특정 얼굴형·피부색·성별 표현·획일적인 미적 이상을 기준으로 삼지 않는다. 특징적인 이목구비와 개성 있는 스타일링도 높게 평가할 수 있다.",
+          "- 피부색의 밝기 자체, 화장 여부, 특정 스타일 자체를 가산·감점 기준으로 쓰지 않는다.",
+          "- 배경, 고가의 의류, 사진 필터, 카메라 성능이 점수를 지배하지 않게 한다.",
+          "- 로컬 측정에서 국소 붉은기·잡티가 확인됐다는 요약이 있으면 skin rubric에서 이를 근거 없이 무시하지 않는다.",
+          "- confidence는 검증된 확률이 아니라 근거 충분성 heuristic(0..1)이다.",
+          "",
+          "조언 규칙:",
+          "- 이미지에서 실제로 관찰되는 것만 말한다. 착장이 보이지 않으면 outfitVisible=false로 두고 옷 색상을 지어내지 않는다.",
+          "- 부위별(눈썹, 눈매, 눈 밑, 볼, 입술, 턱·하관, 헤어스타일, 착장 조화)로 observation, visualEffect, evidence를 쓴다.",
+          "- 추천은 지금 상태에서 최소 수정으로 가능한 것만: 립 컬러(스와치 hex 포함), 헤어(묶기/풀기/가르마/옆머리 등 현재 길이에서 가능한 것), 메이크업 조정, 착장 조화, 그루밍.",
+          "- 시술·성형·다이어트·장기 피부 관리·건강 상태 추정은 제안하지 않는다. 누구에게나 맞는 일반 조언을 피한다.",
+          "- 조명·자동 노출·화이트밸런스 영향 가능성은 limitations에 적는다. 단일 사진으로 퍼스널 컬러를 확정하지 않는다.",
+          "- 모든 텍스트는 한국어로, 부정적 외모 표현 없이 구체적으로 쓴다.",
+        ].join("\n"),
+        {
+          schema: visionOutputSchema,
+          system:
+            "너는 개인 스타일링 어드바이저이자 시각 인상 평가자다. 느좋력은 현재 얼굴과 스타일링이 얼마나 매력적이고 조화로우며 감각적인 인상을 주는지를 뜻한다. 평소 대비 컨디션이나 건강 상태가 아니다. rubric level과 관찰 근거만 반환하고 전체 점수는 만들지 않는다.",
+          images,
+          timeout_secs: 120,
+        },
+      );
+
+      const labelOf = (cat: NeujohCategoryKey, key: string) =>
+        RUBRIC_SUB_CRITERIA[cat].find((c) => c.key === key)?.label ?? key;
+      const rubric = Object.fromEntries(
+        (Object.keys(RUBRIC_SUB_CRITERIA) as NeujohCategoryKey[]).map((cat) => [
+          cat,
+          {
+            subCriteria: output.rubric[cat].subCriteria.map((sub) => ({
+              key: sub.key,
+              label: labelOf(cat, sub.key),
+              level: sub.level as VisionRubric[NeujohCategoryKey]["subCriteria"][number]["level"],
+              evidence: sub.evidence,
+            })),
+            confidence: output.rubric[cat].confidence,
+            limitations: output.rubric[cat].limitations,
+          },
+        ]),
+      ) as VisionRubric;
+      const advice = {
+        ...output.advice,
+        recommendations: [...output.advice.recommendations].sort(
+          (a, b) => b.priority - a.priority,
+        ),
+      };
+
+      // canonical 적용: 저장된 기록이 있으면 로컬 H·S를 서버가 snapshot
+      // feature에서 재계산한다 (클라이언트가 보낸 점수를 신뢰하지 않음).
+      let local = args.localCategories ?? { harmony: null, skin: null };
+      let persisted = false;
+      let record: CheckRecordOut | null = null;
+      let visionStatus: "ready" | "partial" | "cancelled" = "partial";
+
+      if (args.measurementId) {
+        const [row] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        if (row && row.algorithmVersion === ALGORITHM_VERSION) {
+          const snap = parseJsonField<Record<string, unknown> | null>(
+            row.snapshot,
+            null,
+          ).value;
+          const v3 =
+            snap && typeof snap.v3 === "object" && snap.v3
+              ? (snap.v3 as Record<string, unknown>)
+              : null;
+          if (v3 && v3.visionAnalysisStatus === "cancelled") {
+            // 분석 중 동의 철회: 결과를 기록에 적용하지 않는다
+            const combined = combineVisionScore(local, rubric);
+            return {
+              advisorVersion: ADVISOR_VERSION,
+              rubricVersion: RUBRIC_VERSION,
+              visionModelVersion: VISION_MODEL_VERSION,
+              promptVersion: VISION_PROMPT_VERSION,
+              advice,
+              rubric,
+              categoryScores: combined.categories,
+              enhancedScore: null,
+              complete: false,
+              visionStatus: "cancelled" as const,
+              persisted: false,
+              record: parseRow(row).record,
+            };
+          }
+          if (snap && v3) {
+            const visualRaw =
+              typeof snap.visualRawFeatures === "object" && snap.visualRawFeatures
+                ? (snap.visualRawFeatures as Record<string, unknown>)
+                : {};
+            const visualRel =
+              typeof snap.visualReliability === "object" && snap.visualReliability
+                ? (snap.visualReliability as Record<string, unknown>)
+                : {};
+            const featRel =
+              typeof snap.featureReliability === "object" && snap.featureReliability
+                ? (snap.featureReliability as Record<string, unknown>)
+                : {};
+            const visual: Partial<Record<VisualKey, MeasuredFeature>> = {};
+            for (const k of Object.keys(VISUAL_RANGES) as VisualKey[]) {
+              const v = visualRaw[k];
+              visual[k] = {
+                value: isNum(v) ? v : null,
+                reliability: isNum(visualRel[k]) ? (visualRel[k] as number) : 0,
+                valid: isNum(v),
+                reasons: [],
+              };
+            }
+            const measured: Record<string, MeasuredFeature> = {};
+            const feats =
+              typeof snap.features === "object" && snap.features
+                ? (snap.features as Record<string, unknown>)
+                : {};
+            for (const k of FEATURE_KEYS) {
+              const v = feats[k];
+              measured[k] = {
+                value: isNum(v) ? v : null,
+                reliability: isNum(featRel[k]) ? (featRel[k] as number) : 0,
+                valid: isNum(v) && isValidFeatureValue(k, v),
+                reasons: [],
+              };
+            }
+            const recomputed = computeLocalCategories(visual, measured);
+            local = { harmony: recomputed.harmony, skin: recomputed.skin };
+            const combined = combineVisionScore(local, rubric);
+            visionStatus = combined.complete ? "ready" : "partial";
+            const nextSnap = {
+              ...snap,
+              v3: {
+                ...v3,
+                scoreKind: combined.complete ? "enhanced" : "basic",
+                enhancedScore: combined.enhancedScore,
+                categoryScores: combined.categories,
+                visionCategories: combined.visionCategories,
+                generalizedScore: combined.generalizedScore,
+                visionAnalysisStatus: visionStatus,
+                rubricVersion: RUBRIC_VERSION,
+                visionModelVersion: VISION_MODEL_VERSION,
+                promptVersion: VISION_PROMPT_VERSION,
+                rubric,
+                advice,
+                visionCompletedAt: Date.now(),
+              },
+            };
+            // revision guard: 동시 저장과 경합하면 적용하지 않고 현재 기록 반환.
+            // 기준선 revision은 건드리지 않는다 (Vision이 기준선을 중복 갱신하지 않음).
+            const updated = await db
+              .update(schema.checks)
+              .set({
+                ...(combined.complete && combined.enhancedScore != null
+                  ? { score: combined.enhancedScore, status: "valid" as const }
+                  : {}),
+                snapshot: JSON.stringify(nextSnap),
+                revision: sql`${schema.checks.revision} + 1`,
+                updatedAt: new Date(),
+              })
+              .where(
+                and(
+                  eq(schema.checks.id, row.id),
+                  eq(schema.checks.revision, row.revision),
+                ),
+              )
+              .returning();
+            if (updated.length) {
+              persisted = true;
+              record = parseRow(updated[0] as CheckRow).record;
+              ctx.invalidateQueries();
+            } else {
+              const [current] = await db
+                .select()
+                .from(schema.checks)
+                .where(eq(schema.checks.id, row.id));
+              record = current ? parseRow(current).record : null;
+            }
+            return {
+              advisorVersion: ADVISOR_VERSION,
+              rubricVersion: RUBRIC_VERSION,
+              visionModelVersion: VISION_MODEL_VERSION,
+              promptVersion: VISION_PROMPT_VERSION,
+              advice,
+              rubric,
+              categoryScores: combined.categories,
+              enhancedScore: combined.enhancedScore,
+              complete: combined.complete,
+              visionStatus,
+              persisted,
+              record,
+            };
+          }
+        }
+      }
+
+      // 기록이 없는 세션: 표시용 결합만 수행하고 저장하지 않는다
+      const combined = combineVisionScore(local, rubric);
+      return {
+        advisorVersion: ADVISOR_VERSION,
+        rubricVersion: RUBRIC_VERSION,
+        visionModelVersion: VISION_MODEL_VERSION,
+        promptVersion: VISION_PROMPT_VERSION,
+        advice,
+        rubric,
+        categoryScores: combined.categories,
+        enhancedScore: combined.enhancedScore,
+        complete: combined.complete,
+        visionStatus: combined.complete ? ("ready" as const) : ("partial" as const),
+        persisted: false,
+        record: null,
+      };
+    },
+  }),
+
+  cancelVisionAnalysis: defineAction({
+    description:
+      "Vision 분석 동의를 철회한다. 아직 완료되지 않은 분석은 기록에 적용되지 않도록 cancelled 상태로 표시한다.",
+    request: z
+      .object({ measurementId: z.string().min(8).max(80) })
+      .strict(),
+    response: z.object({ ok: z.boolean(), applied: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.checks)
+        .where(eq(schema.checks.measurementId, args.measurementId));
+      if (!row) return { ok: true, applied: false };
+      const snap = parseJsonField<Record<string, unknown> | null>(
+        row.snapshot,
+        null,
+      ).value;
+      const v3 =
+        snap && typeof snap.v3 === "object" && snap.v3
+          ? (snap.v3 as Record<string, unknown>)
+          : null;
+      if (!snap || !v3 || v3.visionAnalysisStatus === "ready") {
+        return { ok: true, applied: false };
+      }
+      const nextSnap = {
+        ...snap,
+        v3: { ...v3, visionAnalysisStatus: "cancelled" },
+      };
+      const updated = await db
+        .update(schema.checks)
+        .set({
+          snapshot: JSON.stringify(nextSnap),
+          revision: sql`${schema.checks.revision} + 1`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision)),
+        )
+        .returning();
+      if (updated.length) ctx.invalidateQueries();
+      return { ok: true, applied: updated.length > 0 };
+    },
+  }),
+
+  saveSettings: defineAction({
+    description: "랜덤 체크 알림 설정(활성화 여부와 시간대)을 저장한다.",
+    request: settingsShape,
+    response: z.object({ settings: settingsShape }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .insert(schema.settings)
+        .values({ id: 1, alarmEnabled: args.alarmEnabled, alarmSlot: args.alarmSlot })
+        .onConflictDoUpdate({
+          target: schema.settings.id,
+          set: { alarmEnabled: args.alarmEnabled, alarmSlot: args.alarmSlot },
+        })
+        .returning();
+      ctx.invalidateQueries();
+      return {
+        settings: {
+          alarmEnabled: row?.alarmEnabled ?? args.alarmEnabled,
+          alarmSlot: row?.alarmSlot ?? args.alarmSlot,
+        },
+      };
+    },
+  }),
+} satisfies ActionsModule;
