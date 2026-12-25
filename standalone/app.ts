@@ -404,6 +404,7 @@ export function createApp(deps: AppDeps): App {
           staging: auth.mode === "staging",
           persistentRecords: persistent,
           visionConfigured: visionConfig.apiKey !== null,
+          visionEngine: visionConfig.engine,
           evaluationEnabled: evalEnabled,
           dbReady,
           ...(envIssues.length > 0 ? { issues: envIssues } : {}),
@@ -422,6 +423,7 @@ export function createApp(deps: AppDeps): App {
         persistentRecords: persistent,
         evaluationEnabled: evalEnabled,
         visionConfigured: visionConfig.apiKey !== null,
+        visionEngine: visionConfig.engine,
         apiBaseUrl: "",
       };
       return new Response(

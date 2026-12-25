@@ -26,6 +26,10 @@
 import { z } from "zod";
 import { SlidingWindowLimiter } from "./limits";
 import type { InferenceOptions } from "./shims/space-sdk";
+import {
+  estimateCostUsd,
+  type ModelPrice,
+} from "../server/src/shared/vlmEngine";
 
 export interface VisionConfig {
   apiKey: string | null;
@@ -36,6 +40,16 @@ export interface VisionConfig {
   globalDailyLimit: number;
   /** 재시도를 포함한 총시간 예산. Vercel 함수 60초 한도 안에 둔다. */
   totalTimeoutMs: number;
+  /**
+   * 평가 엔진 선택. 기본 legacy(neujoh-4.0.0 rubric 결합).
+   * vlm-lite는 경량 VLM 단일 호출 엔진(neujoh-vlm-1.0.0)으로,
+   * 실측 비교 완료 전까지 명시 설정 시에만 활성화된다.
+   */
+  engine: "legacy" | "vlm-lite";
+  /** 월 비용 상한(USD, 추정). 0이면 상한 없음. 초과 시 Vision만 거부. */
+  monthlyCostLimitUsd: number;
+  /** 모델 가격 override (가격표 변경 시). null이면 내장 표 사용. */
+  priceOverride: ModelPrice | null;
 }
 
 function envInt(
@@ -52,6 +66,9 @@ export function visionConfigFromEnv(
 ): VisionConfig {
   const onVercel = Boolean(env.VERCEL);
   const timeoutMs = envInt(env, "VISION_TIMEOUT_MS", onVercel ? 50_000 : 90_000);
+  const priceIn = Number(env.VISION_PRICE_INPUT_USD_PER_1M ?? "");
+  const priceOut = Number(env.VISION_PRICE_OUTPUT_USD_PER_1M ?? "");
+  const monthlyLimit = Number(env.VISION_MONTHLY_COST_LIMIT_USD ?? "");
   return {
     apiKey: env.VISION_API_KEY ?? null,
     baseUrl: (env.VISION_API_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, ""),
@@ -61,7 +78,47 @@ export function visionConfigFromEnv(
     globalDailyLimit: envInt(env, "VISION_GLOBAL_DAILY_LIMIT", 500),
     // Vercel에서는 함수 한도(60초)를 넘지 않게 강제 캡한다 (RT-03).
     totalTimeoutMs: onVercel ? Math.min(timeoutMs, 50_000) : Math.min(timeoutMs, 120_000),
+    engine: env.VISION_ENGINE === "vlm-lite" ? "vlm-lite" : "legacy",
+    monthlyCostLimitUsd:
+      Number.isFinite(monthlyLimit) && monthlyLimit > 0 ? monthlyLimit : 0,
+    priceOverride:
+      Number.isFinite(priceIn) && priceIn >= 0 &&
+      Number.isFinite(priceOut) && priceOut >= 0 &&
+      (env.VISION_PRICE_INPUT_USD_PER_1M || env.VISION_PRICE_OUTPUT_USD_PER_1M)
+        ? { inputUsdPer1M: priceIn, outputUsdPer1M: priceOut }
+        : null,
   };
+}
+
+/* 월 비용 추정 누적 (인메모리, 단일 프로세스 기준).
+ * 제공자 usage 응답으로 추정하며 실제 청구액과 다를 수 있다.
+ * Vercel staging에서는 인스턴스별로 느슨해진다. */
+let monthlyCostUsd = 0;
+let monthlyCostMonth = "";
+
+export function recordVisionUsage(
+  config: VisionConfig,
+  usage: { inputTokens: number | null; outputTokens: number | null },
+  now = new Date(),
+): number | null {
+  const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
+  if (month !== monthlyCostMonth) {
+    monthlyCostMonth = month;
+    monthlyCostUsd = 0;
+  }
+  const cost = estimateCostUsd(config.model, usage, config.priceOverride);
+  if (cost != null) monthlyCostUsd += cost;
+  return cost;
+}
+
+export function monthlyCostExceeded(
+  config: VisionConfig,
+  now = new Date(),
+): boolean {
+  if (config.monthlyCostLimitUsd <= 0) return false;
+  const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
+  if (month !== monthlyCostMonth) return false;
+  return monthlyCostUsd >= config.monthlyCostLimitUsd;
 }
 
 // 시도 단위 카운터. 설정값이 바뀌면 새 limiter로 교체한다 (테스트 포함).
@@ -189,6 +246,11 @@ async function completeWithinBudget<T>(
     .join("\n");
   if (captions) content.push({ type: "text", text: captions });
 
+  if (monthlyCostExceeded(config)) {
+    throw new Error(
+      "VISION_RATE_LIMITED: 이번 달 AI 맞춤 분석 사용 한도에 도달했어요. 기본 분석은 그대로예요.",
+    );
+  }
   let lastErrorKind = "unknown";
   // bounded retry: 네트워크/5xx/스키마 불일치 시 최대 2회 재시도하되,
   // 총시간 예산을 넘기지 않고 각 시도를 캡에 기록한다.
@@ -214,6 +276,8 @@ async function completeWithinBudget<T>(
             { role: "user", content },
           ],
           response_format: { type: "json_object" },
+          // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
+          max_tokens: 1500,
         }),
         signal: AbortSignal.timeout(remainingMs),
       });
@@ -238,7 +302,30 @@ async function completeWithinBudget<T>(
       }
       const body = (await res.json()) as {
         choices?: { message?: { content?: string } }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
+      // 실제 token usage·추정 비용 기록 (민감정보 없음).
+      const usage = {
+        inputTokens:
+          typeof body.usage?.prompt_tokens === "number"
+            ? body.usage.prompt_tokens
+            : null,
+        outputTokens:
+          typeof body.usage?.completion_tokens === "number"
+            ? body.usage.completion_tokens
+            : null,
+      };
+      const costUsd = recordVisionUsage(config, usage);
+      console.info(
+        JSON.stringify({
+          event: "vision_usage",
+          model: config.model,
+          engine: config.engine,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          estimatedCostUsd: costUsd,
+        }),
+      );
       const raw = body.choices?.[0]?.message?.content;
       if (!raw) {
         lastErrorKind = "empty_response";

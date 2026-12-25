@@ -65,6 +65,14 @@ import {
   type VisionRubric,
 } from "./shared/vision";
 import {
+  VLM_ALGORITHM_VERSION,
+  VLM_PROMPT_VERSION,
+  VLM_RUBRIC_VERSION,
+  buildVlmPrompt,
+  computeVlmScore,
+  normalizeVisionEvaluation,
+} from "./shared/vlmEngine";
+import {
   CAPTURE_CONFIG_VERSION,
   baselineEligibleFeatures,
   evaluateCaptureGate,
@@ -3201,6 +3209,206 @@ export const Actions = {
         persisted: false,
         record: null,
       };
+      }
+    },
+  }),
+
+
+  analyzeStyleVisionLite: defineAction({
+    description:
+      "경량 VLM 단일 호출 엔진(neujoh-vlm-1.0.0, feature flag). 이미지 1장으로 카테고리 rubric 평가와 스타일링 추천을 한 번에 받아 서버가 점수를 계산한다. 기존 기록의 대표 점수는 덮어쓰지 않고 snapshot.vlm에 버전과 함께 보관한다. 촬영 전 명시적 동의 필수, 사진은 저장하지 않는다.",
+    request: z
+      .object({
+        consent: z.literal(true),
+        measurementId: z.string().min(8).max(80),
+        image: z.object({
+          dataBase64: z.string().min(100).max(2_000_000),
+          mimeType: z.string(),
+        }),
+        gender: z.enum(["male", "female"]),
+        occasion: z.string().max(40).nullable().optional(),
+        desiredStyle: z.string().max(60).nullable().optional(),
+        stylingContext: stylingContextSchema.nullable().optional(),
+      })
+      .strict(),
+    response: z.object({
+      algorithmVersion: z.string(),
+      promptVersion: z.string(),
+      rubricVersion: z.string(),
+      assessable: z.boolean(),
+      complete: z.boolean(),
+      /** 완전한 VLM 느좋력 (4영역 모두 평가 시에만) */
+      score: z.number().nullable(),
+      /** 부분 평가 참고값 — 완전한 점수와 구분 표시 */
+      partialScore: z.number().nullable(),
+      categoryScores: z.object({
+        harmony: z.number().nullable(),
+        skin: z.number().nullable(),
+        styling: z.number().nullable(),
+        vibe: z.number().nullable(),
+      }),
+      strongestPoint: z.string(),
+      improvementPoint: z.string().nullable(),
+      recommendations: z.array(
+        z.object({
+          category: z.string(),
+          observation: z.string(),
+          action: z.string(),
+          reason: z.string(),
+          estimatedSeconds: z.number().nullable(),
+          colorHex: z.string().optional(),
+        }),
+      ),
+      limitations: z.array(z.string()),
+      persisted: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png") {
+        fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
+      }
+      const claimKey = `${ctx.viewer?.museId ?? ""}:vlm:${args.measurementId}`;
+      const claimedAt = visionInFlight.get(claimKey);
+      if (claimedAt && Date.now() - claimedAt < VISION_CLAIM_STALE_MS) {
+        fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
+      }
+      visionInFlight.set(claimKey, Date.now());
+      try {
+        const db = ctx.db<typeof schema>();
+        const storedProfile = await loadStylingProfile(ctx);
+        // 멱등성: 같은 measurementId의 완료된 VLM 결과가 있으면 재호출하지 않는다.
+        const [prior] = await db
+          .select()
+          .from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        const priorSnap = prior
+          ? parseJsonField<Record<string, unknown> | null>(prior.snapshot, null).value
+          : null;
+        const priorVlm =
+          priorSnap && typeof priorSnap.vlm === "object" && priorSnap.vlm
+            ? (priorSnap.vlm as Record<string, unknown>)
+            : null;
+        if (priorVlm && priorVlm.status === "ready" && priorVlm.result) {
+          return priorVlm.result as {
+            algorithmVersion: string; promptVersion: string; rubricVersion: string;
+            assessable: boolean; complete: boolean; score: number | null;
+            partialScore: number | null;
+            categoryScores: { harmony: number | null; skin: number | null; styling: number | null; vibe: number | null };
+            strongestPoint: string; improvementPoint: string | null;
+            recommendations: { category: string; observation: string; action: string; reason: string; estimatedSeconds: number | null; colorHex?: string }[];
+            limitations: string[]; persisted: boolean;
+          };
+        }
+        if (priorVlm && priorVlm.status === "cancelled") {
+          fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+        }
+        const resolved = resolveStylingContext(storedProfile, args.stylingContext, {
+          occasion: args.occasion ?? null,
+          desiredStyle: args.desiredStyle ?? null,
+          makeup: null,
+        });
+        const { system, prompt } = buildVlmPrompt({
+          gender: args.gender,
+          preferredCategories: resolved.context.preferredCategories,
+          excludedCategories: resolved.context.excludedCategories,
+          occasion: resolved.context.occasion ?? args.occasion ?? null,
+          desiredVibe: resolved.context.desiredVibe ?? args.desiredStyle ?? null,
+          makeupPreference: resolved.context.makeupPreference ?? null,
+        });
+        const scoreSchema = z.number().min(0).max(10).nullable();
+        const outputSchema = z.object({
+          assessable: z.boolean(),
+          scores: z.object({
+            harmony: scoreSchema,
+            skin: scoreSchema,
+            styling: scoreSchema,
+            vibe: scoreSchema,
+          }),
+          observations: z.object({
+            strongestPoint: z.string().max(300),
+            improvementPoint: z.string().max(300).nullable(),
+          }),
+          recommendations: z
+            .array(
+              z.object({
+                category: z.string().max(40),
+                observation: z.string().max(300),
+                action: z.string().max(300),
+                reason: z.string().max(300),
+                estimatedSeconds: z.number().min(0).max(3600).nullable(),
+                colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+              }),
+            )
+            .max(3),
+          limitations: z.array(z.string().max(300)).max(4),
+        });
+        const raw = await ctx.inference.complete(prompt, {
+          schema: outputSchema,
+          system,
+          images: [
+            {
+              dataBase64: args.image.dataBase64,
+              mimeType: args.image.mimeType as "image/jpeg" | "image/png",
+              caption: "현재 모습 (얼굴·헤어·상의 포함)",
+            },
+          ],
+          timeout_secs: 30,
+        });
+        const evaluation = normalizeVisionEvaluation(raw);
+        if (!evaluation) fail("VISION_FAILED", "AI 맞춤 분석 결과를 해석하지 못했어요.");
+        const scored = computeVlmScore(evaluation);
+        const result = {
+          algorithmVersion: VLM_ALGORITHM_VERSION,
+          promptVersion: VLM_PROMPT_VERSION,
+          rubricVersion: VLM_RUBRIC_VERSION,
+          assessable: evaluation.assessable,
+          complete: scored.complete,
+          score: scored.score,
+          partialScore: scored.partialScore,
+          categoryScores: scored.categoryScores,
+          strongestPoint: evaluation.observations.strongestPoint,
+          improvementPoint: evaluation.observations.improvementPoint,
+          recommendations: evaluation.recommendations,
+          limitations: evaluation.limitations,
+          persisted: false,
+        };
+        // 저장된 기록이 있으면 snapshot.vlm에만 보관한다. 대표 점수와
+        // 기준선은 건드리지 않는다 (버전 간 점수 혼합 방지, rollback 가능).
+        if (prior && priorSnap) {
+          const nextSnap = {
+            ...priorSnap,
+            vlm: {
+              status: "ready",
+              algorithmVersion: VLM_ALGORITHM_VERSION,
+              promptVersion: VLM_PROMPT_VERSION,
+              rubricVersion: VLM_RUBRIC_VERSION,
+              evaluation,
+              result: { ...result, persisted: true },
+              completedAt: Date.now(),
+            },
+          };
+          const updated = await db
+            .update(schema.checks)
+            .set({
+              snapshot: JSON.stringify(nextSnap),
+              revision: sql`${schema.checks.revision} + 1`,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(schema.checks.id, prior.id),
+                eq(schema.checks.revision, prior.revision),
+              ),
+            )
+            .returning();
+          if (updated.length) {
+            result.persisted = true;
+            ctx.invalidateQueries();
+          }
+        }
+        return result;
+      } finally {
+        visionInFlight.delete(claimKey);
       }
     },
   }),

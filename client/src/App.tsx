@@ -506,6 +506,12 @@ export function App() {
   const visionConfigured =
     (globalThis as { __OEMO_CONFIG__?: { visionConfigured?: boolean } })
       .__OEMO_CONFIG__?.visionConfigured !== false;
+  // 경량 VLM 엔진은 서버 feature flag(VISION_ENGINE=vlm-lite) 시에만 켜진다.
+  const visionEngine =
+    (globalThis as { __OEMO_CONFIG__?: { visionEngine?: string } })
+      .__OEMO_CONFIG__?.visionEngine === "vlm-lite"
+      ? "vlm-lite"
+      : "legacy";
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -829,6 +835,115 @@ export function App() {
                 desiredVibe: contextRef.current.desiredStyle,
               } as StylingContext)
             : undefined;
+        if (visionEngine === "vlm-lite" && genderRef.current) {
+          // 경량 VLM 단일 호출: 이미지 1장만 전송한다.
+          const lite = await Promise.race([
+            api.analyzeStyleVisionLite({
+              consent: true,
+              measurementId,
+              image: toImage(payload.styleRoiUrl),
+              gender: genderRef.current,
+              occasion: contextRef.current.occasion,
+              desiredStyle: contextRef.current.desiredStyle,
+              ...(stylingContext ? { stylingContext } : {}),
+            } as Parameters<typeof api.analyzeStyleVisionLite>[0]),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("VISION_TIMEOUT")), 60_000),
+            ),
+          ]);
+          if (visionJobRef.current.measurementId !== measurementId) return;
+          if (visionJobRef.current.phase === "VISION_CANCELLED") return;
+          dispatchVisionJob({
+            type: "vision_ready",
+            measurementId,
+            complete: lite.complete,
+          });
+          const liteAdvice = validateAppearanceAdvice({
+            summary: lite.strongestPoint || "AI 스타일 분석이 완료됐어요.",
+            context: {
+              makeupDetected: null,
+              hairVisible: true,
+              outfitVisible: lite.categoryScores.styling != null,
+              referenceAvailable: false,
+            },
+            observations: [
+              ...(lite.strongestPoint
+                ? [{
+                    region: "전체 인상",
+                    observation: lite.strongestPoint,
+                    baselineDifference: null,
+                    visualEffect: "현재 사진에서 가장 괜찮은 부분이에요.",
+                    evidence: ["AI 스타일 분석"],
+                    confidence: 0.7,
+                  }]
+                : []),
+              ...(lite.improvementPoint
+                ? [{
+                    region: "개선 포인트",
+                    observation: lite.improvementPoint,
+                    baselineDifference: null,
+                    visualEffect: "조금만 손보면 인상이 더 살아날 수 있어요.",
+                    evidence: ["AI 스타일 분석"],
+                    confidence: 0.7,
+                  }]
+                : []),
+            ],
+            recommendations: lite.recommendations.map((rec, i) => ({
+              category: (["hair","skin","brow","makeup","lip","grooming","fashion"].includes(rec.category)
+                ? rec.category
+                : "fashion") as "hair",
+              title: rec.action.slice(0, 120),
+              targetRegion: rec.category,
+              reason: rec.reason,
+              instructions: [rec.action],
+              expectedVisualEffect: rec.reason,
+              estimatedTimeSeconds:
+                rec.estimatedSeconds == null
+                  ? null
+                  : Math.max(5, Math.min(1800, rec.estimatedSeconds)),
+              confidence: 0.7,
+              priority: Math.max(0.1, 1 - i * 0.2),
+              ...(rec.colorHex
+                ? { colorSwatches: [{ name: "추천 컬러", hex: rec.colorHex }] }
+                : {}),
+              observation: rec.observation,
+              recommendation: rec.action,
+            })),
+            limitations: lite.complete
+              ? lite.limitations
+              : [
+                  "일부 영역만 평가된 부분 분석이에요. 완전한 느좋력과 구분해 표시해요.",
+                  ...lite.limitations,
+                ],
+          });
+          setVision((prev) => ({
+            ...prev,
+            phase: lite.complete ? "VISION_READY" : "VISION_PARTIAL",
+            advice: liteAdvice ?? prev.advice,
+            enhancedScore: lite.score,
+            complete: lite.complete,
+            persisted: lite.persisted,
+            error: null,
+          }));
+          if (lite.complete && lite.score != null) {
+            setSession((prev) =>
+              !prev || prev.measurementId !== measurementId
+                ? prev
+                : {
+                    ...prev,
+                    result: {
+                      ...prev.result,
+                      score: lite.score as number,
+                      enhancedScore: lite.score,
+                      scoreKind: "enhanced" as const,
+                      visionStatus: "ready",
+                    },
+                  },
+            );
+            toast("AI 스타일 분석이 완료됐어요");
+          }
+          return;
+        }
         const out = await Promise.race([
           api.analyzeStyleVision({
             consent: true,
@@ -935,7 +1050,7 @@ export function App() {
         }));
       }
     },
-    [dispatchVisionJob, toast, visionConfigured],
+    [dispatchVisionJob, toast, visionConfigured, visionEngine],
   );
 
   const retryVision = useCallback(() => {
