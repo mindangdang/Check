@@ -7,6 +7,7 @@ import {
   classifyModelFailure,
   createSingleFlight,
   guidanceForFailure,
+  normalizeBundledAssetUrl,
   stageForFile,
   stateForFailure,
   stateForStage,
@@ -278,5 +279,30 @@ describe("release readiness: single-flight reset·이미지 상한", () => {
       { type: "image/jpeg" },
     );
     await expect(loadImageFileWithInfo(big)).rejects.toThrow("image decode failed");
+  });
+});
+
+describe("bundled asset URL normalization", () => {
+  test("루트 경로 번들 자산을 /assets/로 보정한다 (Bun 1.3.10)", () => {
+    expect(normalizeBundledAssetUrl("/face_mesh_solution_simd_wasm_bin-abc.wasm"))
+      .toBe("/assets/face_mesh_solution_simd_wasm_bin-abc.wasm");
+    expect(normalizeBundledAssetUrl("./face_mesh-abc.binarypb"))
+      .toBe("/assets/face_mesh-abc.binarypb");
+    expect(normalizeBundledAssetUrl("face_mesh_solution_packed_assets-abc.data"))
+      .toBe("/assets/face_mesh_solution_packed_assets-abc.data");
+  });
+  test("이미 /assets/면 유지한다 (Bun 1.4.4)", () => {
+    expect(normalizeBundledAssetUrl("/assets/face_mesh-abc.wasm"))
+      .toBe("/assets/face_mesh-abc.wasm");
+  });
+  test("외부 URL·blob·data는 그대로 둔다", () => {
+    expect(normalizeBundledAssetUrl("https://cdn.example.com/face_mesh.wasm"))
+      .toBe("https://cdn.example.com/face_mesh.wasm");
+    expect(normalizeBundledAssetUrl("//cdn.example.com/face_mesh.wasm"))
+      .toBe("//cdn.example.com/face_mesh.wasm");
+    expect(normalizeBundledAssetUrl("blob:https://example.com/1234"))
+      .toBe("blob:https://example.com/1234");
+    expect(normalizeBundledAssetUrl("data:application/wasm;base64,AAAA"))
+      .toBe("data:application/wasm;base64,AAAA");
   });
 });

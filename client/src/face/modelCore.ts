@@ -235,6 +235,26 @@ export function guidanceForFailure(
 }
 
 /**
+ * 번들 자산 URL 정규화. Bun 버전에 따라 file import URL이
+ * "/<파일명>"(1.3.10)으로 생성되기도 하고 "/assets/<파일명>"(1.4.4)
+ * 으로 생성되기도 하는데, 실제 파일은 항상 /assets/ 아래 배포된다.
+ * 루트 경로로 fetch하면 SPA fallback HTML을 받아 모델 초기화가
+ * 실패하므로(2026-12-25 맥 Chrome 실측) 루트 경로 번들 자산을
+ * /assets/로 보정한다. 이미 /assets/인 경우와 외부 URL·blob·data는
+ * 그대로 둔다.
+ */
+export function normalizeBundledAssetUrl(url: string): string {
+  if (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(url)) return url; // http(s)://, //
+  if (/^(?:blob|data):/i.test(url)) return url;
+  if (url.startsWith("/assets/")) return url;
+  if (/^\/[^/]+$/.test(url)) return `/assets${url}`;
+  if (/^\.?\/?[^/]+$/.test(url)) {
+    return `/assets/${url.replace(/^\.?\//, "")}`;
+  }
+  return url;
+}
+
+/**
  * locateFile 매핑: 번들 자산 URL이 있으면 그쪽을, 없으면 fallback
  * 베이스(CDN) 경로를 반환한다. 파일명만으로 매칭해 버전 불일치를
  * 막는다(자산은 같은 패키지 버전에서 함께 번들된다).
