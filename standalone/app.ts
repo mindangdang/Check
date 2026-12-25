@@ -37,6 +37,7 @@ import {
   type RuntimeAuth,
 } from "./runtime-config";
 import { createInference, visionConfigFromEnv, type VisionConfig } from "./vision";
+import { createInferenceService, inferenceConfigFromEnv, type InferenceService } from "./inference";
 import type { UsageStore } from "./usage";
 import {
   resolveEngineMode,
@@ -156,6 +157,15 @@ export function createApp(deps: AppDeps): App {
   // (가짜 점수 금지). config.js로 클라이언트에도 노출한다.
   const neujohEngine = resolveEngineMode(env.NEUJOH_ENGINE);
   const usageStore = deps.usageStore ?? null;
+  // 학습형 채점 inference (opt-in INFERENCE_ENABLED=1). 비활성/모델 없음이면
+  // model_unavailable + score null — legacy 점수를 대체하지 않는다.
+  let inferenceService: InferenceService | null = null;
+  try {
+    const cfg = inferenceConfigFromEnv(env);
+    if (cfg.enabled) inferenceService = createInferenceService(cfg);
+  } catch (e) {
+    logEvent({ event: "inference_config_invalid", code: e instanceof Error ? e.message.split(":")[0] : "unknown" });
+  }
   const analyticsEnabled = env.ANALYTICS_ENABLED !== "0";
   const corsOrigins = (env.CORS_ORIGINS ?? "")
     .split(",")
@@ -541,6 +551,7 @@ export function createApp(deps: AppDeps): App {
         visionConfigured: visionConfig.apiKey !== null && !visionConfig.usageKillSwitch,
         visionEngine: visionConfig.engine,
         neujohEngine,
+        inferenceEnabled: inferenceService !== null,
         analyticsEnabled,
         apiBaseUrl: "",
       };
@@ -555,6 +566,30 @@ export function createApp(deps: AppDeps): App {
           },
         },
       );
+    }
+    if (url.pathname === "/api/inference/analyze" && req.method === "POST") {
+      if (!inferenceService) return errorJson(req, requestId, 503, "MODEL_UNAVAILABLE", "학습형 분석이 이 서버에서 비활성화되어 있어요.");
+      const origin = req.headers.get("origin");
+      if (origin && origin !== new URL(req.url).origin && !corsOrigins.includes(origin))
+        return errorJson(req, requestId, 403, "FORBIDDEN_ORIGIN", "허용되지 않은 origin이에요.");
+      const userId = await resolveUserId(req);
+      if (!userId) return errorJson(req, requestId, 401, "UNAUTHORIZED", "로그인이 필요해요.");
+      const raw = await readBodyWithLimit(req, 3 * 1024 * 1024);
+      if (raw === null) return errorJson(req, requestId, 413, "PAYLOAD_TOO_LARGE", "요청 본문이 너무 커요.");
+      let body: Record<string, unknown>;
+      try { body = JSON.parse(raw) as Record<string, unknown>; }
+      catch { return errorJson(req, requestId, 400, "INVALID_JSON", "요청 형식이 올바르지 않아요."); }
+      const result = await inferenceService.analyze({
+        consent: body.consent === true ? true : (undefined as never),
+        consentVersion: typeof body.consentVersion === "string" ? body.consentVersion : undefined,
+        image: body.image as never,
+        headBbox: body.headBbox as never,
+        gender: body.gender === "male" || body.gender === "female" ? body.gender : null,
+        requestId,
+        subjectId: userId,
+      });
+      logEvent({ event: "inference_analyze", requestId, status: result.status, durationMs: result.timing.totalMs });
+      return json({ result }, result.status === "ok" ? 200 : result.status === "model_unavailable" || result.status === "inference_unavailable" ? 503 : result.status === "queue_full" || result.status === "rate_limited" ? 429 : result.status === "timeout" ? 504 : 400, req, requestId);
     }
     if (url.pathname === "/api/analytics" && req.method === "POST") {
       return handleAnalytics(req, requestId);

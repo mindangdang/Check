@@ -110,6 +110,8 @@ import {
   headRawScore,
   pairwiseAccuracy as learnedPairwiseAccuracy,
   prototypeRawScore,
+  parseModelArtifact,
+  evaluateModelArtifactActivation,
   scoreWithArtifact,
   sealArtifact,
   suggestPairs as suggestLearnedPairs,
@@ -153,11 +155,7 @@ function safeJsonRecord(raw: string | null): Record<string, unknown> | null {
   }
 }
 function safeParseArtifact(raw: string): LearnedModelArtifact | null {
-  try {
-    return JSON.parse(raw) as LearnedModelArtifact;
-  } catch {
-    return null;
-  }
+  return parseModelArtifact(raw);
 }
 async function activeLearnedArtifact(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -4044,8 +4042,11 @@ export const Actions = {
           .where(eq(schema.learnedModels.modelVersion, args.modelVersion));
         if (!row) throw new Error("INVALID_INPUT: 모델을 찾을 수 없어요.");
         const artifact = safeParseArtifact(row.artifact);
-        if (!artifact || !verifyArtifact(artifact))
-          throw new Error("INVALID_INPUT: artifact 무결성 검증에 실패했어요.");
+        const gate = artifact ? evaluateModelArtifactActivation(artifact) : null;
+        if (!artifact || !gate?.eligible)
+          throw new Error(
+            `INVALID_INPUT: artifact 활성화 조건 미충족 (${gate?.issues.join(";") ?? "PARSE_FAILED"}).`,
+          );
       }
       await db.update(schema.learnedModels).set({ active: 0 });
       if (args.modelVersion != null) {
