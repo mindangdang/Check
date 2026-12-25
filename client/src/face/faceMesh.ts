@@ -1,9 +1,10 @@
 /* MediaPipe Face Mesh 모델 로딩 (기기 내 분석, 사진 전송 없음).
  *
- * 모델 리소스 공급 순서 (버전 0.4.1633559619 고정):
- * 1. 앱과 함께 번들된 자산 (same-origin) — 공유 페이지·인앱 브라우저의
- *    외부 CDN 차단(CSP connect-src/script-src 등)에 영향받지 않는다.
- * 2. jsdelivr CDN, 3. unpkg CDN (번들 자산 로딩 실패 시 fallback).
+ * 모델 리소스는 앱과 함께 번들된 자산(same-origin)만 사용한다
+ * (버전 0.4.1633559619 고정). 과거 CDN fallback(jsdelivr/unpkg)은
+ * 독립 배포 CSP(script-src 'self' blob:)에 차단돼 동작하지 않았고,
+ * 그 CSP 위반이 1차 실패 원인을 정책 차단으로 오분류하게 만들어
+ * 제거했다 (2026-12-25).
  *
  * JS뿐 아니라 WASM loader/binary, packed assets(.data), graph
  * (.binarypb)까지 같은 패키지 버전의 파일을 locateFile로 매핑해
@@ -80,17 +81,6 @@ function bundledAssets(): Record<string, string> {
     "face_mesh.binarypb": graphUrl,
   };
 }
-
-const CDN_SOURCES: { source: ModelSource; base: string }[] = [
-  {
-    source: "jsdelivr",
-    base: `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@${MODEL_VERSION}/`,
-  },
-  {
-    source: "unpkg",
-    base: `https://unpkg.com/@mediapipe/face_mesh@${MODEL_VERSION}/`,
-  },
-];
 
 const SCRIPT_TIMEOUT_MS = 20000;
 const INIT_TIMEOUT_MS = 45000;
@@ -465,11 +455,6 @@ async function initFaceMesh(): Promise<FaceMeshInstance> {
       scriptUrl: blobUrlFor("face_mesh.js", faceMeshText),
       locateFile: buildLocateFile(bundledAssets(), null),
     },
-    ...CDN_SOURCES.map((cdn) => ({
-      source: cdn.source,
-      scriptUrl: cdn.base + "face_mesh.js",
-      locateFile: buildLocateFile({}, cdn.base),
-    })),
   ];
 
   let primaryFailure: ModelLoadError | null = null;
@@ -523,12 +508,9 @@ async function initFaceMesh(): Promise<FaceMeshInstance> {
       }, MAX_ATTEMPT_RECORDS);
       lastError = message;
       lastFailure = new ModelLoadError(message, kind, stage);
-      // 1차(bundled) 실패 원인을 최종 오류로 보고한다. CDN fallback
-      // 실패가 1차 원인을 덮어 진단이 왜곡되지 않게 한다 (CAM-01).
+      // bundled 실패 원인을 그대로 최종 오류로 보고한다 (CAM-01).
       if (!primaryFailure) primaryFailure = lastFailure;
       saveModelDiagnostics();
-      // 정책 차단은 CDN으로 바꿔도 풀리지 않을 가능성이 높지만,
-      // 번들 자산 경로만 막힌 경우를 위해 fallback은 계속 시도한다.
     }
   }
   const failure =

@@ -52,8 +52,11 @@ Railway 단일 서비스다 (카메라 권한·모델 자산·쿠키 없는 Bear
   함께 배포 (same-origin, 버전 고정). 외부 CDN 런타임 의존 제거 —
   CSP `connect-src 'self'`라 CDN fallback은 독립 배포에서 동작하지
   않으며, 번들 자산이 1순위라 필요 없다.
-- CSP: `script-src 'self' blob: 'wasm-unsafe-eval'` (로더 blob URL +
-  WASM 컴파일), `worker-src 'self' blob:`, `frame-ancestors 'none'`.
+- CSP: `script-src 'self' blob: 'wasm-unsafe-eval' 'unsafe-eval'`
+  (로더 blob URL + WASM 컴파일 + Emscripten embind의 Function 생성자
+  invoker — 없으면 모델 초기화가 script-src/eval 위반으로 실패함을
+  2026-12-25 헤드리스 Chrome으로 재현·확정), `worker-src 'self' blob:`,
+  `frame-ancestors 'none'`. CDN fallback은 제거됨(번들 자산만).
 - 카카오톡 WebView 자체 제약은 남을 수 있어 사진 기반 경로 유지.
 
 ## 5. 백엔드
