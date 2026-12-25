@@ -8,7 +8,6 @@ import {
   STYLING_CATEGORIES,
   STYLING_CATEGORY_LABELS,
   type ApiResponse,
-  type GenderPreference,
   type MakeupPreference,
   type RecommendationFeedbackKind,
   type StylingContext,
@@ -28,7 +27,6 @@ import {
   dateKeyOf,
   dayDiff,
   isNum,
-  median,
   type CategoryKey,
   type ComponentKey,
   type FaceScoreResult,
@@ -50,7 +48,9 @@ import {
 import {
   extractFeatures,
   lightFrameConditions,
+  poseFromLandmarks,
   type Extraction,
+  type Landmark,
 } from "./face/extract";
 import {
   CAPTURE_CONFIG,
@@ -76,6 +76,10 @@ import {
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
 import { AdvisorPanel, type VisionState } from "./Advisor";
+import {
+  verdictTextFor,
+  type VerdictGender,
+} from "../../server/src/shared/verdict";
 import {
   CAMERA_ATTEMPTS,
   CAMERA_HINT_MS,
@@ -137,9 +141,11 @@ interface DisplayResult {
   categoryScores: Record<NeujohCategoryKey, number | null> | null;
   skinSubScores: SkinSubScores | null;
   visionStatus: string;
+  /** 문구 고정 키. 구 기록은 null (점수·구간으로 고정) */
+  measurementId: string | null;
 }
 
-function fromSession(r: FaceScoreResult, dateKey: string): DisplayResult {
+function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string): DisplayResult {
   return {
     status: r.status,
     score: r.score,
@@ -172,6 +178,7 @@ function fromSession(r: FaceScoreResult, dateKey: string): DisplayResult {
     },
     skinSubScores: r.skinSubScores,
     visionStatus: "pending",
+    measurementId,
   };
 }
 
@@ -204,6 +211,7 @@ function fromRecord(c: CheckRecord): DisplayResult {
     categoryScores: c.categoryScores,
     skinSubScores: c.skinSubScores,
     visionStatus: c.visionStatus,
+    measurementId: c.measurementId ?? null,
   };
 }
 
@@ -216,19 +224,23 @@ function memeForScore(score: number): { src: string; caption: string } {
   return { src: memeScreamUrl, caption: "외모정병 온 친구에게 보내줘야 하는 짤" };
 }
 
-function verdictFor(score: number): string {
-  if (score >= 97) return "와, 오늘 분위기 미쳤다. 인스타 피드에 바로 올릴 만한 느낌";
-  if (score >= 93) return "오늘 진짜 느낌 있다";
-  if (score >= 85) return "확실히 느좋";
-  if (score >= 75) return "괜찮은 인상";
-  if (score >= 65) return "조금만 손보면 확 살아날 인상";
-  if (score >= 50) return "스타일링 수정 여지가 큰 날";
-  return "오늘은 손볼 게 많은 날";
+/** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
+ * re-render·재조회·공유 카드에서 같은 문구가 유지되고, Vision으로
+ * 구간이 바뀔 때만 갱신된다 (shared/verdict.ts, LLM 없음). */
+function verdictFor(
+  r: Pick<DisplayResult, "score" | "measurementId">,
+  gender: VerdictGender | null,
+  previousText?: string | null,
+): string {
+  return verdictTextFor({
+    score: r.score ?? 0,
+    gender,
+    measurementId: r.measurementId,
+    previousText,
+  });
 }
 
 function punchlineFor(r: DisplayResult): string {
-  if (r.score != null && r.score >= 93)
-    return "오늘은 그냥 분위기가 다 했음. 셀카 남겨두세요.";
   if (r.scoreKind === "basic")
     return "기본 분석은 얼굴 조화·피부 표현만 본 점수예요. 헤어·스타일·분위기까지 보면 달라질 수 있어요.";
   const cats = r.categoryScores;
@@ -360,11 +372,10 @@ const VIBE_OPTIONS = [
   "자연스럽게",
 ];
 const OCCASION_OPTIONS = ["데이트", "학교", "출근", "친구와 약속", "격식 있는 자리", "일상"];
-const GENDER_OPTIONS: { value: GenderPreference; label: string }[] = [
+// 성별 필수: 남성/여성만. 기타·미설정·건너뛰기는 없다.
+const GENDER_OPTIONS: { value: VerdictGender; label: string }[] = [
   { value: "male", label: "남성" },
   { value: "female", label: "여성" },
-  { value: "custom", label: "직접 고를래요" },
-  { value: "unspecified", label: "밝히지 않을래요" },
 ];
 const MAKEUP_OPTIONS: { value: MakeupPreference; label: string }[] = [
   { value: "none", label: "메이크업 추천 안 받기" },
@@ -373,16 +384,17 @@ const MAKEUP_OPTIONS: { value: MakeupPreference; label: string }[] = [
   { value: "unspecified", label: "상관없어요" },
 ];
 /** 성별 선택 시 제안하는 기본 관심 영역 (수정 가능, 색상·강제 없음) */
-function suggestedCategories(gender: GenderPreference): string[] {
-  if (gender === "male") return ["hair", "skin", "grooming", "fashion"];
-  if (gender === "female") return ["hair", "skin", "makeup", "lip", "fashion"];
-  return ["hair", "skin", "fashion"];
+function suggestedCategories(gender: VerdictGender): string[] {
+  // 기본 선호 제안일 뿐, 명시 선호가 항상 우선한다. 점수 가감점 없음.
+  return gender === "male"
+    ? ["hair", "skin", "grooming", "fashion"]
+    : ["hair", "skin", "makeup", "lip", "fashion"];
 }
 function emptyProfile(): StylingProfile {
   return {
     genderPreference: "unspecified",
     preferredVibes: [],
-    preferredCategories: suggestedCategories("unspecified"),
+    preferredCategories: [],
     excludedCategories: [],
     makeupPreference: "unspecified",
     availableTimeSeconds: null,
@@ -466,6 +478,8 @@ export function App() {
     featureValues: Record<string, number>;
     measurementId: string;
     keptExisting: boolean;
+    /** 날짜 불명 사진: 오늘 기록 자동 반영 금지, 명시 저장 대기 */
+    awaitingSaveConfirm: boolean;
   } | null>(null);
   const sessionRef = useRef<typeof session>(null);
   sessionRef.current = session;
@@ -547,14 +561,73 @@ export function App() {
   const profile = profileQuery.data?.profile ?? null;
   const profileRef = useRef<StylingProfile | null>(null);
   profileRef.current = profile;
-  const [onboardingDismissed, setOnboardingDismissed] = useState<boolean>(() => {
+  /* 성별 필수 게이트: 남성/여성만, 첫 체크 전 1회 선택.
+   * 기존 male/female은 유지, custom/unspecified·미설정은 다음 체크
+   * 전 bottom sheet에서 1회 재선택한다. 선택은 프로필에 저장하고
+   * 기기에도 기억해 재방문 시 반복 묻지 않는다. 기록은 보존된다.
+   * 사진에서 성별을 추론하지 않는다. MY에서 언제든 바꿀 수 있다. */
+  const [localGender, setLocalGender] = useState<VerdictGender | null>(() => {
     try {
-      return window.localStorage.getItem("oemo-onboarding-dismissed") === "1";
+      const v = window.localStorage.getItem("oemo-gender");
+      return v === "male" || v === "female" ? v : null;
     } catch {
-      return false;
+      return null;
     }
   });
-  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const effectiveGender: VerdictGender | null =
+    profile?.genderPreference === "male" ||
+    profile?.genderPreference === "female"
+      ? profile.genderPreference
+      : localGender;
+  const genderRef = useRef<VerdictGender | null>(null);
+  genderRef.current = effectiveGender;
+  const [genderSheetOpen, setGenderSheetOpen] = useState(false);
+  const pendingCheckRef = useRef<(() => void) | null>(null);
+  const requireGender = useCallback(
+    (action: () => void) => {
+      if (genderRef.current) {
+        action();
+        return;
+      }
+      if (profileQuery.isPending) {
+        toast("잠시만요, 설정을 불러오는 중이에요");
+        return;
+      }
+      pendingCheckRef.current = action;
+      setGenderSheetOpen(true);
+    },
+    [profileQuery.isPending, toast],
+  );
+  /* 문구 고정: 기록 목록에서 직전 기록 문구를 재귀 계산해
+   * 반복 방지까지 포함해 재조회 시에도 같은 문구가 나온다. */
+  const verdictForRecordAt = useCallback(
+    (index: number): string | null => {
+      const c = checks[index];
+      if (!c) return null;
+      const prev =
+        index + 1 < checks.length ? verdictForRecordAt(index + 1) : null;
+      return verdictTextFor({
+        score: c.score,
+        gender: genderRef.current,
+        measurementId: c.measurementId ?? null,
+        previousText: prev,
+      });
+    },
+    [checks],
+  );
+  const verdictOf = useCallback(
+    (r: Pick<DisplayResult, "score" | "measurementId">): string => {
+      const idx = r.measurementId
+        ? checks.findIndex((c) => c.measurementId === r.measurementId)
+        : -1;
+      const previousText =
+        idx >= 0
+          ? verdictForRecordAt(idx + 1)
+          : verdictForRecordAt(0);
+      return verdictFor(r, genderRef.current, previousText);
+    },
+    [checks, verdictForRecordAt],
+  );
   const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
     emptyProfile(),
   );
@@ -562,6 +635,7 @@ export function App() {
   useEffect(() => {
     if (profile && !profileDraftDirtyRef.current) setProfileDraft(profile);
   }, [profile]);
+  const silentProfileSaveRef = useRef(false);
   const saveProfileMutation = useMutation({
     mutationFn: (next: StylingProfile) => profileApi.saveProfile(next),
     onSuccess: (out, next) => {
@@ -569,23 +643,40 @@ export function App() {
       queryClient.setQueryData(["stylingProfile"], {
         profile: out.profile ?? next,
       });
-      setOnboardingOpen(false);
-      try {
-        window.localStorage.setItem("oemo-onboarding-dismissed", "1");
-      } catch { /* 세션 내 상태로만 유지 */ }
-      setOnboardingDismissed(true);
-      toast("스타일링 취향을 저장했어요");
+      if (!silentProfileSaveRef.current) toast("저장했어요");
+      silentProfileSaveRef.current = false;
     },
     onError: () =>
       toast("취향 저장에 실패했어요. 네트워크를 확인하고 다시 시도해주세요"),
   });
-  const dismissOnboarding = useCallback(() => {
-    setOnboardingOpen(false);
-    setOnboardingDismissed(true);
-    try {
-      window.localStorage.setItem("oemo-onboarding-dismissed", "1");
-    } catch { /* 세션 내 상태로만 유지 */ }
-  }, []);
+  /** 성별 선택 즉시 진행: 저장은 백그라운드, 대기 중이던 체크를 바로 실행 */
+  const chooseGender = useCallback(
+    (gender: VerdictGender) => {
+      setLocalGender(gender);
+      genderRef.current = gender;
+      try {
+        window.localStorage.setItem("oemo-gender", gender);
+      } catch { /* 세션 내 상태로만 유지 */ }
+      const base = profileRef.current;
+      const next: StylingProfile = {
+        ...(base ?? emptyProfile()),
+        genderPreference: gender,
+        // 명시 선호가 있으면 그대로, 없을 때만 성별 기본 제안 적용
+        preferredCategories: base?.preferredCategories?.length
+          ? base.preferredCategories
+          : suggestedCategories(gender),
+        onboardingDone: true,
+      };
+      queryClient.setQueryData(["stylingProfile"], { profile: next });
+      silentProfileSaveRef.current = true;
+      saveProfileMutation.mutate(next);
+      setGenderSheetOpen(false);
+      const pending = pendingCheckRef.current;
+      pendingCheckRef.current = null;
+      pending?.();
+    },
+    [queryClient, saveProfileMutation],
+  );
   const submitFeedback = useCallback(
     async (category: string, kind: RecommendationFeedbackKind) => {
       try {
@@ -710,8 +801,11 @@ export function App() {
           contextRef.current.occasion ||
           contextRef.current.desiredStyle
             ? ({
-                // 프로필이 없으면 선택한 맥락만 보낸다 (임의 기본값 금지)
                 ...(profileRef.current ?? {}),
+                // 유효 성별(남성/여성)만 전달 — 점수 가감점 아님
+                ...(genderRef.current
+                  ? { genderPreference: genderRef.current }
+                  : {}),
                 occasion: contextRef.current.occasion,
                 desiredVibe: contextRef.current.desiredStyle,
               } as StylingContext)
@@ -869,8 +963,28 @@ export function App() {
     toast("Vision 동의를 철회했어요. 다음 촬영부터 전송되지 않아요");
   }, [dispatchVisionJob, toast, toggleVisionConsent]);
 
+  type CheckSource = "camera" | "native-capture" | "photo-library";
+  const [multiFace, setMultiFace] = useState<{
+    canvas: HTMLCanvasElement;
+    landmarksList: Landmark[][];
+    crops: string[];
+    source: CheckSource;
+    capturedDateKey: string | null;
+    stylingOnly: boolean;
+  } | null>(null);
   const runCheck = useCallback(
-    async (canvas: HTMLCanvasElement, opts?: { stylingOnly?: boolean }) => {
+    async (
+      canvasIn: HTMLCanvasElement,
+      opts?: {
+        stylingOnly?: boolean;
+        source?: CheckSource;
+        capturedDateKey?: string | null;
+        selectedLandmarks?: Landmark[][];
+      },
+    ) => {
+      const source: CheckSource = opts?.source ?? "camera";
+      const isPhoto = source === "photo-library";
+      let canvas = canvasIn;
       const stylingOnly = opts?.stylingOnly ?? pendingStylingRef.current;
       pendingStylingRef.current = false;
       if (busyRef.current) {
@@ -925,6 +1039,7 @@ export function App() {
           categoryScores: null,
           skinSubScores: null,
           visionStatus: "pending",
+          measurementId,
         },
         extraction: null,
         imgUrl,
@@ -940,6 +1055,7 @@ export function App() {
         featureValues: {},
         measurementId,
         keptExisting: false,
+        awaitingSaveConfirm: false,
       });
       setVision({
         phase: "LOCAL_ANALYZING",
@@ -957,13 +1073,82 @@ export function App() {
       );
       try {
         const t0 = performance.now();
-        const landmarks = await detectLandmarks(canvas);
+        let landmarks =
+          opts?.selectedLandmarks ?? (await detectLandmarks(canvas));
+        let originalFaceWidthPx: number | undefined;
+        // 사진: 얼굴이 없거나 작으면 확대해 재검출한다 (ROI 확대).
+        // 원본 얼굴 해상도는 conditions에 그대로 남겨 기준선 엄격성을
+        // 유지하고, 확대본은 검출·랜드마크 안정성 확보에만 쓴다.
+        if (isPhoto && !opts?.selectedLandmarks) {
+          const first = landmarks[0];
+          const ratio = first
+            ? poseFromLandmarks(first, canvas.width, canvas.height)
+                .faceWidthRatio
+            : 0;
+          if (landmarks.length === 0 || (landmarks.length === 1 && ratio < 0.18)) {
+            const scale = Math.min(
+              2.5,
+              2400 / Math.max(canvas.width, canvas.height),
+            );
+            if (scale > 1.05) {
+              const big = document.createElement("canvas");
+              big.width = Math.round(canvas.width * scale);
+              big.height = Math.round(canvas.height * scale);
+              const bctx = big.getContext("2d");
+              if (bctx) {
+                bctx.imageSmoothingEnabled = true;
+                bctx.imageSmoothingQuality = "high";
+                bctx.drawImage(canvas, 0, 0, big.width, big.height);
+                const retry = await detectLandmarks(big).catch(() => []);
+                if (retry.length > 0) {
+                  if (retry.length === 1 && retry[0]) {
+                    originalFaceWidthPx =
+                      poseFromLandmarks(retry[0], canvas.width, canvas.height)
+                        .faceWidthRatio * canvas.width;
+                  }
+                  canvas = big;
+                  landmarks = retry;
+                }
+              }
+            }
+          }
+        }
         pendingCanvasRef.current = null;
         setImageInputInfo((prev) =>
           prev ? { ...prev, inferenceOk: true } : prev,
         );
         setModelDiagnostics(loadModelDiagnostics());
-        const extraction = extractFeatures(canvas, landmarks);
+        // 사진 다중 얼굴: 임의로 평가하지 않고 사용자가 고르게 한다
+        if (isPhoto && landmarks.length > 1 && !opts?.selectedLandmarks) {
+          const crops = landmarks.map((lm) => {
+            const box = poseFromLandmarks(lm, canvas.width, canvas.height).box;
+            const pad = (box.x1 - box.x0) * 0.35;
+            const x0 = Math.max(0, box.x0 - pad);
+            const y0 = Math.max(0, box.y0 - pad);
+            const w = Math.min(canvas.width - x0, box.x1 - box.x0 + pad * 2);
+            const h = Math.min(canvas.height - y0, box.y1 - box.y0 + pad * 2);
+            const c = document.createElement("canvas");
+            c.width = 160;
+            c.height = 160;
+            c.getContext("2d")?.drawImage(canvas, x0, y0, w, h, 0, 0, 160, 160);
+            return c.toDataURL("image/jpeg", 0.8);
+          });
+          setMultiFace({
+            canvas,
+            landmarksList: landmarks,
+            crops,
+            source,
+            capturedDateKey: opts?.capturedDateKey ?? null,
+            stylingOnly,
+          });
+          setSession(null);
+          setScanning(false);
+          return;
+        }
+        const extraction = extractFeatures(canvas, landmarks, {
+          inputSource: isPhoto ? "photo" : "camera",
+          originalFaceWidthPx,
+        });
         const latencyMs = Math.round(performance.now() - t0);
         const now = new Date();
         const todayKey = dateKeyOf(now);
@@ -982,7 +1167,7 @@ export function App() {
           todayKey,
           slot: slotOf(now),
         });
-        const display = fromSession(result, todayKey);
+        const display = fromSession(result, todayKey, measurementId);
         // 로컬 스타일링 조언: 정량 feature z-score + 기기 내 색상 샘플만 사용
         const styleColors = sampleStyleContext(canvas, landmarks[0] ?? null, extraction.box);
         const zByFeature: Record<string, number | null> = {};
@@ -1021,7 +1206,22 @@ export function App() {
                   makeup: contextAtCapture.makeupState,
                   desiredStyle: contextAtCapture.desiredStyle,
                   referenceAvailable: contextAtCapture.referenceUrl != null,
-                  profile: profileRef.current,
+                  profile: profileRef.current
+                    ? {
+                        ...profileRef.current,
+                        genderPreference:
+                          genderRef.current ??
+                          profileRef.current.genderPreference,
+                      }
+                    : genderRef.current
+                      ? {
+                          ...emptyProfile(),
+                          genderPreference: genderRef.current,
+                          preferredCategories: suggestedCategories(
+                            genderRef.current,
+                          ),
+                        }
+                      : null,
                 },
               );
         const styleRoiUrl =
@@ -1053,6 +1253,7 @@ export function App() {
           featureValues,
           measurementId,
           keptExisting: false,
+          awaitingSaveConfirm: false,
           ablation:
             result.baseline && result.status !== "retake"
               ? ablationScores(
@@ -1134,6 +1335,20 @@ export function App() {
           expectedRevision: checks.find((c) => c.dateKey === todayKey)?.revision,
           expectedBaselineRevision: data.data?.baselineRevision,
         };
+        // 날짜 불명 사진(EXIF 없음/오늘이 아님)은 오늘 기록에 자동
+        // 반영하지 않는다. 결과는 보여주고 명시 저장만 받는다.
+        // 저품질 측정이 정상 기록을 덮는 것은 서버 교체 정책이 막는다.
+        const autoSave =
+          !isPhoto || opts?.capturedDateKey === todayKey;
+        if (!autoSave) {
+          setSession((prev) =>
+            prev && prev.measurementId === measurementId
+              ? { ...prev, pendingSave, awaitingSaveConfirm: true }
+              : prev,
+          );
+          toast("사진 결과예요. 오늘 기록에는 자동 저장되지 않아요");
+          return;
+        }
         try {
           const canonical = await saveMutation.mutateAsync(pendingSave);
           setSession((prev) => {
@@ -1215,6 +1430,7 @@ export function App() {
               saved: !canonical.keptExisting,
               saveError: null,
               pendingSave: null,
+              awaitingSaveConfirm: false,
             }
           : prev,
       );
@@ -1240,7 +1456,11 @@ export function App() {
       loadImageFileWithInfo(file, source)
         .then(({ canvas, info }) => {
           setImageInputInfo(info);
-          void runCheck(canvas);
+          void runCheck(canvas, {
+            source:
+              source === "native-capture" ? "native-capture" : "photo-library",
+            capturedDateKey: info.capturedDateKey,
+          });
         })
         .catch((e: unknown) => {
           const format = e instanceof ImageDecodeError ? e.format : "unknown";
@@ -1253,6 +1473,7 @@ export function App() {
             normalizedWidth: null,
             normalizedHeight: null,
             inferenceOk: null,
+            capturedDateKey: null,
           });
           toast(decodeFailureMessage(format));
         });
@@ -1823,45 +2044,6 @@ export function App() {
   );
   const baselineDone = qualityDays >= CONFIG.baseline.requiredDays;
 
-  const facts = useMemo(() => {
-    const asc = checks
-      .filter((c) => c.qualityOk && !c.corrupt)
-      .slice()
-      .reverse();
-    if (asc.length < 3) return null;
-    const first = asc[0];
-    const last = asc[asc.length - 1];
-    if (!first || !last) return null;
-    const longTerm = asc.filter(
-      (c) => dayDiff(first.dateKey, c.dateKey) < CONFIG.baseline.anchorWindowDays,
-    );
-    const medOf = (key: string) =>
-      median(
-        longTerm.map((c) => c.features[key]).filter(isNum),
-      );
-    const widthBase = medOf("cheekWidthRatio");
-    const widthNow = last.features.cheekWidthRatio;
-    const eyeBase = medOf("underEyeDiff");
-    const eyeNow = last.features.underEyeDiff;
-    let big: string | null = null;
-    let old: string | null = null;
-    if (isNum(widthBase) && widthBase > 0 && isNum(widthNow)) {
-      const pct = (widthNow / widthBase - 1) * 100;
-      big =
-        Math.abs(pct) < 2
-          ? "볼 너비 비율은 처음 기록들과 비슷하게 측정됐어요. 촬영 각도·거리·조명에 따라 달라질 수 있어요."
-          : `오늘 사진에서는 볼 너비가 처음 기록들보다 ${pct > 0 ? "넓게" : "좁게"} 측정됐어요. 같은 각도로 다시 찍으면 비교가 정확해요.`;
-    }
-    if (isNum(eyeBase) && isNum(eyeNow)) {
-      const diff = eyeNow - eyeBase;
-      old =
-        diff <= 1.5
-          ? "눈밑 명도 차이는 처음 기록들과 비슷하게 측정됐어요."
-          : "눈밑 명도 차이가 처음 기록들보다 크게 측정됐어요. 조명·각도 영향일 수 있어요.";
-    }
-    return { big, old };
-  }, [checks]);
-
   const trend = useMemo(() => {
     // 동일 calibration 버전 기록만 비교 (알고리즘 변경을 컨디션 변화로 오인 방지)
     const latest = checks[0];
@@ -1909,7 +2091,7 @@ export function App() {
     return "이전 방식으로 계산된 기록";
   };
 
-  const makeShareCard = (r: DisplayResult, imgUrl: string | null): Promise<Blob | null> =>
+  const makeShareCard = (r: DisplayResult, imgUrl: string | null, verdictText: string): Promise<Blob | null> =>
     new Promise((resolve) => {
       const W = 1080;
       const H = 1350;
@@ -1936,7 +2118,7 @@ export function App() {
         ctx.font = "800 190px sans-serif";
         ctx.fillText(`${r.score}점`, W / 2, 985 + base);
         ctx.font = "800 52px sans-serif";
-        const verdict = verdictFor(r.score ?? 0);
+        const verdict = verdictText;
         ctx.fillText(verdict, W / 2, 1065 + base, W - 120);
         ctx.fillStyle = sub;
         ctx.font = "500 34px sans-serif";
@@ -2001,6 +2183,7 @@ export function App() {
     const blob = await makeShareCard(
       display,
       shareIncludePhoto ? displayImg : null,
+      verdictOf(display),
     );
     if (!blob) {
       toast("공유 이미지를 만들지 못했어요. 다시 시도해주세요");
@@ -2012,7 +2195,7 @@ export function App() {
         await navigator.share({
           files: [file],
           title: `오늘 느좋력 ${display.score}점`,
-          text: verdictFor(display.score),
+          text: verdictOf(display),
         });
       } catch (e) {
         // 사용자 취소(AbortError)만 조용히, 그 외 실패는 저장으로 폴백
@@ -2031,6 +2214,7 @@ export function App() {
     const blob = await makeShareCard(
       display,
       shareIncludePhoto ? displayImg : null,
+      verdictOf(display),
     );
     if (blob) {
       downloadBlob(blob);
@@ -2039,7 +2223,7 @@ export function App() {
   };
   const copyResult = async () => {
     if (!display || display.status === "retake" || display.score == null) return;
-    const text = `오늘 느좋력 ${display.score}점 — ${verdictFor(display.score)}\n${summaryLine(display)}\n${punchlineFor(display)}`;
+    const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}\n${summaryLine(display)}\n${punchlineFor(display)}`;
     try {
       await navigator.clipboard.writeText(text);
       toast("문구를 복사했어요");
@@ -2170,12 +2354,6 @@ export function App() {
   }, [toast]);
 
   /* ---------- 화면 파생 상태 (3탭 IA) ---------- */
-  const showOnboarding =
-    onboardingOpen ||
-    (profileQuery.isSuccess &&
-      !profile &&
-      !onboardingDismissed &&
-      tab === "home");
   const updateDraft = (patch: Partial<StylingProfile>) => {
     profileDraftDirtyRef.current = true;
     setProfileDraft((prev) => ({ ...prev, ...patch }));
@@ -2250,16 +2428,11 @@ export function App() {
   );
   const aiDetails = (
     <details className="fold">
-      <summary>AI 맞춤 스타일링 자세히 보기</summary>
+      <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        기본 분석은 이 기기 안에서만 실행되고 원본 사진은 저장되지 않아요.
-        AI 맞춤을 켜면 촬영 직후 얼굴·스타일 영역 이미지가 분석 목적으로
-        전송되어, 기본 결과를 보는 동안 백그라운드로 헤어·메이크업·전체
-        분위기를 분석해요. 원본 사진은 우리 서버에 저장하지 않아요.
-        분석 제공자의 처리·보존 정책은 개인정보처리방침에서 확인할 수
-        있어요. 끄면 즉시 철회되어 다음 촬영부터 전송되지 않아요.
-        켜지 않아도 기본
-        외모체크는 그대로 쓸 수 있어요.
+        기본 분석은 기기 안에서만 해요. AI 맞춤을 켜면 얼굴·스타일 영역
+        이미지가 분석 목적으로 전송되고, 끄면 즉시 철회돼요. 원본 사진은
+        우리 서버에 저장하지 않아요.
       </p>
     </details>
   );
@@ -2322,8 +2495,8 @@ export function App() {
             ? "분석 중이에요"
             : "오늘 결과"}
       </h2>
-      {displayImg && (
-        <div className={"photo-box" + (scanning ? " scanning" : "")}>
+      {displayImg && scanning && (
+        <div className="photo-box scanning">
           <img src={displayImg} alt="분석한 얼굴 사진" />
           <div className="scanline" />
         </div>
@@ -2347,7 +2520,7 @@ export function App() {
               className="btn btn-primary btn-small"
               type="button"
               disabled={busy || cameraOpening}
-              onClick={() => void openCamera()}
+              onClick={() => requireGender(() => void openCamera())}
             >
               다시 촬영
             </button>
@@ -2355,7 +2528,7 @@ export function App() {
               className="btn btn-ghost btn-small"
               type="button"
               disabled={busy}
-              onClick={() => galleryRef.current?.click()}
+              onClick={() => requireGender(() => galleryRef.current?.click())}
             >
               사진으로 check
             </button>
@@ -2377,7 +2550,7 @@ export function App() {
             )}
             {resultCondition && <span className="delta">{resultCondition}</span>}
           </div>
-          <p className="verdict">{verdictFor(display.score ?? 0)}</p>
+          <p className="verdict">{verdictOf(display)}</p>
           <figure className="meme-result">
             <img src={memeForScore(display.score ?? 0).src} alt="점수대별 반응 밈" />
             <figcaption>{memeForScore(display.score ?? 0).caption}</figcaption>
@@ -2391,9 +2564,27 @@ export function App() {
             {!viewingRecord &&
             vision.phase === "VISION_READY" &&
             display.localScore != null
-              ? ` 점수 기준이 바뀌었어요. 얼굴·피부만 본 기본 ${display.localScore}점에서 헤어·색감·분위기까지 본 점수예요. 낮아졌다면 보는 항목이 늘어난 영향일 수 있어요.`
+              ? ` (기본 ${display.localScore}점 → AI 맞춤 포함)`
               : ""}
           </p>
+          {displayImg && (
+            <div className="photo-box photo-box-small">
+              <img src={displayImg} alt="분석한 얼굴 사진" />
+            </div>
+          )}
+          {!viewingRecord && session?.awaitingSaveConfirm && (
+            <div className="notice" role="status">
+              날짜를 알 수 없는 사진이라 오늘 기록에 자동 저장하지 않았어요.{" "}
+              <button
+                type="button"
+                className="link-btn"
+                disabled={saveMutation.isPending}
+                onClick={() => void retrySave()}
+              >
+                {saveMutation.isPending ? "저장 중…" : "오늘 기록으로 저장"}
+              </button>
+            </div>
+          )}
           {!viewingRecord && vision.phase === "VISION_PARTIAL" && (
             <div className="notice" role="status">
               일부 항목은 사진에서 확인이 어려워 전체 점수로 바꾸지
@@ -2677,7 +2868,7 @@ export function App() {
               className="btn btn-primary btn-small"
               type="button"
               disabled={busy || cameraOpening}
-              onClick={() => void openCamera()}
+              onClick={() => requireGender(() => void openCamera())}
             >
               다시 체크
             </button>
@@ -2717,7 +2908,7 @@ export function App() {
             <div className="share-sheet" role="dialog" aria-label="공유 미리보기">
               <b>이렇게 공유돼요</b>
               <p className="evidence">
-                오늘 느좋력 {display.score}점 · {verdictFor(display.score ?? 0)}
+                오늘 느좋력 {display.score}점 · {verdictOf(display)}
                 {shareIncludePhoto && displayImg
                   ? " · 얼굴 사진 포함"
                   : " · 사진 없이 점수만"}
@@ -2758,7 +2949,7 @@ export function App() {
     </section>
   ) : null;
 
-  const profileForm = (mode: "onboarding" | "my") => (
+  const profileForm = () => (
     <div className="profile-form">
       <fieldset className="field">
         <legend>성별</legend>
@@ -2772,8 +2963,8 @@ export function App() {
               onClick={() =>
                 updateDraft({
                   genderPreference: o.value,
-                  // 기본 관심 영역 제안 (아래에서 자유롭게 수정 가능)
-                  ...(mode === "onboarding"
+                  // 명시 선호가 없을 때만 성별 기본 제안 적용
+                  ...(profileDraft.preferredCategories.length === 0
                     ? { preferredCategories: suggestedCategories(o.value) }
                     : {}),
                 })
@@ -2816,7 +3007,7 @@ export function App() {
           ))}
         </div>
       </fieldset>
-      {mode === "my" && (
+      <>
         <>
           <fieldset className="field">
             <legend>메이크업 선호</legend>
@@ -2876,292 +3067,14 @@ export function App() {
             </div>
           </fieldset>
         </>
-      )}
+      </>
     </div>
   );
 
-  const onboardingSection = showOnboarding ? (
-    <section className="onboarding" aria-labelledby="onboardingTitle">
-      <h2 id="onboardingTitle">어떤 느낌을 원하세요?</h2>
-      <p className="hint">
-        알려주면 추천이 나에게 맞게 조정돼요. 건너뛰어도 바로 쓸 수 있고,
-        나중에 MY에서 바꿀 수 있어요.
-      </p>
-      {profileForm("onboarding")}
-      <div className="row">
-        <button
-          type="button"
-          className="btn btn-primary btn-small"
-          disabled={saveProfileMutation.isPending}
-          onClick={() =>
-            saveProfileMutation.mutate({
-              ...profileDraft,
-              onboardingDone: true,
-            })
-          }
-        >
-          {saveProfileMutation.isPending ? "저장 중…" : "이 취향으로 시작"}
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-small"
-          onClick={dismissOnboarding}
-        >
-          건너뛰기
-        </button>
-      </div>
-    </section>
-  ) : null;
-
-  const homeSection = (
-    <div className="screen">
-      <header className="home-head">
-        <p className="logo" aria-label="외모체크">
-          외모체크
-        </p>
-        <h1 className="home-title">오늘 나 좀 느좋?</h1>
-        <p className="home-sub">
-          사진 한 장으로 오늘 인상과 바로 바꿀 스타일링을 확인해요.
-        </p>
-      </header>
-
-      <figure className="meme-hero">
-        <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
-        <figcaption>pov: 외모정병 왔을 때의 나 — 이제 숫자로 확인함</figcaption>
-      </figure>
-
-      {runtimeConfig?.staging ? (
-        <p className="hint" role="note">
-          테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시 사라질 수
-          있어요.
-        </p>
-      ) : null}
-      {data.data?.forbidden && (
-        <div className="notice" role="status">
-          저장된 기록은 소유자만 볼 수 있어요. 이 화면에서는 기록을 표시하지
-          않아요.
-        </div>
-      )}
-      {data.isError && (
-        <div className="notice" role="alert">
-          저장된 기록을 불러오지 못했어요.{" "}
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => void data.refetch()}
-          >
-            다시 불러오기
-          </button>
-        </div>
-      )}
-      {!secureCamera && (
-        <div className="notice" role="status">
-          이 환경에서는 카메라를 바로 열 수 없어요. 사진으로 check를
-          이용해주세요.
-        </div>
-      )}
-
-      <button
-        className="btn btn-primary btn-cta"
-        type="button"
-        disabled={busy || cameraOpening}
-        onMouseEnter={preloadModel}
-        onFocus={preloadModel}
-        onTouchStart={preloadModel}
-        onClick={() => void openCamera()}
-      >
-        {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
-      </button>
-      <button
-        className="btn btn-ghost btn-photo"
-        type="button"
-        disabled={busy}
-        onMouseEnter={preloadModel}
-        onFocus={preloadModel}
-        onTouchStart={preloadModel}
-        onClick={() => galleryRef.current?.click()}
-      >
-        사진으로 check
-      </button>
-
-      {cameraOpening && (
-        <div className="notice" role="status">
-          카메라 권한을 확인하고 있어요.
-          {cameraHint ? ` ${cameraHint}` : ""} 오래 걸리면 사진으로 check를
-          먼저 이용할 수 있어요.
-        </div>
-      )}
-      {cameraEnv.isKakaoInApp && !cameraError && (
-        <div className="kakao-fallback" role="note">
-          <b>카카오톡 안에서는 카메라가 열리지 않을 수 있어요</b>
-          <p>외부 브라우저로 열거나, 카메라 앱·사진으로 바로 check할 수 있어요.</p>
-          <div className="row">
-            <a
-              className="btn btn-primary btn-small"
-              href={kakaoExternalBrowserUrl(
-                typeof window !== "undefined" ? window.location.href : "",
-              )}
-            >
-              외부 브라우저로 열기
-            </a>
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              disabled={busy}
-              onClick={() => captureRef.current?.click()}
-            >
-              카메라 앱으로 촬영
-            </button>
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              onClick={() => void copyPageLink()}
-            >
-              링크 복사
-            </button>
-          </div>
-        </div>
-      )}
-      {cameraError && (
-        <div className="camera-error" role="alert">
-          <b>{cameraError.title}</b>
-          <p>{cameraError.body}</p>
-          {cameraError.code && (
-            <details className="error-details">
-              <summary>기술 정보 보기</summary>
-              <p className="camera-error-code">{cameraError.code}</p>
-            </details>
-          )}
-          <div className="row">
-            {!(cameraError.policyBlocked || cameraError.retryable === false) && (
-              <button
-                className="btn btn-primary btn-small"
-                type="button"
-                disabled={cameraOpening}
-                onClick={() => void openCamera()}
-              >
-                {cameraOpening ? "카메라 권한 확인 중…" : "카메라 다시 시도"}
-              </button>
-            )}
-            {coarsePointer && (
-              <button
-                className="btn btn-ghost btn-small"
-                type="button"
-                onClick={() => captureRef.current?.click()}
-              >
-                카메라 앱으로 촬영
-              </button>
-            )}
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              onClick={() => galleryRef.current?.click()}
-            >
-              사진으로 check
-            </button>
-            {cameraEnv.isKakaoInApp && (
-              <>
-                <a
-                  className="btn btn-ghost btn-small"
-                  href={kakaoExternalBrowserUrl(
-                    typeof window !== "undefined" ? window.location.href : "",
-                  )}
-                >
-                  외부 브라우저로 열기
-                </a>
-                <button
-                  className="btn btn-ghost btn-small"
-                  type="button"
-                  onClick={() => void copyPageLink()}
-                >
-                  링크 복사
-                </button>
-              </>
-            )}
-            <button
-              className="link-btn"
-              type="button"
-              onClick={() => setCameraError(null)}
-            >
-              닫기
-            </button>
-          </div>
-        </div>
-      )}
-      {analysisError && (
-        <div className="camera-error" role="alert">
-          <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-            <img
-              src={analysisError.imgUrl}
-              alt="분석 대기 중인 사진"
-              style={{
-                width: 64,
-                height: 64,
-                objectFit: "cover",
-                borderRadius: 12,
-                flex: "none",
-              }}
-            />
-            <div style={{ minWidth: 0 }}>
-              <b>{analysisError.title}</b>
-              <p>{analysisError.body}</p>
-              <details className="error-details">
-                <summary>기술 정보 보기</summary>
-                <p className="camera-error-code">{analysisError.code}</p>
-              </details>
-            </div>
-          </div>
-          <div className="row">
-            {analysisError.retryable && (
-              <button
-                className="btn btn-primary btn-small"
-                type="button"
-                disabled={busy}
-                onClick={retryPendingPhoto}
-              >
-                같은 사진으로 다시 분석
-              </button>
-            )}
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              onClick={() => galleryRef.current?.click()}
-            >
-              다른 사진 선택
-            </button>
-            <button
-              className="link-btn"
-              type="button"
-              onClick={() => {
-                pendingCanvasRef.current = null;
-                setAnalysisError(null);
-              }}
-            >
-              사진 버리기
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!viewingRecord && resultSection}
-
-      {onboardingSection}
-      {!showOnboarding && !profile && !profileQuery.isError && (
-        <p className="profile-prompt">
-          취향을 알려주면 추천이 더 맞아져요.{" "}
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => setOnboardingOpen(true)}
-          >
-            10초 취향 설정
-          </button>
-        </p>
-      )}
-
-      {/* 선택 맥락 칩: 필수 아님, 기본 접어 홈 과부하를 줄인다 */}
+  // 상황 맥락: 선택 추가 설정 (MY로 이동, 홈 단순화)
+  const contextSettings = (
       <details className="fold context-fold">
-        <summary>오늘 상황 알려주기 (선택)</summary>
+        <summary>추가 설정 (선택) — 오늘 상황</summary>
       <div className="context-chips">
         <p className="context-label" id="occasionLabel">
           오늘 어디 가요? <span>(선택)</span>
@@ -3255,7 +3168,7 @@ export function App() {
             ref={referenceRef}
             className="sr-only-input"
             type="file"
-            accept="image/*"
+            accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/*,.heic,.heif"
             aria-label="참고 사진 선택"
             onChange={(e) => {
               const file = e.target.files?.[0];
@@ -3271,6 +3184,239 @@ export function App() {
         </details>
       </div>
       </details>
+  );
+
+  const homeSection = (
+    <div className="screen">
+      <header className="home-head">
+        <p className="logo" aria-label="외모체크">
+          외모체크
+        </p>
+        <h1 className="home-title">오늘 나 좀 느좋?</h1>
+        <p className="home-sub">
+          사진 한 장으로 오늘 인상과 바로 바꿀 스타일링을 확인해요.
+        </p>
+      </header>
+
+      <figure className="meme-hero">
+        <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
+        <figcaption>pov: 외모정병 왔을 때의 나 — 이제 숫자로 확인함</figcaption>
+      </figure>
+
+      {runtimeConfig?.staging ? (
+        <p className="hint" role="note">
+          테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시 사라질 수
+          있어요.
+        </p>
+      ) : null}
+      {data.data?.forbidden && (
+        <div className="notice" role="status">
+          저장된 기록은 소유자만 볼 수 있어요. 이 화면에서는 기록을 표시하지
+          않아요.
+        </div>
+      )}
+      {data.isError && (
+        <div className="notice" role="alert">
+          저장된 기록을 불러오지 못했어요.{" "}
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => void data.refetch()}
+          >
+            다시 불러오기
+          </button>
+        </div>
+      )}
+      {!secureCamera && (
+        <div className="notice" role="status">
+          이 환경에서는 카메라를 바로 열 수 없어요. 사진으로 check를
+          이용해주세요.
+        </div>
+      )}
+
+      <button
+        className="btn btn-primary btn-cta"
+        type="button"
+        disabled={busy || cameraOpening}
+        onMouseEnter={preloadModel}
+        onFocus={preloadModel}
+        onTouchStart={preloadModel}
+        onClick={() => requireGender(() => void openCamera())}
+      >
+        {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
+      </button>
+      <button
+        className="btn btn-ghost btn-photo"
+        type="button"
+        disabled={busy}
+        onMouseEnter={preloadModel}
+        onFocus={preloadModel}
+        onTouchStart={preloadModel}
+        onClick={() => requireGender(() => galleryRef.current?.click())}
+      >
+        사진으로 check
+      </button>
+
+      {cameraOpening && (
+        <div className="notice" role="status">
+          카메라 권한을 확인하고 있어요.
+          {cameraHint ? ` ${cameraHint}` : ""} 오래 걸리면 사진으로 check를
+          먼저 이용할 수 있어요.
+        </div>
+      )}
+      {cameraEnv.isKakaoInApp && !cameraError && (
+        <div className="kakao-fallback" role="note">
+          <b>카카오톡 안에서는 카메라가 열리지 않을 수 있어요</b>
+          <p>외부 브라우저로 열거나, 카메라 앱·사진으로 바로 check할 수 있어요.</p>
+          <div className="row">
+            <a
+              className="btn btn-primary btn-small"
+              href={kakaoExternalBrowserUrl(
+                typeof window !== "undefined" ? window.location.href : "",
+              )}
+            >
+              외부 브라우저로 열기
+            </a>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              disabled={busy}
+              onClick={() => requireGender(() => captureRef.current?.click())}
+            >
+              카메라 앱으로 촬영
+            </button>
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => void copyPageLink()}
+            >
+              링크 복사
+            </button>
+          </div>
+        </div>
+      )}
+      {cameraError && (
+        <div className="camera-error" role="alert">
+          <b>{cameraError.title}</b>
+          <p>{cameraError.body}</p>
+          {cameraError.code && (
+            <details className="error-details">
+              <summary>기술 정보 보기</summary>
+              <p className="camera-error-code">{cameraError.code}</p>
+            </details>
+          )}
+          <div className="row">
+            {!(cameraError.policyBlocked || cameraError.retryable === false) && (
+              <button
+                className="btn btn-primary btn-small"
+                type="button"
+                disabled={cameraOpening}
+                onClick={() => requireGender(() => void openCamera())}
+              >
+                {cameraOpening ? "카메라 권한 확인 중…" : "카메라 다시 시도"}
+              </button>
+            )}
+            {coarsePointer && (
+              <button
+                className="btn btn-ghost btn-small"
+                type="button"
+                onClick={() => requireGender(() => captureRef.current?.click())}
+              >
+                카메라 앱으로 촬영
+              </button>
+            )}
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => requireGender(() => galleryRef.current?.click())}
+            >
+              사진으로 check
+            </button>
+            {cameraEnv.isKakaoInApp && (
+              <>
+                <a
+                  className="btn btn-ghost btn-small"
+                  href={kakaoExternalBrowserUrl(
+                    typeof window !== "undefined" ? window.location.href : "",
+                  )}
+                >
+                  외부 브라우저로 열기
+                </a>
+                <button
+                  className="btn btn-ghost btn-small"
+                  type="button"
+                  onClick={() => void copyPageLink()}
+                >
+                  링크 복사
+                </button>
+              </>
+            )}
+            <button
+              className="link-btn"
+              type="button"
+              onClick={() => setCameraError(null)}
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+      {analysisError && (
+        <div className="camera-error" role="alert">
+          <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+            <img
+              src={analysisError.imgUrl}
+              alt="분석 대기 중인 사진"
+              style={{
+                width: 64,
+                height: 64,
+                objectFit: "cover",
+                borderRadius: 12,
+                flex: "none",
+              }}
+            />
+            <div style={{ minWidth: 0 }}>
+              <b>{analysisError.title}</b>
+              <p>{analysisError.body}</p>
+              <details className="error-details">
+                <summary>기술 정보 보기</summary>
+                <p className="camera-error-code">{analysisError.code}</p>
+              </details>
+            </div>
+          </div>
+          <div className="row">
+            {analysisError.retryable && (
+              <button
+                className="btn btn-primary btn-small"
+                type="button"
+                disabled={busy}
+                onClick={retryPendingPhoto}
+              >
+                같은 사진으로 다시 분석
+              </button>
+            )}
+            <button
+              className="btn btn-ghost btn-small"
+              type="button"
+              onClick={() => requireGender(() => galleryRef.current?.click())}
+            >
+              다른 사진 선택
+            </button>
+            <button
+              className="link-btn"
+              type="button"
+              onClick={() => {
+                pendingCanvasRef.current = null;
+                setAnalysisError(null);
+              }}
+            >
+              사진 버리기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!viewingRecord && resultSection}
 
       <div className="ai-box">
         {aiToggle}
@@ -3286,7 +3432,7 @@ export function App() {
           <span>
             <b>오늘 느좋력 {todayDisplay.score}점</b>
             <span className="today-recent-sub">
-              {verdictFor(todayDisplay.score)}
+              {verdictOf(todayDisplay)}
             </span>
           </span>
           <span aria-hidden="true">기록 보기 ›</span>
@@ -3446,6 +3592,9 @@ export function App() {
                           ? " · AI 맞춤 포함"
                           : " · 이전 방식"}
                       {!c.qualityOk ? " · 기준선 제외" : ""}
+                      <span className="hist-verdict">
+                        {verdictForRecordAt(checks.indexOf(c))}
+                      </span>
                     </span>
                     <b>{c.score}점</b>
                   </button>
@@ -3488,30 +3637,8 @@ export function App() {
             )}
           </>
         )}
-        <p className="exp-note">
-          기본 분석과 AI 맞춤 포함 점수는 측정 조건이 달라요. 점수 산정
-          방식이 바뀐 이전 기록은 지금 점수와 직접 비교하지 마세요.
-        </p>
       </section>
 
-      <section className="section" aria-labelledby="factTitle">
-        <h2 id="factTitle">장기 기록으로 보는 나</h2>
-        <div className="fact">
-          <div>
-            <b>“갑자기 늙어 보임”</b>
-            <p>
-              {facts?.old ??
-                "기록 3일분부터 눈밑 명도 차이와 피부 균일도 추세로 답해드려요."}
-            </p>
-          </div>
-          <div>
-            <b>“얼굴 커보임”</b>
-            <p>
-              {facts?.big ?? "기록 3일분부터 볼 너비 비율 추세로 답해드려요."}
-            </p>
-          </div>
-        </div>
-      </section>
     </div>
   );
 
@@ -3528,18 +3655,32 @@ export function App() {
           추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 아래에서 개인화를
           삭제할 수 있어요.
         </p>
-        {profileForm("my")}
+        {profileForm()}
         <div className="row">
           <button
             type="button"
             className="btn btn-primary btn-small"
             disabled={saveProfileMutation.isPending}
-            onClick={() =>
+            onClick={() => {
+              if (
+                profileDraft.genderPreference !== "male" &&
+                profileDraft.genderPreference !== "female"
+              ) {
+                toast("성별을 먼저 선택해주세요");
+                return;
+              }
+              try {
+                window.localStorage.setItem(
+                  "oemo-gender",
+                  profileDraft.genderPreference,
+                );
+              } catch { /* 세션 내 상태로만 유지 */ }
+              setLocalGender(profileDraft.genderPreference);
               saveProfileMutation.mutate({
                 ...profileDraft,
                 onboardingDone: true,
-              })
-            }
+              });
+            }}
           >
             {saveProfileMutation.isPending ? "저장 중…" : "취향 저장"}
           </button>
@@ -3589,6 +3730,76 @@ export function App() {
         </div>
       </section>
 
+      {contextSettings}
+
+      <section className="section" aria-labelledby="legalTitle">
+        <h2 id="legalTitle">약관과 개인정보</h2>
+        <details
+          className="fold"
+          open={legalOpen === "terms"}
+          onToggle={(e) =>
+            setLegalOpen(
+              (e.target as HTMLDetailsElement).open ? "terms" : null,
+            )
+          }
+        >
+          <summary>이용약관</summary>
+          <p>
+            외모체크의 점수는 아직 다듬는 중인 실험 지표예요. 객관적인 외모
+            등급이나 다른 사람이 느끼는 호감을 보장하지 않으며, 오늘
+            스타일링을 점검하는 참고로만 이용해 주세요. 의학적 진단·치료
+            목적이 아니에요.
+          </p>
+        </details>
+        <details
+          className="fold"
+          open={legalOpen === "privacy"}
+          onToggle={(e) =>
+            setLegalOpen(
+              (e.target as HTMLDetailsElement).open ? "privacy" : null,
+            )
+          }
+        >
+          <summary>개인정보처리방침</summary>
+          <ul className="legal-list">
+            <li>
+              <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
+              원본 사진은 서버에 저장되지 않아요.
+            </li>
+            <li>
+              <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
+              기록으로 저장돼요.
+            </li>
+            <li>
+              <b>AI 맞춤 분석</b> — 동의한 경우에만 얼굴·스타일 영역
+              이미지가 분석 목적으로 전송돼요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
+              즉시 철회돼요.
+            </li>
+            <li>
+              <b>개인화 취향</b> — 성별·분위기·관심 영역과 추천 피드백은
+              추천을 맞추는 데만 쓰고, 위 &ldquo;개인화 데이터
+              삭제&rdquo;로 지울 수 있어요.
+            </li>
+            <li>
+              <b>삭제</b> — 기록 탭에서 날짜별 기록을, 위에서 전체 기록과
+              기준선을 지울 수 있어요.
+            </li>
+          </ul>
+        </details>
+        <details className="fold">
+          <summary>점수 산정 방식과 한계</summary>
+          <p>
+            느좋력은 지금 촬영된 얼굴과 스타일링이 주는 인상을 평가해요.
+            얼굴 조화·피부 표현은 기기 안에서, 헤어·색감·분위기는 AI 맞춤
+            동의 시에만 평가해요. 개인 컨디션(평소 대비)은 느좋력과 따로
+            표시돼요. 검증용 사진 모음이 아직 없어 결과는 실험 단계이며,
+            측정 품질 수치는 정확도 확률이 아니에요.
+          </p>
+        </details>
+      </section>
+
+      <details className="fold advanced-fold">
+        <summary>고급</summary>
       <section className="section" aria-labelledby="prefTitle">
         <h2 id="prefTitle">내 사진 인상 피드백</h2>
         <p className="hint">
@@ -3762,72 +3973,6 @@ export function App() {
         )}
       </section>
 
-      <section className="section" aria-labelledby="legalTitle">
-        <h2 id="legalTitle">약관과 개인정보</h2>
-        <details
-          className="fold"
-          open={legalOpen === "terms"}
-          onToggle={(e) =>
-            setLegalOpen(
-              (e.target as HTMLDetailsElement).open ? "terms" : null,
-            )
-          }
-        >
-          <summary>이용약관</summary>
-          <p>
-            외모체크의 점수는 아직 다듬는 중인 실험 지표예요. 객관적인 외모
-            등급이나 다른 사람이 느끼는 호감을 보장하지 않으며, 오늘
-            스타일링을 점검하는 참고로만 이용해 주세요. 의학적 진단·치료
-            목적이 아니에요.
-          </p>
-        </details>
-        <details
-          className="fold"
-          open={legalOpen === "privacy"}
-          onToggle={(e) =>
-            setLegalOpen(
-              (e.target as HTMLDetailsElement).open ? "privacy" : null,
-            )
-          }
-        >
-          <summary>개인정보처리방침</summary>
-          <ul className="legal-list">
-            <li>
-              <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
-              원본 사진은 서버에 저장되지 않아요.
-            </li>
-            <li>
-              <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
-              기록으로 저장돼요.
-            </li>
-            <li>
-              <b>AI 맞춤 분석</b> — 동의한 경우에만 얼굴·스타일 영역
-              이미지가 분석 목적으로 전송돼요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
-              즉시 철회돼요.
-            </li>
-            <li>
-              <b>개인화 취향</b> — 성별·분위기·관심 영역과 추천 피드백은
-              추천을 맞추는 데만 쓰고, 위 &ldquo;개인화 데이터
-              삭제&rdquo;로 지울 수 있어요.
-            </li>
-            <li>
-              <b>삭제</b> — 기록 탭에서 날짜별 기록을, 위에서 전체 기록과
-              기준선을 지울 수 있어요.
-            </li>
-          </ul>
-        </details>
-        <details className="fold">
-          <summary>점수 산정 방식과 한계</summary>
-          <p>
-            느좋력은 지금 촬영된 얼굴과 스타일링이 주는 인상을 평가해요.
-            얼굴 조화·피부 표현은 기기 안에서, 헤어·색감·분위기는 AI 맞춤
-            동의 시에만 평가해요. 개인 컨디션(평소 대비)은 느좋력과 따로
-            표시돼요. 검증용 사진 모음이 아직 없어 결과는 실험 단계이며,
-            측정 품질 수치는 정확도 확률이 아니에요.
-          </p>
-        </details>
-      </section>
-
       <div className="dev-entry">
         {confirmDev ? (
           <span>
@@ -3866,6 +4011,8 @@ export function App() {
           </button>
         )}
       </div>
+      </details>
+
       <footer className="home-footer">{legalLinks}</footer>
     </div>
   );
@@ -4134,7 +4281,7 @@ export function App() {
         ref={galleryRef}
         className="sr-only-input"
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/*,.heic,.heif"
         aria-label="사진 선택"
         onChange={(e) => {
           handleFile(e.target.files?.[0]);
@@ -4145,7 +4292,7 @@ export function App() {
         ref={captureRef}
         className="sr-only-input"
         type="file"
-        accept="image/*"
+        accept="image/jpeg,image/png,image/webp,image/heic,image/heif,image/*,.heic,.heif"
         capture="user"
         aria-label="카메라 앱으로 촬영"
         onChange={(e) => {
@@ -4247,15 +4394,11 @@ export function App() {
               </div>
             </div>
           )}
-          <p className="guide-note">
-            {guide.state === "ready"
-              ? autoCapture
-                ? "얼굴이 안정되면 자동으로 촬영해요"
-                : "고개를 정밀하게 맞추지 않아도 돼요"
-              : manualFallback
-                ? "가이드와 관계없이 그대로 촬영할 수 있어요"
-                : "얼굴이 보이면 바로 촬영할 수 있어요"}
-          </p>
+          {manualFallback && guide.state !== "ready" && (
+            <p className="guide-note">
+              가이드와 관계없이 그대로 촬영할 수 있어요
+            </p>
+          )}
           <div className="modal-actions">
             <button
               className="modal-side-btn"
@@ -4268,7 +4411,9 @@ export function App() {
               사진
             </button>
             <button
-              className="capture-btn"
+              className={
+                "capture-btn" + (guide.state === "ready" ? " guide-ready" : "")
+              }
               type="button"
               aria-label="지금 촬영"
               disabled={!guide.captureAllowed && !manualFallback}
@@ -4283,6 +4428,88 @@ export function App() {
               onClick={toggleAutoCapture}
             >
               자동 {autoCapture ? "켜짐" : "꺼짐"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 성별 필수 bottom sheet: 남성/여성만, 선택 즉시 진행 */}
+      {genderSheetOpen && (
+        <div className="sheet-backdrop" role="presentation">
+          <div
+            className="bottom-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="성별 선택"
+          >
+            <h2>성별을 알려주세요</h2>
+            <p>추천과 문구를 맞추는 데만 써요. 점수에는 영향이 없어요.</p>
+            <div className="gender-choices">
+              {GENDER_OPTIONS.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  className="btn btn-ghost gender-choice"
+                  onClick={() => chooseGender(o.value)}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => {
+                pendingCheckRef.current = null;
+                setGenderSheetOpen(false);
+              }}
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 사진 다중 얼굴: 임의 평가 금지, 사용자가 직접 선택 */}
+      {multiFace && (
+        <div className="sheet-backdrop" role="presentation">
+          <div
+            className="bottom-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="분석할 얼굴 선택"
+          >
+            <h2>누구를 분석할까요?</h2>
+            <p>사진에서 얼굴이 {multiFace.crops.length}개 검출됐어요.</p>
+            <div className="face-choices">
+              {multiFace.crops.map((crop, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  className="face-choice"
+                  aria-label={`${i + 1}번째 얼굴 분석`}
+                  onClick={() => {
+                    const mf = multiFace;
+                    setMultiFace(null);
+                    void runCheck(mf.canvas, {
+                      source: mf.source,
+                      capturedDateKey: mf.capturedDateKey,
+                      stylingOnly: mf.stylingOnly,
+                      selectedLandmarks: [mf.landmarksList[i] ?? []],
+                    });
+                  }}
+                >
+                  <img src={crop} alt="" />
+                  <span>{i + 1}번</span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => setMultiFace(null)}
+            >
+              취소
             </button>
           </div>
         </div>

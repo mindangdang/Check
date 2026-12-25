@@ -20,7 +20,7 @@
  * 3D 각도가 아니다.
  * ================================================================ */
 
-export const CAPTURE_CONFIG_VERSION = "capture-1.0.0";
+export const CAPTURE_CONFIG_VERSION = "capture-1.1.0";
 
 export const CAPTURE_CONFIG = {
   /** 권장 영역: 이 안에서는 reliability 감쇠가 없다 (안내용) */
@@ -33,12 +33,33 @@ export const CAPTURE_CONFIG = {
   },
   /** 촬영 허용 영역: 이 밖은 hard gate 차단 */
   allowed: {
-    rollDeg: 20,
-    yawDeg: 20,
-    pitchDeg: 20,
+    // roll은 similarity transform으로 보정되므로 기울어짐을 넓게 허용한다
+    rollDeg: 35,
+    yawDeg: 25,
+    pitchDeg: 25,
     // 분모는 실제 분석 대상 이미지의 너비로 통일한다
-    faceWidthMin: 0.35,
-    faceWidthMax: 0.8,
+    faceWidthMin: 0.28,
+    faceWidthMax: 0.85,
+  },
+  /** 사진 가져오기 전용 허용 범위. 검출 가능하면 최대한 분석하고,
+   * 중앙·비율·표정·조명·안경·앞머리·메이크업·필터·종횡비는 강제하지
+   * 않는다. 자세 상한은 landmark 안정성으로 조정한다 (아래 gate). */
+  photo: {
+    rollDeg: 45,
+    yawDeg: 35,
+    pitchDeg: 30,
+    faceWidthMin: 0.06,
+    faceWidthMax: 1.02,
+    minFaceWidthPx: 56,
+    brightnessMinL: 10,
+    brightnessMaxL: 97,
+    overexposedFracMax: 0.65,
+    blurMinRatio: 0.003,
+    occlusionOutlierMax: 0.85,
+    earMin: 0.03,
+    mouthOpenMax: 1.2,
+    /** 얼굴 oval 중 화면 밖 비율이 이 이상일 때만 잘림으로 차단 */
+    clipRatioMax: 0.35,
   },
   hard: {
     /** 분석 이미지 기준 최소 얼굴 너비(px). 비율 조건과 별개로
@@ -64,7 +85,7 @@ export const CAPTURE_CONFIG = {
     /** 자동 촬영: ready 상태가 이 시간 이상 안정적으로 유지될 때 */
     autoCaptureStableMs: 400,
     /** 순간 검출 실패 grace period: 이 시간 안의 실패는 ready 유지 */
-    graceMs: 350,
+    graceMs: 250,
     /** 가이드 상태가 끝내 ready가 되지 않아도 이 시간 뒤에는
      *  수동 촬영을 허용해 사용자가 갇히지 않게 한다 */
     manualFallbackMs: 8000,
@@ -100,6 +121,12 @@ export interface CaptureConditions {
   mouthOpen: number;
   /** 피부 ROI를 측정할 수 있는지 (가이드 단계에서는 true 가정) */
   hasColorRoi: boolean;
+  /** 입력 경로. 없으면 카메라 기준 (구 snapshot 하위호환) */
+  inputSource?: "camera" | "photo";
+  /** landmark 안정성 0..1 (사진 자세 상한 조정용). 없으면 중립 0.7 */
+  landmarkStability?: number;
+  /** 얼굴 oval 중 화면 밖 비율 0..1 (사진 잘림 판정용) */
+  clipRatio?: number;
 }
 
 export type HardGateCode =
@@ -179,21 +206,26 @@ const H = CAPTURE_CONFIG.hard;
 
 /** 자세 적합도 (soft): 권장 영역 1, 허용 경계에서도 0이 되지 않는다.
  * roll은 similarity transform으로 보정되므로 감쇠를 약하게 둔다. */
+const PH = CAPTURE_CONFIG.photo;
+const isPhoto = (c: CaptureConditions) => c.inputSource === "photo";
+
 export function poseQualityOf(c: CaptureConditions): number {
-  const roll = smoothstepDecay(c.rollDeg, P.rollDeg, A.rollDeg, 0.55);
-  const yaw = smoothstepDecay(c.yawDeg, P.yawDeg, A.yawDeg, 0.35);
-  const pitch = smoothstepDecay(c.pitchDeg, P.pitchDeg, A.pitchDeg, 0.35);
+  const lim = isPhoto(c) ? PH : A;
+  const roll = smoothstepDecay(c.rollDeg, P.rollDeg, lim.rollDeg, 0.55);
+  const yaw = smoothstepDecay(c.yawDeg, P.yawDeg, lim.yawDeg, 0.35);
+  const pitch = smoothstepDecay(c.pitchDeg, P.pitchDeg, lim.pitchDeg, 0.35);
   return clamp01(0.2 * roll + 0.4 * yaw + 0.4 * pitch);
 }
 
 /** 촬영(크기·선명도) 적합도 (soft) */
 export function captureQualityOf(c: CaptureConditions): number {
+  const lim = isPhoto(c) ? PH : A;
   const width = rangeDecay(
     c.faceWidthRatio,
     P.faceWidthMin,
     P.faceWidthMax,
-    A.faceWidthMin,
-    A.faceWidthMax,
+    lim.faceWidthMin,
+    lim.faceWidthMax,
     0.45,
   );
   const resolution = clamp01(c.faceWidthPx / 320);
@@ -279,6 +311,69 @@ export function evaluateCaptureGate(c: CaptureConditions): CaptureGateResult {
       code: "multi_face",
       message: `얼굴이 ${c.faceCount}개 검출됐어요. 한 명만 나오도록 다시 촬영해주세요.`,
     });
+  } else if (isPhoto(c)) {
+    // 사진: 검출 가능하면 최대한 분석한다. hard gate는 검출 실패·
+    // 저해상도·심각 가림/잘림·극단 측면·심각 흐림/노출만이다.
+    // 자세 상한(Roll ±45/Yaw ±35/Pitch ±30 초기 후보)은 landmark
+    // 안정성이 낮을수록 좁혀 불안정한 검출을 걸러낸다.
+    const stability =
+      typeof c.landmarkStability === "number" &&
+      Number.isFinite(c.landmarkStability)
+        ? clamp01(c.landmarkStability)
+        : 0.7;
+    const poseScale = 0.75 + 0.25 * stability;
+    if ((c.clipRatio ?? (c.clipped ? 1 : 0)) > PH.clipRatioMax) {
+      hardReasons.push({
+        code: "clipped",
+        message: "얼굴이 많이 잘려 있어요. 얼굴 전체가 보이는 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (
+      Math.abs(c.rollDeg) > PH.rollDeg * poseScale ||
+      Math.abs(c.yawDeg) > PH.yawDeg * poseScale ||
+      Math.abs(c.pitchDeg) > PH.pitchDeg * poseScale
+    ) {
+      hardReasons.push({
+        code: "pose_extreme",
+        message: "얼굴 각도가 너무 측면이에요. 정면에 가까운 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.faceWidthRatio < PH.faceWidthMin || c.faceWidthPx < PH.minFaceWidthPx) {
+      hardReasons.push({
+        code: "face_resolution",
+        message: "얼굴이 너무 작거나 해상도가 낮아요. 얼굴이 더 크게 나온 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.meanFaceL < PH.brightnessMinL) {
+      hardReasons.push({
+        code: "too_dark",
+        message: "사진이 너무 어두워요. 더 밝은 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.meanFaceL > PH.brightnessMaxL || c.overFrac > PH.overexposedFracMax) {
+      hardReasons.push({
+        code: "too_bright",
+        message: "빛이 너무 강해 얼굴이 날아갔어요. 다른 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.blurRatio < PH.blurMinRatio) {
+      hardReasons.push({
+        code: "blur_severe",
+        message: "사진이 심하게 흐릿해요. 더 선명한 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.occlusion > PH.occlusionOutlierMax) {
+      hardReasons.push({
+        code: "occlusion_severe",
+        message: "얼굴이 심하게 가려져 있어요. 얼굴이 잘 보이는 사진으로 다시 시도해주세요.",
+      });
+    }
+    if (c.earMean < PH.earMin) {
+      hardReasons.push({
+        code: "eyes_closed",
+        message: "눈이 감긴 사진이에요. 눈을 뜬 사진으로 다시 시도해주세요.",
+      });
+    }
   } else {
     if (c.clipped) {
       hardReasons.push({
@@ -422,19 +517,22 @@ export function captureReliabilityFactor(
 ): number {
   const s = FEATURE_CAPTURE_SENSITIVITY[featureKey];
   if (!s) return 1;
+  // 사진은 허용 범위가 넓은 만큼 reliability 감쇠 곡선도 사진 기준으로
+  // 늘리되, 극단 조건에서는 floor까지 떨어져 기준선에서 제외된다.
+  const lim = isPhoto(c) ? PH : A;
   const decays: [number, number][] = [
-    [smoothstepDecay(c.rollDeg, P.rollDeg, A.rollDeg, 0.25), s.roll],
-    [smoothstepDecay(c.yawDeg, P.yawDeg, A.yawDeg, 0.3), s.yaw],
-    [smoothstepDecay(c.pitchDeg, P.pitchDeg, A.pitchDeg, 0.3), s.pitch],
+    [smoothstepDecay(c.rollDeg, P.rollDeg, lim.rollDeg, 0.25), s.roll],
+    [smoothstepDecay(c.yawDeg, P.yawDeg, lim.yawDeg, 0.3), s.yaw],
+    [smoothstepDecay(c.pitchDeg, P.pitchDeg, lim.pitchDeg, 0.3), s.pitch],
     [
       c.faceWidthRatio < P.faceWidthMin
-        ? rangeDecay(c.faceWidthRatio, P.faceWidthMin, P.faceWidthMax, A.faceWidthMin, A.faceWidthMax, 0.35)
+        ? rangeDecay(c.faceWidthRatio, P.faceWidthMin, P.faceWidthMax, lim.faceWidthMin, lim.faceWidthMax, 0.35)
         : 1,
       s.smallFace,
     ],
     [
       c.faceWidthRatio > P.faceWidthMax
-        ? rangeDecay(c.faceWidthRatio, P.faceWidthMin, P.faceWidthMax, A.faceWidthMin, A.faceWidthMax, 0.25)
+        ? rangeDecay(c.faceWidthRatio, P.faceWidthMin, P.faceWidthMax, lim.faceWidthMin, lim.faceWidthMax, 0.25)
         : 1,
       s.largeFace,
     ],
@@ -474,7 +572,7 @@ export function classifyGuideFrame(c: CaptureConditions | null): GuideFrame {
   if (gate.captureAllowed) {
     return {
       state: "ready",
-      message: "좋아요, 바로 촬영하세요",
+      message: "좋아요! 지금 찍어도 돼요",
       captureAllowed: true,
       inPreferredZone: gate.inPreferredZone,
     };

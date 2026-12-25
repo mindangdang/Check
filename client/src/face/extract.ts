@@ -208,6 +208,10 @@ export function poseFromLandmarks(
   clipped: boolean;
   earMean: number;
   mouthOpen: number;
+  /** 얼굴 oval 중 화면 밖 비율 */
+  clipRatio: number;
+  /** landmark 안정성 0..1: oval 완결성·좌우 대칭·눈/입 비율 타당성 proxy */
+  landmarkStability: number;
 } {
   const px = (idx: number) => {
     const pt = lm[idx];
@@ -270,6 +274,26 @@ export function poseFromLandmarks(
   const mouthOpen =
     dist(normIdx(LM.lipUpper), normIdx(LM.lipLower)) /
     Math.max(0.01, dist(normIdx(LM.mouthR), normIdx(LM.mouthL)));
+  const ovalOutside = LM.oval.filter((i) => {
+    const pt = px(i);
+    return pt.x < 0 || pt.x > w || pt.y < 0 || pt.y > h;
+  }).length;
+  const clipRatio = ovalOutside / LM.oval.length;
+  // 안정성 proxy: 검출이 불안정하면 oval이 화면 밖으로 튀거나
+  // 좌우 쌍이 크게 비대칭이거나 눈/입 비율이 비정상 범위가 된다.
+  const pairErr =
+    LM.balancePairs.reduce((sum, [a, b]) => {
+      const pa = normIdx(a);
+      const pb = normIdx(b);
+      return sum + Math.abs(pa.x + pb.x) + Math.abs(pa.y - pb.y);
+    }, 0) / LM.balancePairs.length;
+  const landmarkStability = clamp(
+    0.45 * (1 - clipRatio) +
+      0.35 * (1 - clamp(pairErr / 0.35, 0, 1)) +
+      0.2 * (earMean > 0.05 && earMean < 0.6 && mouthOpen < 1.1 ? 1 : 0.3),
+    0,
+    1,
+  );
   return {
     rollDeg: (rollRad * 180) / Math.PI,
     yawDeg,
@@ -280,6 +304,8 @@ export function poseFromLandmarks(
     clipped,
     earMean,
     mouthOpen,
+    clipRatio,
+    landmarkStability,
   };
 }
 
@@ -360,14 +386,23 @@ export function lightFrameConditions(
   };
 }
 
+export interface ExtractOptions {
+  /** 사진 가져오기면 완화 게이트, 카메라면 촬영 게이트 */
+  inputSource?: "camera" | "photo";
+  /** 확대 재검출 전 원본 기준 얼굴 너비(px). 기준선 엄격성 유지용 */
+  originalFaceWidthPx?: number;
+}
+
 export function extractFeatures(
   canvas: HTMLCanvasElement,
   landmarksList: Landmark[][],
+  opts?: ExtractOptions,
 ): Extraction {
   const w = canvas.width;
   const h = canvas.height;
   const empty = (reasons: string[], faceCount: number): Extraction => {
     const conditions: CaptureConditions = {
+      inputSource: opts?.inputSource ?? "camera",
       faceCount,
       rollDeg: 0,
       yawDeg: 0,
@@ -723,12 +758,15 @@ export function extractFeatures(
       ? Math.max(cheekA.outlierFrac, cheekB.outlierFrac, forehead ? forehead.outlierFrac : 0)
       : 1;
   const conditions: CaptureConditions = {
+    inputSource: opts?.inputSource ?? "camera",
+    landmarkStability: poseEst.landmarkStability,
+    clipRatio: poseEst.clipRatio,
     faceCount: 1,
     rollDeg,
     yawDeg,
     pitchDeg,
     faceWidthRatio,
-    faceWidthPx: box.x1 - box.x0,
+    faceWidthPx: opts?.originalFaceWidthPx ?? box.x1 - box.x0,
     clipped: poseEst.clipped,
     meanFaceL,
     overFrac,
