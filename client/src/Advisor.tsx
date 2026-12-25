@@ -100,6 +100,15 @@ function RecommendationCard({
     setSending(false);
     if (ok) setSent(kind);
   };
+  if (sent === "exclude") {
+    return (
+      <article className="advice-rec">
+        <p className="advice-feedback-done" role="status">
+          알겠어요. 이 영역 추천은 앞으로 줄일게요.
+        </p>
+      </article>
+    );
+  }
   return (
     <article className="advice-rec">
       <div className="advice-rec-head">
@@ -138,20 +147,20 @@ function RecommendationCard({
                 style={{ background: s.hex }}
                 aria-hidden="true"
               />
-              {s.name}
+              {s.name} {s.hex}
             </span>
           ))}
         </div>
       )}
       {pct != null && (
-        <p className="advice-evidence-line">사진에서 확인된 근거 {pct}%</p>
+        <p className="advice-evidence-line">
+          근거: {pct >= 70 ? "사진에서 확인됨" : pct >= 45 ? "일부만 확인됨" : "참고 수준"}
+        </p>
       )}
       {onFeedback &&
         (sent ? (
           <p className="advice-feedback-done" role="status">
-            {sent === "exclude"
-              ? "알겠어요. 이 영역 추천은 앞으로 줄일게요."
-              : "의견 고마워요. 다음 추천에 반영할게요."}
+            의견 고마워요. 다음 추천에 반영할게요.
           </p>
         ) : (
           <div

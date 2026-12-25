@@ -554,11 +554,11 @@ const CONTEXT_CATEGORY_WEIGHTS: {
   weights: Partial<Record<StylingCategoryKey, number>>;
 }[] = [
   {
-    keywords: ["면접", "발표", "회의", "출근", "공식", "결혼식", "장례", "interview", "formal"],
+    keywords: ["면접", "발표", "회의", "출근", "학교", "격식", "공식", "결혼식", "장례", "interview", "formal"],
     weights: { grooming: 0.98, hair: 0.95, fashion: 0.95, skin: 0.9, brow: 0.9, makeup: 0.75, lip: 0.7 },
   },
   {
-    keywords: ["데이트", "소개팅", "사진", "파티", "date", "photo", "party"],
+    keywords: ["데이트", "소개팅", "친구", "약속", "사진", "파티", "date", "photo", "party"],
     weights: { lip: 0.98, makeup: 0.95, hair: 0.95, fashion: 0.92, skin: 0.88, brow: 0.85, grooming: 0.85 },
   },
   {
@@ -570,7 +570,7 @@ const CONTEXT_CATEGORY_WEIGHTS: {
     weights: { grooming: 0.97, brow: 0.97, hair: 0.97, skin: 0.95, fashion: 0.9, makeup: 0.7, lip: 0.7 },
   },
   {
-    keywords: ["화사", "생기", "밝", "fresh", "bright"],
+    keywords: ["화사", "생기", "밝", "청순", "또렷", "차분", "fresh", "bright"],
     weights: { lip: 0.97, makeup: 0.97, skin: 0.95, hair: 0.9, fashion: 0.9, brow: 0.85, grooming: 0.85 },
   },
   {
@@ -953,7 +953,7 @@ export function buildLocalAdvice(
   const candidates: Candidate[] = [];
   const limitations: string[] = [
     "로컬 분석은 정량 측정값과 색상 샘플만 사용해요. 메이크업·헤어스타일의 세부 맥락은 사진만으로 확정하지 않아요.",
-    "confidence는 검증된 확률이 아니라 근거 충분성에 대한 heuristic이에요.",
+    "추천 근거 표시는 정확도 확률이 아니에요.",
   ];
   if (!hasBaseline) {
     limitations.push(
@@ -1018,7 +1018,7 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.underEye ?? "눈 밑",
       observation: "눈 밑 명암 대비가 평소보다 강하게 나타나요.",
-      baselineDifference: `눈밑 명도 차이 지표가 기준선 대비 ${Math.abs(underEyeZ).toFixed(1)}σ 나쁜 방향이에요.`,
+      baselineDifference: `눈밑 명도 차이 지표가 평소보다 눈에 띄게 달라요.`,
       visualEffect: "얼굴 중앙의 생기가 약해 보이고 피곤한 인상이 먼저 읽혀요.",
       evidence: ["underEyeDiff z-score", "볼-눈밑 CIELAB L* 차이"],
       confidence: clamp01(0.45 + 0.4 * rel("underEyeDiff")),
@@ -1073,7 +1073,7 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.cheek ?? "볼",
       observation: "볼 붉은기가 평소보다 강하게 측정돼요.",
-      baselineDifference: `붉은기 지표가 기준선 대비 ${Math.abs(rednessZ).toFixed(1)}σ 나쁜 방향이에요.`,
+      baselineDifference: `붉은기 지표가 평소보다 눈에 띄게 달라요.`,
       visualEffect: "피부 표현이 얼룩져 보이고 블러셔를 더하면 과해 보일 수 있어요.",
       evidence: ["redness z-score", "볼-이마 CIELAB a* 차이"],
       confidence: clamp01(0.4 + 0.4 * rel("redness")),
@@ -1208,7 +1208,7 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.skin ?? "피부",
       observation: "특정 부위의 광택이 적정 구간을 벗어나 강하게 반사돼요.",
-      baselineDifference: `광택 편차 지표가 기준선 대비 ${Math.abs(glossZ).toFixed(1)}σ 나쁜 방향이에요.`,
+      baselineDifference: `광택 편차 지표가 평소보다 눈에 띄게 달라요.`,
       visualEffect: "사진에서 번들거림이 먼저 보여 피부 표현이 무너져 보일 수 있어요.",
       evidence: ["glossDeviation z-score"],
       confidence: clamp01(0.35 + 0.4 * rel("glossDeviation")),
@@ -1246,7 +1246,7 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.eye ?? "눈매",
       observation: "눈 뜨임 비율이 평소보다 작게 측정돼요.",
-      baselineDifference: `눈 뜨임 지표가 기준선 대비 ${Math.abs(eyeZ).toFixed(1)}σ 나쁜 방향이에요.`,
+      baselineDifference: `눈 뜨임 지표가 평소보다 눈에 띄게 달라요.`,
       visualEffect: "눈매가 처져 보여 졸려 보이거나 부어 보이는 인상이 강해져요.",
       evidence: ["eyeOpenness (EAR) z-score"],
       confidence: clamp01(0.4 + 0.4 * rel("eyeOpenness")),
@@ -1257,7 +1257,7 @@ export function buildLocalAdvice(
     candidates.push({
       category: eyeMakeup ? "makeup" : "grooming",
       observation: "눈 뜨임 비율이 평소보다 작게 측정돼요.",
-      title: eyeMakeup ? "속눈썹 뿌리만 올려 눈매 열기" : "눈가 붓기 가라앉히고 눈매 열기",
+      title: eyeMakeup ? "속눈썹 뿌리만 올려 눈매 열기" : "눈가를 차갑게 눌러 눈매 열기",
       targetRegion: "눈매",
       reason: "눈 뜨임이 줄어든 날은 눈매를 여는 작은 수정이 인상에 크게 작용해요.",
       instructions: eyeMakeup
@@ -1286,11 +1286,11 @@ export function buildLocalAdvice(
   if ((cheekZ != null && cheekZ < -0.7) || (jawZ != null && jawZ < -0.7)) {
     observations.push({
       region: REGION_LABEL.jaw ?? "턱·하관",
-      observation: "볼 너비·턱선 지표가 평소보다 부어 보이는 방향으로 측정돼요.",
+      observation: "볼 너비·턱선 지표가 평소보다 넓고 흐릿하게 측정돼요.",
       baselineDifference:
         cheekZ != null
-          ? `볼 너비 비율이 기준선 대비 ${Math.abs(cheekZ).toFixed(1)}σ 나쁜 방향이에요.`
-          : `턱선 선명도가 기준선 대비 ${Math.abs(jawZ ?? 0).toFixed(1)}σ 나쁜 방향이에요.`,
+          ? `볼 너비 비율이 평소보다 눈에 띄게 달라요.`
+          : `턱선 선명도가 평소보다 눈에 띄게 달라요.`,
       visualEffect: "하관이 무겁게 읽혀 얼굴이 커 보이거나 둔해 보일 수 있어요.",
       evidence: ["cheekWidthRatio / jawSharpness z-score"],
       confidence: clamp01(0.4 + 0.35 * Math.max(rel("cheekWidthRatio"), rel("jawSharpness"))),
@@ -1298,7 +1298,7 @@ export function buildLocalAdvice(
     if (colors.hairVisible) {
       candidates.push({
         category: "hair",
-        observation: "볼 너비·턱선 지표가 평소보다 부어 보이는 방향으로 측정돼요.",
+        observation: "볼 너비·턱선 지표가 평소보다 넓고 흐릿하게 측정돼요.",
         title: "한쪽 옆머리만 귀 뒤로 넘겨 턱선 드러내기",
         targetRegion: "옆머리·턱선",
         reason: "양쪽 옆머리가 볼 옆에 붙으면 하관이 더 넓어 보여요.",
@@ -1416,8 +1416,14 @@ export function buildLocalAdvice(
     });
   }
 
-  // --- 착장 조화 (보이는 경우만) ---
-  if (outfitVisible && outfitSample && skinSample) {
+  // --- 착장 조화 (보이는 경우만, 대비가 뚜렷할 때만 후보 생성) ---
+  if (
+    outfitVisible &&
+    outfitSample &&
+    skinSample &&
+    (Math.abs(outfitSample.l - skinSample.l) > 0.45 ||
+      Math.abs(outfitSample.l - skinSample.l) < 0.12)
+  ) {
     const contrast = Math.abs(outfitSample.l - skinSample.l);
     observations.push({
       region: REGION_LABEL.outfit ?? "착장",
@@ -1629,9 +1635,17 @@ export function tierRecommendations(recs: AdviceRecommendation[]): {
   const sorted = recs
     .filter((r) => isFiniteNum(r.priority))
     .sort((a, b) => b.priority - a.priority);
-  const now = sorted
-    .filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60)
-    .slice(0, 3);
+  // 같은 카테고리가 TOP 3를 독점하지 않게 카테고리당 1개 우선
+  const quick = sorted.filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60);
+  const now: AdviceRecommendation[] = [];
+  for (const r of quick) {
+    if (now.length >= 3) break;
+    if (!now.some((n) => n.category === r.category)) now.push(r);
+  }
+  for (const r of quick) {
+    if (now.length >= 3) break;
+    if (!now.includes(r)) now.push(r);
+  }
   const nowSet = new Set(now);
   const later = sorted.filter((r) => !nowSet.has(r)).slice(0, 4);
   return { now, later };

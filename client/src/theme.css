@@ -730,7 +730,7 @@ h1.page-title {
 .modal {
   position: fixed;
   inset: 0;
-  background: rgba(10, 9, 9, 0.92);
+  background: #0a0909;
   z-index: 50;
   padding: 16px;
   display: flex;
@@ -2150,4 +2150,88 @@ svg {
 .hist-thumb {
   width: 44px; height: 44px; border-radius: 10px; object-fit: cover;
   flex: none; background: var(--surface2);
+}
+
+/* UX audit fixes */
+.meme-hero img { aspect-ratio: 16 / 9; }
+.camera-overlay { background: #000; }
+.switch { min-height: 44px; }
+.share-sheet { margin-top: 12px; padding: 14px; border: 1px solid var(--line, #e5e0d8); border-radius: 14px; display: grid; gap: 10px; }
+.context-fold { margin-top: 12px; }
+.result { scroll-margin-top: 12px; }
+@media (prefers-reduced-motion: reduce) {
+  .scanline { animation: none; }
+}
+
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+/* ===== UX 단순화 + 초록 가이드 + 성별 시트 (2026-12-25) ===== */
+/* 카드/중첩/테두리/구분선 제거, 여백으로 구분 */
+.section { border-top: 0; padding-top: 26px; }
+.ai-box { border-top: 0; border-bottom: 0; }
+.today-recent { border-top: 0; border-bottom: 0; }
+.share-sheet { border: 0; background: var(--surface2); }
+.score-num { font-size: 92px; }
+.verdict { font-size: 22px; }
+.meme-hero img { aspect-ratio: 21 / 9; }
+.photo-box-small { max-width: 320px; margin: 14px 0 0; }
+.hist-verdict { display: block; color: var(--sub); font-size: 12.5px; margin-top: 2px; }
+.advanced-fold { margin-top: 18px; }
+
+/* 가이드: 탐색/조정 = 흰·회색 점선, 촬영 가능 = 초록 실선.
+   색만으로 구분하지 않고 문구·버튼 활성 상태가 함께 바뀐다. */
+.face-guide {
+  border: 2.5px dashed rgba(255, 255, 255, 0.55);
+  transition: border-color 0.18s ease, border-style 0.18s ease;
+}
+.face-guide.guide-searching { border-color: rgba(255, 255, 255, 0.55); border-style: dashed; }
+.face-guide.guide-adjust { border-color: rgba(200, 200, 200, 0.8); border-style: dashed; }
+.face-guide.guide-ready { border-color: #22c55e; border-style: solid; border-width: 3px; }
+.capture-btn.guide-ready { border-color: #22c55e; }
+.capture-btn.guide-ready span { background: #22c55e; }
+.capture-btn[disabled] { opacity: 0.35; }
+.capture-flash { animation: shutter-flash 0.28s ease-out; }
+@keyframes shutter-flash {
+  from { opacity: 0.95; }
+  to { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .capture-flash { animation: none; opacity: 0.5; }
+  .face-guide { transition: none; }
+}
+
+/* bottom sheet (성별 선택·다중 얼굴 선택) */
+.sheet-backdrop {
+  position: fixed; inset: 0; z-index: 70;
+  background: rgba(10, 9, 9, 0.45);
+  display: flex; align-items: flex-end; justify-content: center;
+}
+.bottom-sheet {
+  background: var(--bg); color: var(--ink);
+  width: 100%; max-width: 520px;
+  border-radius: 24px 24px 0 0;
+  padding: 24px 20px calc(20px + env(safe-area-inset-bottom, 0px));
+  display: grid; gap: 12px;
+  animation: sheet-up 0.22s ease-out;
+}
+@keyframes sheet-up {
+  from { transform: translateY(24px); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bottom-sheet { animation: none; }
+}
+.bottom-sheet h2 { margin: 0; font-size: 20px; font-weight: 800; }
+.bottom-sheet p { margin: 0; color: var(--sub); font-size: 14px; }
+.gender-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.gender-choice { min-height: 56px; font-size: 17px; border-radius: 16px; }
+.face-choices { display: flex; flex-wrap: wrap; gap: 12px; }
+.face-choice {
+  border: 0; background: none; color: var(--ink);
+  display: grid; gap: 6px; justify-items: center;
+  font-size: 13px; font-weight: 700; padding: 4px;
+}
+.face-choice img {
+  width: 84px; height: 84px; object-fit: cover; border-radius: 16px;
+  background: var(--surface2);
 }

@@ -324,11 +324,12 @@ describe("프로필 CRUD·삭제·격리·validation", () => {
       alarmSlot: "night",
     });
     const saved = await Actions.saveProfile.handler(ctx, {
-      profile: profile({
-        genderPreference: "male",
+      profile: {
+        ...profile({ genderPreference: "male" }),
+        genderPreference: "male" as const,
         preferredCategories: ["hair", "skin"],
         excludedCategories: ["skin"],
-      }),
+      },
     });
     // 선호와 제외가 겹치면 제외가 이긴다.
     expect(saved.profile.preferredCategories).toEqual(["hair"]);
@@ -364,13 +365,17 @@ describe("프로필 CRUD·삭제·격리·validation", () => {
   test("validation: 잘못된 카테고리·성별·피드백 키·추가 필드를 거부한다", () => {
     const bad = (p: unknown) =>
       Actions.saveProfile.request.safeParse({ profile: p }).success;
-    expect(bad(profile())).toBe(true);
+    // 성별 필수: 남성/여성만 저장 가능, 미설정·기타는 거부
+    expect(bad({ ...profile(), genderPreference: "male" })).toBe(true);
+    expect(bad({ ...profile(), genderPreference: "female" })).toBe(true);
+    expect(bad(profile())).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "custom" })).toBe(false);
     expect(bad({ ...profile(), genderPreference: "other" })).toBe(false);
-    expect(bad({ ...profile(), preferredCategories: ["surgery"] })).toBe(false);
-    expect(bad({ ...profile(), categoryFeedback: { surgery: 0.5 } })).toBe(false);
-    expect(bad({ ...profile(), categoryFeedback: { hair: 2 } })).toBe(false);
-    expect(bad({ ...profile(), availableTimeSeconds: -1 })).toBe(false);
-    expect(bad({ ...profile(), name: "홍길동" })).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "male", preferredCategories: ["surgery"] })).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "male", categoryFeedback: { surgery: 0.5 } })).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "male", categoryFeedback: { hair: 2 } })).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "male", availableTimeSeconds: -1 })).toBe(false);
+    expect(bad({ ...profile(), genderPreference: "male", name: "홍길동" })).toBe(false);
     expect(
       Actions.submitRecommendationFeedback.request.safeParse({
         category: "surgery",
@@ -390,7 +395,9 @@ describe("프로필 CRUD·삭제·격리·validation", () => {
     } as never;
     await expect(Actions.getProfile.handler(ctx, {})).rejects.toThrow(/FORBIDDEN/);
     await expect(
-      Actions.saveProfile.handler(ctx, { profile: profile() }),
+      Actions.saveProfile.handler(ctx, {
+        profile: { ...profile(), genderPreference: "male" as const },
+      }),
     ).rejects.toThrow(/FORBIDDEN/);
     await expect(Actions.deletePersonalization.handler(ctx, {})).rejects.toThrow(
       /FORBIDDEN/,
@@ -564,11 +571,12 @@ describe("Vision StylingContext", () => {
     } as never;
 
     await Actions.saveProfile.handler(ctx, {
-      profile: profile({
-        genderPreference: "female",
+      profile: {
+        ...profile({ genderPreference: "female" }),
+        genderPreference: "female" as const,
         excludedCategories: ["hair"],
-        makeupPreference: "none",
-      }),
+        makeupPreference: "none" as const,
+      },
     });
     const result = await Actions.analyzeStyleVision.handler(ctx, {
       consent: true,

@@ -204,6 +204,9 @@ const captureConditionsSchema = z
     earMean: z.number().finite().min(0).max(1),
     mouthOpen: z.number().finite().min(0).max(2),
     hasColorRoi: z.boolean(),
+    inputSource: z.enum(["camera", "photo"]).optional(),
+    landmarkStability: z.number().finite().min(0).max(1).optional(),
+    clipRatio: z.number().finite().min(0).max(1).optional(),
   })
   .strict();
 type CheckRow = typeof schema.checks.$inferSelect;
@@ -256,6 +259,11 @@ const stylingProfileSchema = z
     categoryFeedback: categoryFeedbackSchema.optional(),
   })
   .strict();
+/** 저장 입력: 성별 필수 남성/여성만. 구 custom/unspecified는 응답
+ * (읽기)에서만 유지되고 다음 체크 전 1회 재선택을 거친다. */
+const stylingProfileInputSchema = stylingProfileSchema.extend({
+  genderPreference: z.enum(["male", "female"]),
+});
 /** Vision 요청에 선택적으로 실리는 개인화 맥락. 프로필 필드를 포함할
  * 수 있으며, 알 수 없는 필드는 버린다 (불필요 개인정보 전달 방지). */
 const stylingContextSchema = z.object({
@@ -3257,7 +3265,7 @@ export const Actions = {
   saveProfile: defineAction({
     description:
       "개인화 스타일링 프로필을 저장한다. 선호와 제외가 겹치면 제외가 우선한다.",
-    request: z.object({ profile: stylingProfileSchema }).strict(),
+    request: z.object({ profile: stylingProfileInputSchema }).strict(),
     response: z.object({ profile: stylingProfileSchema }),
     async handler(ctx, args) {
       requireOwner(ctx);

@@ -466,7 +466,7 @@ export const CONFIG = {
   visualExponent: 0.45,
   visualCoverageMin: 0.6,
   conditionWeights: { puffiness: 0.36, skin: 0.32, fatigue: 0.32 } satisfies Record<CategoryKey, number>,
-  categoryLabels: { puffiness: "붓기", skin: "피부", fatigue: "피로" } satisfies Record<CategoryKey, string>,
+  categoryLabels: { puffiness: "볼·윤곽", skin: "피부", fatigue: "눈가" } satisfies Record<CategoryKey, string>,
   categoryCoverageMin: 0.6,
   effectiveCoverageMin: 0.3, // reliability 가중 커버리지 하한 (초기값)
   featureReliabilityMin: 0.15,

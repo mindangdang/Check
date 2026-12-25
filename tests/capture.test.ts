@@ -46,29 +46,29 @@ const cond = (over: Partial<CaptureConditions>): CaptureConditions => ({
 });
 
 describe("hard gate: 허용 범위 안은 차단하지 않는다", () => {
-  test("roll grid 0/±5/±10/±15/±20 허용, ±25 차단", () => {
-    for (const deg of [0, 5, -5, 10, -10, 15, -15, 20, -20]) {
+  test("roll 기울어짐 허용: ±35까지 허용, 40 차단 (보정 가능)", () => {
+    for (const deg of [0, 10, -20, 30, -35]) {
       expect(evaluateCaptureGate(cond({ rollDeg: deg })).captureAllowed).toBe(true);
     }
-    expect(evaluateCaptureGate(cond({ rollDeg: 25 })).captureAllowed).toBe(false);
+    expect(evaluateCaptureGate(cond({ rollDeg: 40 })).captureAllowed).toBe(false);
   });
-  test("yaw/pitch grid ±10/±15/±20 허용, ±25 차단", () => {
-    for (const deg of [10, -10, 15, -15, 20, -20]) {
+  test("yaw/pitch grid ±25 허용, ±30 차단", () => {
+    for (const deg of [10, -15, 20, -25]) {
       expect(evaluateCaptureGate(cond({ yawDeg: deg })).captureAllowed).toBe(true);
       expect(evaluateCaptureGate(cond({ pitchDeg: deg })).captureAllowed).toBe(true);
     }
-    expect(evaluateCaptureGate(cond({ yawDeg: 25 })).captureAllowed).toBe(false);
-    expect(evaluateCaptureGate(cond({ pitchDeg: -25 })).captureAllowed).toBe(false);
+    expect(evaluateCaptureGate(cond({ yawDeg: 30 })).captureAllowed).toBe(false);
+    expect(evaluateCaptureGate(cond({ pitchDeg: -30 })).captureAllowed).toBe(false);
   });
-  test("얼굴 너비 35/45/55/65/80% 허용, 30/85% 차단", () => {
-    for (const r of [0.35, 0.45, 0.55, 0.65, 0.8]) {
+  test("얼굴 너비 28~85% 허용, 25/90% 차단", () => {
+    for (const r of [0.28, 0.35, 0.55, 0.8, 0.85]) {
       expect(
         evaluateCaptureGate(cond({ faceWidthRatio: r, faceWidthPx: 420 }))
           .captureAllowed,
       ).toBe(true);
     }
-    expect(evaluateCaptureGate(cond({ faceWidthRatio: 0.3 })).captureAllowed).toBe(false);
-    expect(evaluateCaptureGate(cond({ faceWidthRatio: 0.85 })).captureAllowed).toBe(false);
+    expect(evaluateCaptureGate(cond({ faceWidthRatio: 0.25 })).captureAllowed).toBe(false);
+    expect(evaluateCaptureGate(cond({ faceWidthRatio: 0.9 })).captureAllowed).toBe(false);
   });
   test("일반 실내 조명·그림자·자연스러운 미소는 차단 사유가 아니다", () => {
     // 그림자 차이 20 (구 게이트 15 초과), 어두운 실내 L=32, 미소 mouthOpen 0.35
@@ -173,12 +173,12 @@ describe("가이드 상태 분류: 안내 하나만", () => {
     const ready = classifyGuideFrame(cond({ yawDeg: 15 }));
     expect(ready.state).toBe("ready");
     expect(ready.captureAllowed).toBe(true);
-    expect(classifyGuideFrame(cond({ faceWidthRatio: 0.3 })).message).toContain("가까이");
+    expect(classifyGuideFrame(cond({ faceWidthRatio: 0.2 })).message).toContain("가까이");
     expect(classifyGuideFrame(cond({ clipped: true })).message).toContain("얼굴 전체");
     expect(classifyGuideFrame(cond({ meanFaceL: 10 })).message).toContain("밝은 곳");
   });
   test("복수 문제 시 가장 중요한 안내 하나 (잘림 > 크기)", () => {
-    const f = classifyGuideFrame(cond({ clipped: true, faceWidthRatio: 0.3 }));
+    const f = classifyGuideFrame(cond({ clipped: true, faceWidthRatio: 0.2 }));
     expect(f.message).toContain("얼굴 전체");
   });
 });
@@ -187,7 +187,7 @@ describe("가이드 안정화: hysteresis + grace + 자동 촬영", () => {
   test("ready 진입 즉시, 순간 실패는 grace 동안 ready 유지", () => {
     const st = new GuideStabilizer();
     expect(st.push(base, 0).state).toBe("ready");
-    // 100ms 뒤 얼굴 소실 → grace(350ms) 안이라 ready 유지
+    // 100ms 뒤 얼굴 소실 → grace(250ms) 안이라 ready 유지
     expect(st.push(cond({ faceCount: 0 }), 100).state).toBe("ready");
     expect(st.push(cond({ faceCount: 0 }), 300).state).toBe("ready");
     // grace 초과 → searching
@@ -350,7 +350,7 @@ describe("개선 전후 촬영 허용률 (synthetic grid 비교)", () => {
     expect(newPass).toBe(total);
     // 구 게이트는 grid의 작은 부분만 허용 (개선 폭 기록)
     expect(oldPass / total).toBeLessThan(0.1);
-    expect(CAPTURE_CONFIG.allowed.rollDeg).toBe(20);
+    expect(CAPTURE_CONFIG.allowed.rollDeg).toBe(35);
   });
 });
 

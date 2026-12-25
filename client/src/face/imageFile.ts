@@ -82,9 +82,92 @@ export interface ImageInputInfo {
   normalizedWidth: number | null;
   normalizedHeight: number | null;
   inferenceOk: boolean | null;
+  /** EXIF 촬영일 (YYYY-MM-DD). 없으면 날짜 불명 — 오늘 기록 자동 반영 금지 */
+  capturedDateKey: string | null;
 }
 
-const MAX_EDGE = 900;
+/** JPEG EXIF DateTimeOriginal(0x9003)/DateTime(0x0132)에서 촬영일을
+ * 읽는다. 최소 파서: APP1 Exif → TIFF IFD0/ExifIFD만 순회한다.
+ * 실패하면 null (날짜 불명 취급). */
+export function parseExifDateKey(bytes: Uint8Array): string | null {
+  try {
+    if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+    let off = 2;
+    while (off + 4 <= bytes.length) {
+      if (bytes[off] !== 0xff) return null;
+      const marker = bytes[off + 1] ?? 0;
+      const len = ((bytes[off + 2] ?? 0) << 8) | (bytes[off + 3] ?? 0);
+      if (len < 2) return null;
+      if (marker === 0xe1 && off + 10 <= bytes.length) {
+        const sig = String.fromCharCode(...bytes.slice(off + 4, off + 10));
+        if (sig === "Exif\0\0") {
+          return parseTiffDate(bytes, off + 10);
+        }
+      }
+      if (marker === 0xda) break; // SOS 이후는 스캔 데이터
+      off += 2 + len;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseTiffDate(bytes: Uint8Array, tiff: number): string | null {
+  const le = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
+  const be = bytes[tiff] === 0x4d && bytes[tiff + 1] === 0x4d;
+  if (!le && !be) return null;
+  const u16 = (o: number) =>
+    le
+      ? (bytes[o] ?? 0) | ((bytes[o + 1] ?? 0) << 8)
+      : ((bytes[o] ?? 0) << 8) | (bytes[o + 1] ?? 0);
+  const u32 = (o: number) =>
+    le
+      ? ((bytes[o] ?? 0) |
+          ((bytes[o + 1] ?? 0) << 8) |
+          ((bytes[o + 2] ?? 0) << 16) |
+          ((bytes[o + 3] ?? 0) << 24)) >>>
+        0
+      : (((bytes[o] ?? 0) << 24) |
+          ((bytes[o + 1] ?? 0) << 16) |
+          ((bytes[o + 2] ?? 0) << 8) |
+          (bytes[o + 3] ?? 0)) >>>
+        0;
+  const readAscii = (entry: number, count: number): string => {
+    const valueOff = count <= 4 ? entry + 8 : tiff + u32(entry + 8);
+    let out = "";
+    for (let i = 0; i < count && valueOff + i < bytes.length; i++) {
+      const ch = bytes[valueOff + i] ?? 0;
+      if (ch === 0) break;
+      out += String.fromCharCode(ch);
+    }
+    return out;
+  };
+  const scanIfd = (ifdOff: number, depth: number): string | null => {
+    if (depth > 2 || tiff + ifdOff + 2 > bytes.length) return null;
+    const count = u16(tiff + ifdOff);
+    let exifIfd: number | null = null;
+    for (let i = 0; i < count; i++) {
+      const entry = tiff + ifdOff + 2 + i * 12;
+      if (entry + 12 > bytes.length) break;
+      const tag = u16(entry);
+      const type = u16(entry + 2);
+      const num = u32(entry + 4);
+      if ((tag === 0x9003 || tag === 0x0132) && type === 2) {
+        const text = readAscii(entry, num);
+        const m = /^(\d{4}):(\d{2}):(\d{2})/.exec(text);
+        if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+      }
+      if (tag === 0x8769) exifIfd = u32(entry + 8);
+    }
+    return exifIfd != null ? scanIfd(exifIfd, depth + 1) : null;
+  };
+  return scanIfd(u32(tiff + 4), 0);
+}
+
+// 사진은 작은 얼굴 확대·재검출 여지를 위해 긴 변 1600px까지 유지하고
+// 그 이상은 다운샘플링한다 (카메라 캡처는 별도로 900px).
+const MAX_EDGE = 1600;
 /** 디코딩 전 파일 크기 상한. 고해상도 원본을 무제한 디코딩하면
  * 모바일 브라우저 메모리를 소진하므로, 상한 초과는 디코딩하지 않는다. */
 export const MAX_IMAGE_FILE_BYTES = 32 * 1024 * 1024;
@@ -105,6 +188,7 @@ export function loadImageFileWithInfo(
       normalizedWidth: null,
       normalizedHeight: null,
       inferenceOk: null,
+      capturedDateKey: null,
     };
     let timer: ReturnType<typeof setTimeout> | null = null;
     const ok = (canvas: HTMLCanvasElement) => {
@@ -179,10 +263,12 @@ export function loadImageFileWithInfo(
     }
     // 형식 판별은 decode를 막지 않는다(실패 시 안내 문구 구분용)
     file
-      .slice(0, 16)
+      .slice(0, 256 * 1024)
       .arrayBuffer()
       .then((buf) => {
-        info.format = sniffImageFormat(new Uint8Array(buf));
+        const bytes = new Uint8Array(buf);
+        info.format = sniffImageFormat(bytes);
+        info.capturedDateKey = parseExifDateKey(bytes);
       })
       .catch(() => undefined)
       .finally(() => {
@@ -201,5 +287,5 @@ export function decodeFailureMessage(format: ImageFormat): string {
   if (format === "heic" || format === "heif") {
     return "이 HEIC 사진은 이 브라우저에서 열 수 없어요. 사진 앱에서 JPG로 내보내거나, 카메라 앱 촬영·다른 사진으로 시도해주세요.";
   }
-  return "이 사진은 브라우저에서 열 수 없어요. JPG·PNG 사진으로 시도해주세요.";
+  return "이 사진은 브라우저에서 열 수 없어요. JPG·PNG·WebP 사진으로 시도해주세요.";
 }
