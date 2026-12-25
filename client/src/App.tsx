@@ -256,7 +256,7 @@ function statusLabel(r: DisplayResult): string {
     r.scoreKind === "enhanced"
       ? "느좋력 · 헤어·스타일·분위기 포함"
       : r.scoreKind === "legacy"
-        ? `구 알고리즘 기록 (${r.algorithmVersion})`
+        ? "이전 방식으로 계산된 기록"
         : "기본 분석 점수 · 얼굴 조화·피부 표현만";
   return (
     kind +
@@ -517,6 +517,9 @@ export function App() {
     return next;
   }, []);
   const [satisfaction, setSatisfaction] = useState<string | null>(null);
+  // 공유 미리보기: 얼굴 사진 포함 여부를 사용자가 고른 뒤에만 공유한다
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareIncludePhoto, setShareIncludePhoto] = useState(false);
   // 선택적 스타일 맥락 (필수 아님)
   const [occasion, setOccasion] = useState<string | null>(null);
   const [makeupState, setMakeupState] = useState<boolean | null>(null);
@@ -686,6 +689,8 @@ export function App() {
       if (!visionConfigured) return;
       const payload = visionPayloadRef.current;
       if (!payload) return;
+      // 발사 직전 동의 재확인: 분석 중 철회했으면 전송하지 않는다
+      if (!visionConsentRef.current) return;
       const { measurementId } = payload;
       const job = dispatchVisionJob({ type: "vision_dispatched", measurementId });
       if (job.phase !== "VISION_RUNNING" || job.measurementId !== measurementId) {
@@ -824,7 +829,11 @@ export function App() {
     if (!visionConfigured) return;
     const payload = visionPayloadRef.current;
     if (!payload) return;
-    dispatchVisionJob({ type: "vision_retry", measurementId: payload.measurementId });
+    dispatchVisionJob({
+      type: "vision_retry",
+      measurementId: payload.measurementId,
+      manual: true,
+    });
     void dispatchVision(1);
   }, [dispatchVision, dispatchVisionJob, visionConfigured]);
 
@@ -879,6 +888,8 @@ export function App() {
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const consentAtCapture = visionConfigured && visionConsentRef.current;
+      visionPayloadRef.current = null; // 이전 촬영 payload 잔류 방지
+      const contextAtCapture = { ...contextRef.current };
       dispatchVisionJob({ type: "local_started", measurementId });
       const imgUrl = canvas.toDataURL("image/jpeg", 0.85);
       setScanning(true);
@@ -942,7 +953,7 @@ export function App() {
       });
       setSatisfaction(null);
       requestAnimationFrame(() =>
-        resultRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }),
+        resultRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
       );
       try {
         const t0 = performance.now();
@@ -1006,10 +1017,11 @@ export function App() {
                 },
                 styleColors,
                 {
-                  occasion: contextRef.current.occasion,
-                  makeup: contextRef.current.makeupState,
-                  desiredStyle: contextRef.current.desiredStyle,
-                  referenceAvailable: contextRef.current.referenceUrl != null,
+                  occasion: contextAtCapture.occasion,
+                  makeup: contextAtCapture.makeupState,
+                  desiredStyle: contextAtCapture.desiredStyle,
+                  referenceAvailable: contextAtCapture.referenceUrl != null,
+                  profile: profileRef.current,
                 },
               );
         const styleRoiUrl =
@@ -1193,14 +1205,19 @@ export function App() {
     if (!session?.pendingSave || retryingSaveRef.current) return;
     retryingSaveRef.current = true;
     try {
+      const targetId = session.measurementId;
       const canonical = await saveMutation.mutateAsync(session.pendingSave);
-      setSession({
-        ...session,
-        result: fromRecord(canonical.check),
-        saved: !canonical.keptExisting,
-        saveError: null,
-        pendingSave: null,
-      });
+      setSession((prev) =>
+        prev && prev.measurementId === targetId
+          ? {
+              ...prev,
+              result: fromRecord(canonical.check),
+              saved: !canonical.keptExisting,
+              saveError: null,
+              pendingSave: null,
+            }
+          : prev,
+      );
       toast("기록을 저장했어요");
     } catch (e) {
       toast(describeSaveFailure(e instanceof Error ? e.message : ""));
@@ -1807,7 +1824,10 @@ export function App() {
   const baselineDone = qualityDays >= CONFIG.baseline.requiredDays;
 
   const facts = useMemo(() => {
-    const asc = checks.slice().reverse();
+    const asc = checks
+      .filter((c) => c.qualityOk && !c.corrupt)
+      .slice()
+      .reverse();
     if (asc.length < 3) return null;
     const first = asc[0];
     const last = asc[asc.length - 1];
@@ -1829,16 +1849,15 @@ export function App() {
       const pct = (widthNow / widthBase - 1) * 100;
       big =
         Math.abs(pct) < 2
-          ? `볼 너비 비율이 장기 기준선 대비 ${pct.toFixed(1)}%. 커진 거 아님, 각도·붓기 탓임.`
-          : `볼 너비 비율이 장기 기준선보다 ${pct > 0 ? "+" : ""}${pct.toFixed(1)}%예요. ` +
-            (pct > 0 ? "붓기 관리부터 해보세요." : "오히려 갸름해지는 중임.");
+          ? "볼 너비 비율은 처음 기록들과 비슷하게 측정됐어요. 촬영 각도·거리·조명에 따라 달라질 수 있어요."
+          : `오늘 사진에서는 볼 너비가 처음 기록들보다 ${pct > 0 ? "넓게" : "좁게"} 측정됐어요. 같은 각도로 다시 찍으면 비교가 정확해요.`;
     }
     if (isNum(eyeBase) && isNum(eyeNow)) {
       const diff = eyeNow - eyeBase;
       old =
         diff <= 1.5
-          ? "눈밑 명도 차이가 장기 기준선과 비슷해요. 늙은 게 아니라 그날그날 컨디션 차이임."
-          : `눈밑 명도 차이가 장기 기준선보다 ${diff.toFixed(1)} 커졌어요. 피로 신호가 쌓이는 중이라 오늘은 일찍 자는 게 답.`;
+          ? "눈밑 명도 차이는 처음 기록들과 비슷하게 측정됐어요."
+          : "눈밑 명도 차이가 처음 기록들보다 크게 측정됐어요. 조명·각도 영향일 수 있어요.";
     }
     return { big, old };
   }, [checks]);
@@ -1887,7 +1906,7 @@ export function App() {
         );
       }
     }
-    return `구 알고리즘 기록 (${r.algorithmVersion})`;
+    return "이전 방식으로 계산된 기록";
   };
 
   const makeShareCard = (r: DisplayResult, imgUrl: string | null): Promise<Blob | null> =>
@@ -1979,17 +1998,29 @@ export function App() {
   };
   const shareResultInner = async () => {
     if (!display || display.status === "retake" || display.score == null) return;
-    const blob = await makeShareCard(display, displayImg);
-    if (!blob) return;
+    const blob = await makeShareCard(
+      display,
+      shareIncludePhoto ? displayImg : null,
+    );
+    if (!blob) {
+      toast("공유 이미지를 만들지 못했어요. 다시 시도해주세요");
+      return;
+    }
     const file = new File([blob], "oemo-check.png", { type: "image/png" });
     if (navigator.canShare?.({ files: [file] })) {
-      await navigator
-        .share({
+      try {
+        await navigator.share({
           files: [file],
           title: `오늘 느좋력 ${display.score}점`,
           text: verdictFor(display.score),
-        })
-        .catch(() => {});
+        });
+      } catch (e) {
+        // 사용자 취소(AbortError)만 조용히, 그 외 실패는 저장으로 폴백
+        if (!(e instanceof DOMException && e.name === "AbortError")) {
+          downloadBlob(blob);
+          toast("공유에 실패해 이미지로 저장했어요");
+        }
+      }
     } else {
       downloadBlob(blob);
       toast("공유가 안 되는 환경이라 이미지로 저장했어요");
@@ -1997,7 +2028,10 @@ export function App() {
   };
   const downloadResult = async () => {
     if (!display || display.status === "retake") return;
-    const blob = await makeShareCard(display, displayImg);
+    const blob = await makeShareCard(
+      display,
+      shareIncludePhoto ? displayImg : null,
+    );
     if (blob) {
       downloadBlob(blob);
       toast("결과 카드를 저장했어요");
@@ -2151,11 +2185,22 @@ export function App() {
     value: string,
   ) => {
     const list = profileDraft[key];
-    updateDraft({
-      [key]: list.includes(value)
-        ? list.filter((v) => v !== value)
-        : [...list, value],
-    } as Partial<StylingProfile>);
+    const next = list.includes(value)
+      ? list.filter((v) => v !== value)
+      : [...list, value];
+    const patch: Record<string, string[]> = { [key]: next };
+    // 선호와 제외에 같은 영역이 동시에 켜지지 않게 반대쪽을 해제한다
+    if (!list.includes(value)) {
+      if (key === "preferredCategories")
+        patch.excludedCategories = profileDraft.excludedCategories.filter(
+          (v) => v !== value,
+        );
+      if (key === "excludedCategories")
+        patch.preferredCategories = profileDraft.preferredCategories.filter(
+          (v) => v !== value,
+        );
+    }
+    updateDraft(patch as Partial<StylingProfile>);
   };
   const handleAiToggle = (next: boolean) => {
     if (!visionConfigured) {
@@ -2210,8 +2255,10 @@ export function App() {
         기본 분석은 이 기기 안에서만 실행되고 원본 사진은 저장되지 않아요.
         AI 맞춤을 켜면 촬영 직후 얼굴·스타일 영역 이미지가 분석 목적으로
         전송되어, 기본 결과를 보는 동안 백그라운드로 헤어·메이크업·전체
-        분위기를 분석해요. 전송된 이미지는 저장되지 않고, 끄면 즉시
-        철회되어 다음 촬영부터 전송되지 않아요. 켜지 않아도 기본
+        분위기를 분석해요. 원본 사진은 우리 서버에 저장하지 않아요.
+        분석 제공자의 처리·보존 정책은 개인정보처리방침에서 확인할 수
+        있어요. 끄면 즉시 철회되어 다음 촬영부터 전송되지 않아요.
+        켜지 않아도 기본
         외모체크는 그대로 쓸 수 있어요.
       </p>
     </details>
@@ -2344,7 +2391,7 @@ export function App() {
             {!viewingRecord &&
             vision.phase === "VISION_READY" &&
             display.localScore != null
-              ? ` 기본 ${display.localScore}점에서 AI 맞춤 항목이 더해졌어요.`
+              ? ` 점수 기준이 바뀌었어요. 얼굴·피부만 본 기본 ${display.localScore}점에서 헤어·색감·분위기까지 본 점수예요. 낮아졌다면 보는 항목이 늘어난 영향일 수 있어요.`
               : ""}
           </p>
           {!viewingRecord && vision.phase === "VISION_PARTIAL" && (
@@ -2637,7 +2684,7 @@ export function App() {
             <button
               className="btn btn-ghost btn-small"
               type="button"
-              onClick={() => void shareResult()}
+              onClick={() => setShareOpen(true)}
             >
               공유
             </button>
@@ -2666,6 +2713,46 @@ export function App() {
           >
             결과 문구 복사
           </button>
+          {shareOpen && (
+            <div className="share-sheet" role="dialog" aria-label="공유 미리보기">
+              <b>이렇게 공유돼요</b>
+              <p className="evidence">
+                오늘 느좋력 {display.score}점 · {verdictFor(display.score ?? 0)}
+                {shareIncludePhoto && displayImg
+                  ? " · 얼굴 사진 포함"
+                  : " · 사진 없이 점수만"}
+              </p>
+              {displayImg && (
+                <label className="eval-consent">
+                  <input
+                    type="checkbox"
+                    checked={shareIncludePhoto}
+                    onChange={(e) => setShareIncludePhoto(e.target.checked)}
+                  />
+                  얼굴 사진도 포함하기
+                </label>
+              )}
+              <div className="row">
+                <button
+                  className="btn btn-primary btn-small"
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    void shareResult();
+                  }}
+                >
+                  공유하기
+                </button>
+                <button
+                  className="link-btn"
+                  type="button"
+                  onClick={() => setShareOpen(false)}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
+          )}
         </>
       )}
     </section>
@@ -3056,6 +3143,8 @@ export function App() {
         </div>
       )}
 
+      {!viewingRecord && resultSection}
+
       {onboardingSection}
       {!showOnboarding && !profile && !profileQuery.isError && (
         <p className="profile-prompt">
@@ -3070,7 +3159,9 @@ export function App() {
         </p>
       )}
 
-      {/* 선택 맥락 칩: 필수 아님, 촬영을 지연시키지 않음 */}
+      {/* 선택 맥락 칩: 필수 아님, 기본 접어 홈 과부하를 줄인다 */}
+      <details className="fold context-fold">
+        <summary>오늘 상황 알려주기 (선택)</summary>
       <div className="context-chips">
         <p className="context-label" id="occasionLabel">
           오늘 어디 가요? <span>(선택)</span>
@@ -3179,6 +3270,7 @@ export function App() {
           />
         </details>
       </div>
+      </details>
 
       <div className="ai-box">
         {aiToggle}
@@ -3206,8 +3298,6 @@ export function App() {
           점이에요.
         </p>
       )}
-
-      {!viewingRecord && resultSection}
 
       <footer className="home-footer">{legalLinks}</footer>
     </div>
@@ -3239,7 +3329,7 @@ export function App() {
             ))}
           </div>
         </div>
-        {trend && trend.n30 >= 3 ? (
+        {checks.length === 0 ? null : trend && trend.n30 >= 3 ? (
           <p className="evidence">
             최근 7일 평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점
             ({trend.n7}일) · 최근 30일 평균{" "}
@@ -3252,9 +3342,10 @@ export function App() {
         ) : (
           <p className="evidence">기록이 3일분 쌓이면 추세를 보여드려요.</p>
         )}
+        {checks.length > 0 && (
         <div className="baseline-progress">
           <div className="cause-head">
-            <span className="cause-name">개인 기준선</span>
+            <span className="cause-name">평소 기록 모으기</span>
             <span className="cause-pct">
               {Math.min(qualityDays, CONFIG.baseline.requiredDays)} /{" "}
               {CONFIG.baseline.requiredDays}일
@@ -3270,11 +3361,12 @@ export function App() {
           </div>
           <p className="evidence">
             {baselineDone
-              ? "기준선이 완성됐어요. 평소 대비 컨디션을 비교할 수 있어요."
-              : "서로 다른 5일의 유효한 기록부터 평소 대비 비교가 가능해요. 느좋력 점수는 기준선과 무관해요."}
+              ? "평소 기록이 모였어요. 평소와 비교할 수 있어요."
+              : "서로 다른 5일의 기록부터 평소와 비교할 수 있어요. 느좋력 점수는 이와 무관해요."}
           </p>
         </div>
 
+        )}
         {data.isPending ? (
           <div className="empty">저장된 기록을 불러오는 중이에요…</div>
         ) : checks.length === 0 ? (
@@ -3455,7 +3547,7 @@ export function App() {
       </section>
 
       <section className="section" aria-labelledby="aiTitle">
-        <h2 id="aiTitle">AI 맞춤 스타일링</h2>
+        <h2 id="aiTitle" className="sr-only">AI 맞춤 스타일링 설정</h2>
         {aiToggle}
         {aiDetails}
       </section>
@@ -3503,8 +3595,8 @@ export function App() {
           최근 check한 사진 2장 중 인상이 더 좋은 쪽을 고르면 개인 선호도를
           학습하는 데 써요. 사진은 저장·전송되지 않고, 동의하면 파생
           측정값과 선택만 저장돼요.
-          {prefModel.data
-            ? ` 현재 ${prefModel.data.pairCount}쌍 수집됨 · ${prefModel.data.reason}`
+          {prefModel.data && prefModel.data.pairCount > 0
+            ? ` 지금까지 ${prefModel.data.pairCount}번 골라주셨어요.`
             : ""}
         </p>
         {prefPhotos.length >= 2 ? (
@@ -3657,7 +3749,7 @@ export function App() {
               resetMutation.mutate();
             }}
           >
-            정말 모든 기록과 기준선을 지울까요? 다시 누르면 초기화돼요
+            정말 모든 기록을 지울까요? 다시 누르면 초기화돼요
           </button>
         ) : (
           <button
@@ -3665,7 +3757,7 @@ export function App() {
             className="link-btn"
             onClick={() => setConfirmReset(true)}
           >
-            기록과 기준선 초기화
+            기록 초기화
           </button>
         )}
       </section>
@@ -3710,7 +3802,7 @@ export function App() {
             </li>
             <li>
               <b>AI 맞춤 분석</b> — 동의한 경우에만 얼굴·스타일 영역
-              이미지가 분석 목적으로 전송되며 저장되지 않아요. 토글을 끄면
+              이미지가 분석 목적으로 전송돼요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
               즉시 철회돼요.
             </li>
             <li>
@@ -3733,14 +3825,6 @@ export function App() {
             표시돼요. 검증용 사진 모음이 아직 없어 결과는 실험 단계이며,
             측정 품질 수치는 정확도 확률이 아니에요.
           </p>
-          {session?.ablation && (
-            <p>
-              모델 비교 (이번 측정):{" "}
-              {Object.entries(session.ablation)
-                .map(([k, v]) => `${k}: ${v ?? "미적용"}`)
-                .join(" · ")}
-            </p>
-          )}
         </details>
       </section>
 
