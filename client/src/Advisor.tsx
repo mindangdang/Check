@@ -210,10 +210,8 @@ export function AdvisorPanel({
   localAdvice,
   vision,
   consent: preConsent,
-  onOptInVision,
   onRetryVision,
   onCancelVision,
-  onRecapture,
   stylingOnly,
   onFeedback,
   visionConfigured = true,
@@ -221,10 +219,8 @@ export function AdvisorPanel({
   localAdvice: AppearanceAdvice;
   vision: VisionState;
   consent: boolean;
-  onOptInVision: () => void;
   onRetryVision: () => void;
   onCancelVision: () => void;
-  onRecapture: () => void;
   stylingOnly: boolean;
   onFeedback?: (
     category: string,
@@ -233,8 +229,6 @@ export function AdvisorPanel({
   /** 서버에 AI 맞춤 분석이 설정됐는지. false면 동의/재시도를 노출하지 않는다. */
   visionConfigured?: boolean;
 }) {
-  const [consent, setConsent] = useState(false);
-  const [optingIn, setOptingIn] = useState(false);
   const advice = vision.advice ?? localAdvice;
   const recommendations = ((advice.recommendations ??
     []) as PersonalizedRecommendation[]).map((r) => ({
@@ -258,9 +252,9 @@ export function AdvisorPanel({
     vision.phase === "VISION_PENDING" || vision.phase === "VISION_RUNNING";
 
   return (
-    <div className="advisor">
+    <div className="advisor glass-card">
       <h3 className="advisor-title">
-        오늘 바로 바꿔볼 TOP 3
+        바로 바꿔볼 부분 TOP 3
         <span className="advice-source">
           {vision.advice ? "AI 맞춤 반영" : "기본 분석 기준"}
         </span>
@@ -419,47 +413,6 @@ export function AdvisorPanel({
         </p>
       )}
 
-      {vision.phase === "VISION_SKIPPED" && !vision.advice && !visionConfigured && (
-        <div className="vision-consent">
-          <b>AI 맞춤 스타일링</b>
-          <p>지금은 AI 맞춤 분석을 준비 중이에요. 기본 분석과 위 추천은 그대로 쓸 수 있어요.</p>
-        </div>
-      )}
-      {vision.phase === "VISION_SKIPPED" && !vision.advice && visionConfigured && (
-        <div className="vision-consent">
-          <b>AI 맞춤 스타일링까지 받아보기</b>
-          <p>
-            지금 동의하면 이 사진으로 헤어·메이크업·전체 분위기까지 분석해
-            나에게 맞는 추천으로 바꿔드려요. 전송된 이미지는 저장되지
-            않아요.
-          </p>
-          <label className="eval-consent">
-            <input
-              type="checkbox"
-              checked={consent}
-              onChange={(e) => setConsent(e.target.checked)}
-            />
-            <span>
-              얼굴·스타일 영역 이미지를 AI 맞춤 분석 목적으로 전송하는 데
-              동의해요. 전송된 이미지는 저장되지 않아요.
-            </span>
-          </label>
-          <div className="row">
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              disabled={!consent || optingIn}
-              onClick={() => {
-                if (optingIn) return;
-                setOptingIn(true);
-                onOptInVision();
-              }}
-            >
-              {optingIn ? "분석 시작 중…" : "동의하고 분석 시작"}
-            </button>
-          </div>
-        </div>
-      )}
       {preConsent && vision.phase === "VISION_READY" && (
         <div className="row">
           <button className="link-btn" type="button" onClick={onCancelVision}>
@@ -468,18 +421,6 @@ export function AdvisorPanel({
         </div>
       )}
 
-      <div className="row">
-        <button
-          className="btn btn-primary btn-small"
-          type="button"
-          onClick={onRecapture}
-        >
-          고치고 다시 체크
-        </button>
-        <span className="status">
-          추천을 적용한 뒤 다시 찍으면 전후를 비교해드려요.
-        </span>
-      </div>
     </div>
   );
 }
