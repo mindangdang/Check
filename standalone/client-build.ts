@@ -57,6 +57,7 @@ export async function buildClient(clientOut: string): Promise<string[]> {
     throw new Error("client build failed");
   }
   const entry = clientBuild.outputs.find((o) => o.kind === "entry-point");
+  const rel = (p: string) => p.replace(`${clientOut}/`, "");
   // 번들 내 모델 자산 URL이 실제 배포 파일과 일치하는지 검증한다.
   // Bun 버전에 따라 file import URL이 "/<파일명>"으로 생성돼 SPA
   // fallback HTML을 받는 사고가 있었다 (2026-12-25). 런타임
@@ -64,14 +65,26 @@ export async function buildClient(clientOut: string): Promise<string[]> {
   // 빌드를 실패시켜 CI/Vercel 빌드에서 잡는다.
   if (entry) {
     const bundle = readFileSync(entry.path, "utf8");
+    // 인용부호 종류·해시 문자셋은 Bun 버전/최소화 결과에 따라 달라질
+    // 수 있다 (Vercel bun 1.3.14에서 URL 미검출로 빌드 실패, 로컬
+    // 1.3.10/1.3.14/1.4.4에서는 재현 안 됨). 넓게 잡고, 그래도
+    // 없으면 outputs 자산 목록으로 검증한다.
     const assetUrls = bundle.match(
-      /"\/?(?:assets\/)?face_mesh[^"]*-[a-z0-9]+\.(?:wasm|data|binarypb)"/g,
+      /["'`]\.?\/?(?:assets\/)?face_mesh[^"'`]*-[A-Za-z0-9_-]+\.(?:wasm|data|binarypb)["'`]/g,
     ) ?? [];
-    if (assetUrls.length === 0) {
-      throw new Error("model asset URLs not found in client bundle");
+    const outputAssets = clientBuild.outputs
+      .map((o) => rel(o.path))
+      .filter((p) => /(?:^|\/)face_mesh[^/]*\.(?:wasm|data|binarypb)$/.test(p));
+    if (assetUrls.length === 0 && outputAssets.length === 0) {
+      throw new Error(
+        `model asset URLs not found in client bundle (outputs=${clientBuild.outputs.map((o) => rel(o.path)).join(",")}, faceMeshOccurrences=${bundle.split("face_mesh").length - 1})`,
+      );
     }
-    for (const quoted of assetUrls) {
-      const url = normalizeBundledAssetUrl(quoted.slice(1, -1));
+    const urlsToPlace = assetUrls.length > 0
+      ? assetUrls.map((quoted) => quoted.slice(1, -1))
+      : outputAssets.map((p) => `/${p.split("/").pop()}`);
+    for (const rawUrl of urlsToPlace) {
+      const url = normalizeBundledAssetUrl(rawUrl);
       const target = join(clientOut, url.replace(/^\//, ""));
       if (!existsSync(target)) {
         // Bun 버전에 따라 자산 파일이 루트/와 assets/ 중 한쪽에
@@ -89,7 +102,6 @@ export async function buildClient(clientOut: string): Promise<string[]> {
   }
   const css = clientBuild.outputs.find((o) => o.path.endsWith(".css"));
   if (!entry) throw new Error("client entry output missing");
-  const rel = (p: string) => p.replace(`${clientOut}/`, "");
   writeFileSync(
     join(clientOut, "index.html"),
     `<!doctype html>
