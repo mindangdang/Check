@@ -99,6 +99,44 @@ export async function buildClient(clientOut: string): Promise<string[]> {
         copyFileSync(found, target);
       }
     }
+    // 배포 환경(Vercel)에서 Bun file-loader 산출물이 static 출력에
+    // 포함되지 않아 wasm 요청이 SPA fallback HTML을 받는 사고가
+    // 있었다 (2026-12-26). 번들이 참조하는 해시 파일명 그대로
+    // node_modules 원본에서 명시 복사해 배치를 고정하고, 크기·
+    // wasm magic을 검증한다.
+    const sourceByPrefix: Record<string, string> = {
+      face_mesh_solution_packed_assets: "face_mesh_solution_packed_assets.data",
+      face_mesh_solution_simd_wasm_bin: "face_mesh_solution_simd_wasm_bin.wasm",
+      face_mesh_solution_wasm_bin: "face_mesh_solution_wasm_bin.wasm",
+      face_mesh: "face_mesh.binarypb",
+    };
+    const placed = new Set<string>();
+    for (const rawUrl of urlsToPlace) {
+      const url = normalizeBundledAssetUrl(rawUrl);
+      const base = url.split("/").pop() ?? "";
+      if (placed.has(base)) continue;
+      placed.add(base);
+      const prefix = Object.keys(sourceByPrefix)
+        .sort((a, b) => b.length - a.length)
+        .find((p) => base.startsWith(`${p}-`));
+      if (!prefix) throw new Error(`unknown model asset ${base}`);
+      const source = join(
+        repoRoot, "node_modules", "@mediapipe", "face_mesh", sourceByPrefix[prefix]!,
+      );
+      if (!existsSync(source)) throw new Error(`model asset source missing: ${source}`);
+      mkdirSync(join(clientOut, "assets"), { recursive: true });
+      copyFileSync(source, join(clientOut, "assets", base));
+      copyFileSync(source, join(clientOut, base));
+      const bytes = readFileSync(join(clientOut, "assets", base));
+      if (bytes.length === 0) throw new Error(`model asset empty: ${base}`);
+      if (base.endsWith(".wasm") && bytes.subarray(0, 4).toString("hex") !== "0061736d") {
+        throw new Error(`model asset wasm magic mismatch: ${base}`);
+      }
+      console.log(JSON.stringify({ event: "model_asset_placed", file: base, bytes: bytes.length }));
+    }
+    if (placed.size < 4) {
+      throw new Error(`model assets incomplete: placed=${[...placed].join(",")}`);
+    }
   }
   const css = clientBuild.outputs.find((o) => o.path.endsWith(".css"));
   if (!entry) throw new Error("client entry output missing");
