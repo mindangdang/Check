@@ -101,6 +101,7 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       "--hr-paper:#f7f7f7",
       "--hr-gray:#eeeeee",
       "--hr-gray-2:#e3e3e3",
+      "blur(16px) saturate(1.5)",
       "border-radius:26px",
       "padding:14px 20px 22px",
       "gap:16px",
@@ -127,17 +128,12 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).toContain(
       ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}",
     );
-    // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회
-    // 실기기 재발(2026-12-27): display:contents 제거만으론 부족.
-    // 스크롤 흐름 카드의 backdrop-filter 자체를 제거하고 불투명 배경 사용.
-    // 유리 효과는 고정 크롬(탭바 blur(18px) saturate(1.4))만 허용.
-    expect(css).not.toContain("blur(16px)");
-    expect(css).not.toContain("blur(10px)");
-    expect(css).toContain("--hr-glass:#ffffff");
+    // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회.
+    // 유리 효과(backdrop-filter+반투명 배경)는 Owner 지시로 복원 유지.
+    expect(css).toContain("--hr-glass:rgba(255,255,255,.62)");
     expect(css).toContain(
-      ".hr-num-card{background:var(--hr-glass);border:1px solid var(--hr-glass-line)",
+      ".hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5)",
     );
-    expect(css).toContain("blur(18px) saturate(1.4)");
     // 박스 1 상세 가시성 계약
     expect(css).toContain(
       ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
