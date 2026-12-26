@@ -95,7 +95,7 @@ describe("셀카 예상", () => {
       join(import.meta.dir, "../client/src/App.tsx"),
       "utf8",
     );
-    expect(app).toContain("selfie-forecast");
+    expect(app).toContain("forecastHeadline={forecastFor(display)?.headline ?? null}");
     expect(app).toContain("forecastFor(todayDisplay)");
     expect(app).toContain("forecast.headline");
   });

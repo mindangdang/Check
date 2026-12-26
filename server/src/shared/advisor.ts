@@ -952,21 +952,21 @@ export function buildLocalAdvice(
   const observations: AdviceObservation[] = [];
   const candidates: Candidate[] = [];
   const limitations: string[] = [
-    "로컬 분석은 정량 측정값과 색상 샘플만 사용해요. 메이크업·헤어스타일의 세부 맥락은 사진만으로 확정하지 않아요.",
-    "추천 근거 표시는 정확도 확률이 아니에요.",
+    "측정값·색상 샘플 기준이라 세부 맥락은 확정하지 않아요.",
+    "근거 표시는 정확도 확률이 아니에요.",
   ];
   if (!hasBaseline) {
     limitations.push(
-      `개인 기준선이 ${baselineDays}일분이라 평소 대비 차이는 아직 제한적으로만 설명할 수 있어요.`,
+      `기준선 ${baselineDays}일분이라 평소 대비 설명은 제한적이에요.`,
     );
   }
   if (lightingQuality < 0.55) {
     limitations.push(
-      "촬영 조명이 고르지 않아 명암·색상 차이가 실제 얼굴 변화가 아니라 조명 영향일 수 있어요.",
+      "조명이 고르지 않아 색상 차이는 조명 영향일 수 있어요.",
     );
   }
   if (!outfitVisible) {
-    limitations.push("착장이 프레임에 충분히 보이지 않아 옷 색상은 분석하지 않았어요.");
+    limitations.push("착장이 안 보여 옷 색상은 분석하지 않았어요.");
   }
 
   const makeupKnown = user.makeup;

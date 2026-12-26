@@ -111,7 +111,7 @@ describe("점수별 한 문장 평가", () => {
   });
 
   test("결과·공유·복사가 같은 verdictOf를 쓴다 (소스 계약)", () => {
-    expect(appSource).toContain('className="verdict">{verdictOf(display)}');
+    expect(appSource).toContain('className="verdict hr-verdict-big">{verdictOf(display)}');
     // 공유 카드는 shareCard.ts로 만들되 verdict는 같은 verdictOf를 쓴다
     expect(appSource).toContain("verdict: verdictOf(display)");
     expect(appSource).toContain("shareShareCard(input");

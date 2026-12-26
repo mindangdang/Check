@@ -2790,3 +2790,45 @@ body{
   .hr-cta,.hr-recheck,.hr-bar i{transition:none}
   .hr-cta:active,.hr-recheck:active{transform:none}
 }
+
+.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
+.hr-today-summary{margin:6px 0 0;font-size:14px;color:var(--hr-ink-2);line-height:1.55}
+
+/* 팩폭 중심문장: .hr-score .verdict(17px)보다 우선 */
+.hr-score .verdict.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
+/* 최초 목업 번호 카드 (점수 상세보기/남이 보는 내 얼굴/숨은 느좋력) */
+.hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
+.hr-score .hr-num-card{margin-top:14px;background:var(--hr-btn-bg);box-shadow:none}
+.hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
+.hr-num-head::-webkit-details-marker{display:none}
+.hr-num{flex:none;width:40px;height:40px;border-radius:50%;background:var(--hr-gray);color:var(--hr-ink-2);display:grid;place-items:center;font-size:16px;font-weight:800}
+.hr-num-txt{flex:1;min-width:0;display:block}
+.hr-num-txt b{display:block;font-size:19px;font-weight:800;letter-spacing:-.025em;line-height:1.3}
+.hr-num-txt small{display:block;margin-top:3px;font-size:14px;color:var(--hr-ink-2);font-weight:500;line-height:1.45}
+.hr-num-chev{flex:none;color:var(--hr-ink-3);font-size:20px;line-height:1}
+.hr-num-body{padding:2px 0 16px;display:flex;flex-direction:column;gap:10px}
+.hr-num-card[open ] .hr-num-chev{transform:rotate(180deg)}
+/* 친구 대결 + 공유 (목업) */
+.hr-challenge{display:flex;flex-direction:column;gap:10px}
+.hr-challenge-row{display:flex;gap:10px}
+.hr-challenge-btn{flex:1.25;min-height:64px;border:0;border-radius:22px;background:var(--hr-ink);color:var(--hr-paper);font-size:17px;font-weight:800;letter-spacing:-.02em;cursor:pointer;box-shadow:0 14px 28px -14px rgba(0,0,0,.45)}
+.hr-share-btn{flex:1;min-height:64px;border-radius:22px;background:var(--hr-btn-bg);border:1px solid var(--hr-line);color:var(--hr-ink);font-size:16px;font-weight:800;letter-spacing:-.02em;cursor:pointer}
+.hr-challenge-foot{margin:2px 0 0;text-align:center;font-size:14.5px;font-weight:700;color:var(--hr-ink-2)}
+
+/* 남이 보는 내 얼굴 개선 시안 */
+.hr-persp{display:flex;flex-direction:column;gap:12px}
+.hr-persp-frame{position:relative;border-radius:20px;overflow:hidden;background:var(--hr-gray)}
+.hr-persp-frame img{width:100%;display:block}
+.hr-persp-frame canvas{position:absolute;inset:0;width:100%;height:100%}
+.hr-persp-tag{position:absolute;top:10px;padding:5px 10px;border-radius:99px;background:rgba(0,0,0,.55);color:#fff;font-size:12px;font-weight:700}
+.hr-persp-tag.left{left:10px}.hr-persp-tag.right{right:10px}
+.hr-persp-divider{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 8px rgba(0,0,0,.35);transform:translateX(-1px)}
+.hr-persp-range{width:100%;min-height:44px;accent-color:var(--hr-ink)}
+.hr-seg{display:flex;background:rgba(0,0,0,.06);border-radius:12px;padding:3px}
+.hr-seg button{flex:1;min-height:44px;border:0;border-radius:9px;background:none;font-size:13.5px;font-weight:700;color:var(--hr-ink-2);cursor:pointer}
+.hr-seg button[aria-pressed="true"]{background:#fff;color:var(--hr-ink);box-shadow:0 2px 8px rgba(0,0,0,.14)}
+.hr-persp-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.hr-mirror-toggle{min-height:44px;padding:0 16px;border-radius:99px;border:1px solid var(--hr-line);background:var(--hr-btn-bg);font-size:14px;font-weight:700;cursor:pointer}
+.hr-mirror-toggle[aria-pressed="true"]{background:var(--hr-ink);color:var(--hr-paper);border-color:var(--hr-ink)}
+.hr-diff-chips{display:flex;flex-wrap:wrap;gap:7px}
+.hr-diff-chips span{padding:7px 11px;border-radius:99px;background:var(--hr-gray);font-size:12.5px;font-weight:600;color:var(--hr-ink-2)}

@@ -93,11 +93,13 @@ function photoArgs(id: string, kind: "past" | "current", seed: number) {
 }
 
 describe("long-term contract", () => {
-  test("질문은 정확히 세 가지 지정 문구", () => {
+  test("질문은 정확히 다섯 가지 지정 문구", () => {
     expect(LONGTERM_QUESTIONS.map((q) => q.text)).toEqual([
       "나 요즘 왜 이렇게 늙어 보이지?",
       "나 요즘 왜 이렇게 머리가 커보이지?",
       "나 요즘 왜 이렇게 못생겼지?",
+      "내 추구미랑 도달가능미는 뭐지?",
+      "나 카메라 억까당하고 있는 거 아냐?",
     ]);
   });
   test("날짜 검증: 미상/연월/미래", () => {
