@@ -213,7 +213,12 @@ describe("backup/restore usage.db + model-artifact", () => {
 describe("worker status gate / scoreLearned 차단", () => {
   test("미검증 status artifact는 worker가 거부, override에서만 허용", () => {
     const script = `
-import sys
+import sys, types
+# CI에는 numpy가 없을 수 있다. gate 검증은 순수 파이썬 경로만 쓰므로 stub.
+try:
+    import numpy  # noqa
+except ImportError:
+    sys.modules["numpy"] = types.ModuleType("numpy")
 sys.path.insert(0, "training")
 from inference_worker import normalize_artifact, WorkerError
 raw = {"manifest": {"status": "MODEL_TRAINED", "preprocessingVersion": "clip-official-224-v1", "cropVersion": "head-crop-v1", "embeddingDim": 4},
