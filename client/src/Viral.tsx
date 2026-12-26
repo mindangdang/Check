@@ -9,7 +9,7 @@ import {
 
 function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [distance, setDistance] = useState(1.5); // 가상 촬영 거리(m) 가정
+  const [distance, setDistance] = useState(1); // 가상 촬영 거리(m) 가정
   const [mirror, setMirror] = useState(false);
   const [split, setSplit] = useState(50);
   useEffect(() => {
@@ -44,21 +44,38 @@ function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
     };
     img.src = imgUrl;
   }, [imgUrl, distance, mirror]);
+  const distances = [{ v: 0.3, label: "30cm 셀카" }, { v: 1, label: "1m 대화" }, { v: 2, label: "2m" }];
   return (
-    <div>
-      <p className="evidence">대면 거리 원근 보정 시뮬레이션이에요.</p>
-      <div style={{ position: "relative" }}>
-        <img src={imgUrl} alt="원본 셀카" style={{ width: "100%", display: "block" }} />
+    <div className="hr-persp">
+      <div className="hr-persp-frame">
+        <img src={imgUrl} alt="원본 셀카" />
         <canvas ref={canvasRef} aria-label="원근 보정 시뮬레이션"
-          style={{ position: "absolute", inset: 0, width: "100%", height: "100%", clipPath: `inset(0 0 0 ${split}%)` }} />
+          style={{ clipPath: `inset(0 0 0 ${split}%)` }} />
+        <span className="hr-persp-tag left">내가 보는 나</span>
+        <span className="hr-persp-tag right">남이 보는 나</span>
+        <span className="hr-persp-divider" style={{ left: `${split}%` }} aria-hidden="true" />
       </div>
-      <label>Before/After <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))} /></label>
-      <label>가상 촬영 거리 {distance.toFixed(1)}m (가정) <input type="range" min={0.8} max={3} step={0.1} value={distance} onChange={(e) => setDistance(Number(e.target.value))} /></label>
-      <label><input type="checkbox" checked={mirror} onChange={(e) => setMirror(e.target.checked)} /> 좌우 반전</label>
-      <button type="button" className="link-btn" onClick={() => { setDistance(1.5); setMirror(false); setSplit(50); }}>보정 초기화</button>
-      <details className="advice-details"><summary>자세히 보기</summary>
-        <p className="evidence">실물 복원이 아니에요. 미용 변형(피부 미화·눈 확대·턱 축소)은 하지 않아요.</p>
-      </details>
+      <input className="hr-persp-range" type="range" min={0} max={100} value={split}
+        aria-label="원본과 원근 보정 비교" onChange={(e) => setSplit(Number(e.target.value))} />
+      <div className="hr-seg" role="group" aria-label="가상 촬영 거리">
+        {distances.map((d) => (
+          <button key={d.v} type="button" aria-pressed={distance === d.v}
+            onClick={() => setDistance(d.v)}>{d.label}</button>
+        ))}
+      </div>
+      <div className="hr-persp-row">
+        <button type="button" className="hr-mirror-toggle" aria-pressed={mirror}
+          onClick={() => setMirror(!mirror)}>좌우 반전 {mirror ? "켜짐" : "꺼짐"}</button>
+        <button type="button" className="link-btn"
+          onClick={() => { setDistance(1); setMirror(false); setSplit(50); }}>보정 초기화</button>
+      </div>
+      <div className="hr-diff-chips" aria-label="차이 요약">
+        <span>가까울수록 코·중앙부가 커 보여요</span>
+        <span>멀어질수록 얼굴 비율이 차분해져요</span>
+        <span>{mirror ? "거울상이 아닌 방향으로 보는 중" : "셀카 거울상 그대로 보는 중"}</span>
+      </div>
+      <p className="evidence">셀카랑 왜 다르게 보일까 — 가까이서 찍으면 원근 때문에 중앙부가 부풀어 보여요.
+        대면 거리 원근 보정 시뮬레이션이며 실물 복원이 아니고, 미용 변형은 하지 않아요.</p>
     </div>
   );
 }
