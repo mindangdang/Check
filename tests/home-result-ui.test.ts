@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 const app = readFileSync("client/src/App.tsx", "utf8");
 const advisor = readFileSync("client/src/Advisor.tsx", "utf8");
 const css = readFileSync("client/src/theme.css", "utf8");
+const viral = readFileSync("client/src/Viral.tsx", "utf8");
 
 describe("홈 목업 구조", () => {
   test("밈(기존 파일 1회) → 카피 → 최근 기록 → AI 토글+CTA → 갤러리 순서", () => {
@@ -100,7 +101,6 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       "--hr-paper:#f7f7f7",
       "--hr-gray:#eeeeee",
       "--hr-gray-2:#e3e3e3",
-      "blur(16px) saturate(1.5)",
       "border-radius:26px",
       "padding:14px 20px 22px",
       "gap:16px",
@@ -115,6 +115,65 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     ]) {
       expect(css).toContain(spec);
     }
+  });
+
+  test("박스 2·3 반복 렌더링 회귀: display:contents 래퍼 금지, 각 1회", () => {
+    // WebKit: display:contents + backdrop-filter 자식 = 스크롤 시
+    // 페인트 타일 반복(박스 2·3 무한 반복 스크린샷 2026-12-27)
+    expect(viral).not.toContain('display: "contents"');
+    expect(viral).not.toContain("display:contents");
+    expect(css).not.toContain("display:contents");
+    expect(viral).toContain('className="hr-viral-panel"');
+    expect(css).toContain(
+      ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}",
+    );
+    // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회
+    // 실기기 재발(2026-12-27): display:contents 제거만으론 부족.
+    // 스크롤 흐름 카드의 backdrop-filter 자체를 제거하고 불투명 배경 사용.
+    // 유리 효과는 고정 크롬(탭바 blur(18px) saturate(1.4))만 허용.
+    expect(css).not.toContain("blur(16px)");
+    expect(css).not.toContain("blur(10px)");
+    expect(css).toContain("--hr-glass:#ffffff");
+    expect(css).toContain(
+      ".hr-num-card{background:var(--hr-glass);border:1px solid var(--hr-glass-line)",
+    );
+    expect(css).toContain("blur(18px) saturate(1.4)");
+    // 박스 1 상세 가시성 계약
+    expect(css).toContain(
+      ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
+    );
+    expect(viral.match(/num=\{2\}/g)?.length).toBe(1);
+    expect(viral.match(/num=\{3\}/g)?.length).toBe(1);
+    expect(app.match(/<ViralPanel/g)?.length).toBe(1);
+  });
+
+  test("점수 상세 텍스트는 박스 1 안에만, 메인엔 점수+팩폭+오늘 상태만", () => {
+    const result = app.slice(app.indexOf("const resultSection"));
+    const box1 = result.indexOf("점수 상세보기");
+    const viralPanel = result.indexOf("<ViralPanel");
+    expect(box1).toBeGreaterThan(0);
+    // 상세 항목은 전부 박스 1(summary)과 ViralPanel 사이에 위치
+    for (const detail of [
+      "평소 기록 없음",
+      "hr-bar-meta",
+      "hr-score-delta",
+      "hr-verdict-sub",
+      "display.evaluation?.explanation.map",
+      "display.evaluation?.limitations.map",
+      "기기에서 측정한 기본 분석 결과예요",
+      "실험 평가 · VNext",
+    ]) {
+      const i = result.indexOf(detail);
+      expect(i).toBeGreaterThan(box1);
+      expect(i).toBeLessThan(viralPanel);
+    }
+    // 메인 점수 카드: 점수·팩폭·오늘 상태 요약만
+    const main = result.slice(0, box1);
+    expect(main).toContain("hr-verdict-big");
+    expect(main).toContain("hr-today-summary");
+    expect(main).not.toContain("explanation");
+    // 오늘 상태 요약이 상세 explanation을 재사용하지 않음
+    expect(app).not.toContain("r.evaluation.explanation[0]");
   });
 
   test("접근성: 44px 공유 버튼, reduced motion", () => {
