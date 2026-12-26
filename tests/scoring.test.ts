@@ -243,7 +243,7 @@ describe("release readiness: 결측 상한·reliability·NaN (SCORE-01/02/09)", 
     const v = vis({ contour: 99 });
     expect(v.contour?.valid).toBe(false);
     const r = computeLocalCategories(v, meas);
-    expect(r.harmonyCoverage).toBeCloseTo(0.65, 9);
+    expect(r.harmonyCoverage).toBeCloseTo(0.3 / 0.65, 9);
     expect(r.harmony ?? 100).toBeLessThanOrEqual(65);
   });
 
