@@ -15,3 +15,7 @@ backups
 .git
 tests
 docs
+training/models
+training/.venv
+training/data
+training/__pycache__

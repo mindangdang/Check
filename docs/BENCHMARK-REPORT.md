@@ -80,3 +80,13 @@ shortcut 강건성, encoder latency/메모리)는 **확정 목표가 아직 없�
    ([EVALUATION.md](EVALUATION.md) 운영 지표 정의 재사용).
 5. 결과를 이 문서 §2에 환경·날짜·표본 수와 함께 추가하고,
    [RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md) 해당 게이트에 증거로 연결한다.
+
+## 2026-12-26 SigLIP2 실측 (합성 이미지, 이 VM CPU)
+
+품질 지표가 아니다. 상세: [AI-INTEGRATION.md](AI-INTEGRATION.md) §5.
+
+- SigLIP2 vision fp32: 371.8MB, cold load 5.23s, warm mean 273.7ms / p95 335.1ms, 768d
+- CLIP fp32: 351.6MB, warm mean 80.0ms / p95 102.3ms (연구용)
+- CLIP int8: 89.1MB, warm mean 44.6ms / p95 68.5ms, cosine vs fp32 0.9745
+- semantic bank 생성: 32 prompts 총 44.6s (text tower 로딩 포함)
+- 목표 warm p95 < 500ms는 이 VM에서 충족, 운영 하드웨어 미검증

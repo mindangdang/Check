@@ -1,6 +1,7 @@
 // 학습형 느좋력 엔진 (neujoh-learned-1.0.0) — 순수 함수 모듈.
 //
-// 구조: Frozen Vision Encoder(CLIP ViT-B/32, 512d) embedding +
+// 구조: Frozen Vision Encoder embedding (내부 artifact는 CLIP 512d,
+// runtime canonical artifact는 Python worker가 encoder 계약으로 검증) +
 // 512d embedding 단독 입력 위에 Prototype / Linear / MLP head를 비교한다.
 // 하드코딩 외모 feature는 채점 입력에서 제외 (Advisor 용도로만 유지).
 // 채점에 유료 VLM 호출은 없다. VLM은 Advisor 전용이다.
@@ -17,17 +18,9 @@ export const PREPROCESSING_VERSION = "learned-preprocess-1.0.0";
 /** artifact 본문에 넣지 않는 canonical schema 식별자 (기존 artifact 호환). */
 export const MODEL_ARTIFACT_SCHEMA_VERSION = "model-artifact-1.0.0";
 
-/** 저차원 로컬 feature 8종. 이상적 비율 하드코딩 없음 — 학습이 가중치를 정한다. */
-export const LOCAL_FEATURE_KEYS = [
-  "faceAspectRatio",
-  "jawToCheekRatio",
-  "eyeSpacingRatio",
-  "midLowerFaceRatio",
-  "rednessAreaRatio",
-  "blemishAreaRatio",
-  "skinTexture",
-  "glossDeviation",
-] as const;
+/** 저차원 로컬 feature 8종. encoderContract가 단일 출처다. */
+export { LOCAL_FEATURE_KEYS } from "./encoderContract";
+import { LOCAL_FEATURE_KEYS } from "./encoderContract";
 export type LocalFeatureKey = (typeof LOCAL_FEATURE_KEYS)[number];
 export const LOCAL_FEATURE_DIM = LOCAL_FEATURE_KEYS.length; // 8
 export const FUSION_DIM = ENCODER_DIM; // 512 — embedding 단독 (구 528 fusion 폐기)
@@ -2135,6 +2128,8 @@ export function canTransitionModelArtifactStatus(
 export interface ModelArtifactActivationOptions {
   minStatus?: ModelArtifactStatus;
   expectedEncoderId?: string;
+  /** head 입력 차원 기대값 (기본 FUSION_DIM=512 CLIP 내부 artifact) */
+  expectedDim?: number;
   expectedFeatureSchemaVersion?: string;
   expectedPreprocessingVersion?: string;
   /** 기본 true: encoderRevision/checksum placeholder를 거부한다. */
@@ -2359,10 +2354,11 @@ export function evaluateModelArtifactActivation(
       }
     }
   } else if (artifact.head?.kind === "linear") {
-    if (artifact.head.weights.length !== FUSION_DIM) {
+    const expectedDim = options.expectedDim ?? FUSION_DIM;
+    if (artifact.head.weights.length !== expectedDim) {
       bodyOk = false;
       issues.push(
-        `linear head 입력 차원 ${artifact.head.weights.length} != ${FUSION_DIM}`,
+        `linear head 입력 차원 ${artifact.head.weights.length} != ${expectedDim}`,
       );
     }
     if (embeddingNorm(artifact.head.weights) === 0) {
@@ -2372,9 +2368,10 @@ export function evaluateModelArtifactActivation(
     if (!manifest.trainConfig) warnings.push("trainConfig가 기록되지 않았습니다");
   } else if (artifact.head?.kind === "mlp") {
     const inputDim = artifact.head.w1[0]?.length ?? 0;
-    if (inputDim !== FUSION_DIM) {
+    const expectedDim = options.expectedDim ?? FUSION_DIM;
+    if (inputDim !== expectedDim) {
       bodyOk = false;
-      issues.push(`mlp head 입력 차원 ${inputDim} != ${FUSION_DIM}`);
+      issues.push(`mlp head 입력 차원 ${inputDim} != ${expectedDim}`);
     }
     if (
       embeddingNorm(artifact.head.w3) === 0 ||

@@ -22,7 +22,7 @@
 // DB 격리의 실측 검증 전까지 공개 배포는 BLOCKED다.
 
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, lt, lte, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
 import {
@@ -121,6 +121,16 @@ import {
   type MeasuredFeature as MeasuredFeatureLike,
   type ModelArtifact as LearnedModelArtifact,
 } from "./shared/learnedEngine";
+import {
+  LONGTERM_PROMPT_VERSION,
+  buildLongTermPrompt,
+  longTermCacheKeyMaterial,
+  longTermQuestion,
+  validateLongTermResult,
+  validatePhotoDate,
+  type LongTermQuestionId,
+} from "./shared/longTerm";
+import { CONSENT_VERSIONS } from "./shared/encoderContract";
 
 
 // ---- 학습형 엔진 헬퍼 ----
@@ -1406,6 +1416,135 @@ async function loadAllExperiments(ctx: Ctx): Promise<{
       createdAt: r.createdAt.toISOString(),
     })),
   };
+}
+
+/* ---------- 장기기록 헬퍼 ---------- */
+const LONGTERM_MAX_PHOTOS = 60;
+const longtermInFlight = new Map<string, Promise<z.infer<typeof longtermComparisonRecord>>>();
+
+const longtermPhotoRecord = z.object({
+  id: z.string(),
+  kind: z.enum(["past", "current"]),
+  datePrecision: z.enum(["exact", "month", "unknown"]),
+  dateKey: z.string().nullable(),
+  exifDateKey: z.string().nullable(),
+  thumbBase64: z.string(),
+  sha256: z.string(),
+  width: z.number(),
+  height: z.number(),
+  trainingConsent: z.boolean(),
+  revision: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const longtermComparisonRecord = z.object({
+  id: z.string(),
+  questionId: z.string(),
+  pastPhotoId: z.string(),
+  currentPhotoId: z.string(),
+  promptVersion: z.string(),
+  modelVersion: z.string(),
+  result: z.record(z.string(), z.unknown()),
+  createdAt: z.number(),
+});
+
+const longtermPhotoInput = z
+  .object({
+    id: z.string().min(8).max(80),
+    kind: z.enum(["past", "current"]),
+    datePrecision: z.enum(["exact", "month", "unknown"]),
+    dateKey: z.string().max(10).nullable(),
+    exifDateKey: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullable()
+      .optional(),
+    imageBase64: z.string().min(100).max(900_000),
+    thumbBase64: z.string().min(100).max(120_000),
+    width: z.number().int().min(32).max(4096),
+    height: z.number().int().min(32).max(4096),
+    storageConsent: z.literal(true),
+    storageConsentVersion: z.string().min(1).max(60),
+    trainingConsent: z.boolean(),
+  })
+  .strict();
+
+function toLongtermPhotoRecord(r: typeof schema.longtermPhotos.$inferSelect) {
+  return {
+    id: r.id,
+    kind: r.kind,
+    datePrecision: r.datePrecision,
+    dateKey: r.dateKey,
+    exifDateKey: r.exifDateKey,
+    thumbBase64: r.thumbBase64,
+    sha256: r.sha256,
+    width: r.width,
+    height: r.height,
+    trainingConsent: r.trainingConsent,
+    revision: r.revision,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function toLongtermComparisonRecord(
+  r: typeof schema.longtermComparisons.$inferSelect,
+) {
+  let result: Record<string, unknown> = {};
+  try {
+    const v = JSON.parse(r.result) as unknown;
+    if (v && typeof v === "object" && !Array.isArray(v))
+      result = v as Record<string, unknown>;
+  } catch {
+    /* 손상된 결과는 빈 객체로 — 표시 측이 방어한다 */
+  }
+  return {
+    id: r.id,
+    questionId: r.questionId,
+    pastPhotoId: r.pastPhotoId,
+    currentPhotoId: r.currentPhotoId,
+    promptVersion: r.promptVersion,
+    modelVersion: r.modelVersion,
+    result,
+    createdAt: r.createdAt,
+  };
+}
+
+async function sha256OfBase64(b64: string): Promise<string> {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function validateLongtermPhotoInput(
+  args: z.infer<typeof longtermPhotoInput>,
+) {
+  if (args.storageConsentVersion !== CONSENT_VERSIONS.photoStorage)
+    fail("INVALID_INPUT", "사진 저장 동의 버전이 맞지 않아요. 새로고침 후 다시 동의해주세요.");
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const v = validatePhotoDate(args.datePrecision, args.dateKey, todayKey);
+  if (!v.ok) fail("INVALID_DATE", v.message);
+  // JPEG magic 검증 (선언 MIME을 신뢰하지 않는다). 클라이언트가
+  // canvas에서 다운스케일 JPEG로 변환해 보내는 것이 계약이다.
+  let head: string;
+  try {
+    head = atob(args.imageBase64.slice(0, 8));
+  } catch {
+    fail("INVALID_IMAGE", "사진 데이터가 올바른 base64가 아니에요.");
+  }
+  if (
+    head!.charCodeAt(0) !== 0xff ||
+    head!.charCodeAt(1) !== 0xd8 ||
+    head!.charCodeAt(2) !== 0xff
+  )
+    fail("INVALID_IMAGE", "장기기록 사진은 JPEG만 저장할 수 있어요.");
+  const sha256 = await sha256OfBase64(args.imageBase64);
+  return { date: v.date, sha256 };
 }
 
 export const Actions = {
@@ -4115,6 +4254,543 @@ export const Actions = {
         modelVersion: scored?.modelVersion ?? null,
         engine,
         fallback: scored == null,
+      };
+    },
+  }),
+  /* ---------- 장기기록: 과거/현재 사진 + 질문별 VLM 비교 ----------
+   * checks/baseline과 분리. 과거 사진은 일일 통계·기준선에 반영하지
+   * 않는다. 동의 분리: 저장(photoStorage) 필수, VLM 전송은 비교 시점
+   * 별도 동의, 학습 이용은 기본 꺼짐·별도 동의. 사진 삭제 시 파생
+   * 비교 결과도 함께 삭제한다. 사용자 격리는 사용자별 DB + owner. */
+
+  listLongTermPhotos: defineAction({
+    description:
+      "장기기록 사진 목록(썸네일 포함, 원본 제외)과 저장된 비교 결과 목록.",
+    request: z.object({}).strict(),
+    response: z.object({
+      photos: z.array(longtermPhotoRecord),
+      comparisons: z.array(longtermComparisonRecord),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const photos = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .orderBy(asc(schema.longtermPhotos.createdAt));
+      const comparisons = await db
+        .select()
+        .from(schema.longtermComparisons)
+        .orderBy(desc(schema.longtermComparisons.createdAt))
+        .limit(50);
+      return {
+        photos: photos.map(toLongtermPhotoRecord),
+        comparisons: comparisons.map(toLongtermComparisonRecord),
+      };
+    },
+  }),
+
+  registerLongTermPhoto: defineAction({
+    description:
+      "과거/현재 사진을 장기기록에 등록한다. 저장 동의 필수, 학습 동의는 별도(기본 꺼짐). 같은 id·같은 사진 재전송은 멱등 replay, 다른 사진이면 충돌.",
+    request: longtermPhotoInput,
+    response: z.object({
+      photo: longtermPhotoRecord,
+      idempotentReplay: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const checked = await validateLongtermPhotoInput(args);
+      const db = ctx.db<typeof schema>();
+      const [prior] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      if (prior) {
+        if (prior.sha256 !== checked.sha256)
+          fail("IDEMPOTENCY_CONFLICT", "같은 id로 다른 사진이 전송됐어요.");
+        return { photo: toLongtermPhotoRecord(prior), idempotentReplay: true };
+      }
+      const count = await db.select().from(schema.longtermPhotos);
+      if (count.length >= LONGTERM_MAX_PHOTOS)
+        fail("PAYLOAD_TOO_LARGE", `장기기록 사진은 최대 ${LONGTERM_MAX_PHOTOS}장까지 등록할 수 있어요.`);
+      const now = Date.now();
+      await db.insert(schema.longtermPhotos).values({
+        id: args.id,
+        kind: args.kind,
+        datePrecision: checked.date.precision,
+        dateKey: checked.date.dateKey,
+        exifDateKey: args.exifDateKey ?? null,
+        imageBase64: args.imageBase64,
+        thumbBase64: args.thumbBase64,
+        mimeType: "image/jpeg",
+        sha256: checked.sha256,
+        width: args.width,
+        height: args.height,
+        storageConsentVersion: args.storageConsentVersion,
+        trainingConsent: args.trainingConsent,
+        trainingConsentVersion: args.trainingConsent
+          ? CONSENT_VERSIONS.trainingUse
+          : null,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const [row] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      ctx.invalidateQueries();
+      return { photo: toLongtermPhotoRecord(row!), idempotentReplay: false };
+    },
+  }),
+
+  replaceLongTermPhoto: defineAction({
+    description:
+      "장기기록 사진을 교체한다(revision guard). 교체 시 기존 사진으로 만든 비교 결과는 파생 데이터로 함께 삭제한다.",
+    request: longtermPhotoInput.extend({
+      expectedRevision: z.number().int().positive(),
+    }),
+    response: z.object({ photo: longtermPhotoRecord }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const checked = await validateLongtermPhotoInput(args);
+      const db = ctx.db<typeof schema>();
+      const [prior] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      if (!prior) fail("INVALID_INPUT", "사진을 찾을 수 없어요.");
+      if (prior!.revision !== args.expectedRevision)
+        fail("REVISION_CONFLICT", "사진이 먼저 변경됐어요. 새로고침 후 다시 시도해주세요.");
+      await db
+        .delete(schema.longtermComparisons)
+        .where(
+          or(
+            eq(schema.longtermComparisons.pastPhotoId, args.id),
+            eq(schema.longtermComparisons.currentPhotoId, args.id),
+          ),
+        );
+      await db
+        .update(schema.longtermPhotos)
+        .set({
+          kind: args.kind,
+          datePrecision: checked.date.precision,
+          dateKey: checked.date.dateKey,
+          exifDateKey: args.exifDateKey ?? null,
+          imageBase64: args.imageBase64,
+          thumbBase64: args.thumbBase64,
+          sha256: checked.sha256,
+          width: args.width,
+          height: args.height,
+          storageConsentVersion: args.storageConsentVersion,
+          trainingConsent: args.trainingConsent,
+          trainingConsentVersion: args.trainingConsent
+            ? CONSENT_VERSIONS.trainingUse
+            : null,
+          revision: prior!.revision + 1,
+          updatedAt: Date.now(),
+        })
+        .where(eq(schema.longtermPhotos.id, args.id));
+      const [row] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      ctx.invalidateQueries();
+      return { photo: toLongtermPhotoRecord(row!) };
+    },
+  }),
+
+  updateLongTermPhotoMeta: defineAction({
+    description:
+      "사진 교체 없이 날짜 정확도·종류·학습 동의만 바꾼다. 날짜가 바뀌면 비교 cache는 키가 달라져 자연히 무효화되고, 기존 결과는 삭제한다.",
+    request: z
+      .object({
+        id: z.string().min(8).max(80),
+        kind: z.enum(["past", "current"]),
+        datePrecision: z.enum(["exact", "month", "unknown"]),
+        dateKey: z.string().max(10).nullable(),
+        trainingConsent: z.boolean(),
+        expectedRevision: z.number().int().positive(),
+      })
+      .strict(),
+    response: z.object({ photo: longtermPhotoRecord }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const v = validatePhotoDate(args.datePrecision, args.dateKey, todayKey);
+      if (!v.ok) fail("INVALID_DATE", v.message);
+      const db = ctx.db<typeof schema>();
+      const [prior] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      if (!prior) fail("INVALID_INPUT", "사진을 찾을 수 없어요.");
+      if (prior!.revision !== args.expectedRevision)
+        fail("REVISION_CONFLICT", "사진이 먼저 변경됐어요. 새로고침 후 다시 시도해주세요.");
+      await db
+        .delete(schema.longtermComparisons)
+        .where(
+          or(
+            eq(schema.longtermComparisons.pastPhotoId, args.id),
+            eq(schema.longtermComparisons.currentPhotoId, args.id),
+          ),
+        );
+      await db
+        .update(schema.longtermPhotos)
+        .set({
+          kind: args.kind,
+          datePrecision: v.date.precision,
+          dateKey: v.date.dateKey,
+          trainingConsent: args.trainingConsent,
+          trainingConsentVersion: args.trainingConsent
+            ? CONSENT_VERSIONS.trainingUse
+            : null,
+          revision: prior!.revision + 1,
+          updatedAt: Date.now(),
+        })
+        .where(eq(schema.longtermPhotos.id, args.id));
+      const [row] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      ctx.invalidateQueries();
+      return { photo: toLongtermPhotoRecord(row!) };
+    },
+  }),
+
+  deleteLongTermPhoto: defineAction({
+    description:
+      "장기기록 사진과 그 사진으로 만든 비교 결과(파생 데이터)를 함께 삭제한다.",
+    request: z.object({ id: z.string().min(8).max(80) }).strict(),
+    response: z.object({ ok: z.boolean(), deletedComparisons: z.number() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const derived = await db
+        .select()
+        .from(schema.longtermComparisons)
+        .where(
+          or(
+            eq(schema.longtermComparisons.pastPhotoId, args.id),
+            eq(schema.longtermComparisons.currentPhotoId, args.id),
+          ),
+        );
+      await db
+        .delete(schema.longtermComparisons)
+        .where(
+          or(
+            eq(schema.longtermComparisons.pastPhotoId, args.id),
+            eq(schema.longtermComparisons.currentPhotoId, args.id),
+          ),
+        );
+      await db
+        .delete(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true, deletedComparisons: derived.length };
+    },
+  }),
+
+  compareLongTerm: defineAction({
+    description:
+      "과거 사진과 현재 사진을 질문 하나로 비교한다. VLM 전송 동의 필수, 질문당 VLM 1회 호출, 같은 입력은 cache replay(재호출 없음), 동시 중복은 single-flight로 합친다.",
+    request: z
+      .object({
+        questionId: z.enum(["older", "head-size", "uglier"]),
+        pastPhotoId: z.string().min(8).max(80),
+        currentPhotoId: z.string().min(8).max(80),
+        vlmConsent: z.literal(true),
+        vlmConsentVersion: z.string().min(1).max(60),
+      })
+      .strict(),
+    response: z.object({
+      comparison: longtermComparisonRecord,
+      cached: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      if (args.vlmConsentVersion !== CONSENT_VERSIONS.vlmComparison)
+        fail("INVALID_INPUT", "VLM 비교 동의 버전이 맞지 않아요. 새로고침 후 다시 동의해주세요.");
+      if (args.pastPhotoId === args.currentPhotoId)
+        fail("INVALID_INPUT", "과거 사진과 현재 사진은 서로 달라야 해요.");
+      const question = longTermQuestion(args.questionId);
+      if (!question) fail("INVALID_INPUT", "지원하지 않는 질문이에요.");
+      const db = ctx.db<typeof schema>();
+      const [past] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.pastPhotoId));
+      const [current] = await db
+        .select()
+        .from(schema.longtermPhotos)
+        .where(eq(schema.longtermPhotos.id, args.currentPhotoId));
+      if (!past || !current) fail("INVALID_INPUT", "사진을 찾을 수 없어요.");
+      const pastDate = {
+        precision: past!.datePrecision,
+        dateKey: past!.dateKey,
+      };
+      const currentDate = {
+        precision: current!.datePrecision,
+        dateKey: current!.dateKey,
+      };
+      const cacheKey = await payloadHashOf(
+        longTermCacheKeyMaterial({
+          questionId: args.questionId,
+          pastSha256: past!.sha256,
+          currentSha256: current!.sha256,
+          pastDate,
+          currentDate,
+          modelVersion: VISION_MODEL_VERSION,
+        }),
+      );
+      const [hit] = await db
+        .select()
+        .from(schema.longtermComparisons)
+        .where(eq(schema.longtermComparisons.cacheKey, cacheKey));
+      if (hit) {
+        return { comparison: toLongtermComparisonRecord(hit), cached: true };
+      }
+      // single-flight: 같은 cacheKey 동시 요청은 VLM을 한 번만 호출한다.
+      const flightKey = `${ctx.viewer?.museId ?? ""}:${cacheKey}`;
+      const existing = longtermInFlight.get(flightKey);
+      if (existing) {
+        const comparison = await existing;
+        return { comparison, cached: true };
+      }
+      const run = (async () => {
+        const outputSchema = z
+          .object({
+            questionId: z.enum(["older", "head-size", "uglier"]),
+            coreAnswer: z.string().min(10).max(600),
+            changesTop3: z
+              .array(
+                z
+                  .object({
+                    factor: z.string().min(1).max(60),
+                    observation: z.string().min(5).max(400),
+                    attribution: z.enum([
+                      "likely_real",
+                      "likely_capture",
+                      "uncertain",
+                    ]),
+                    evidence: z.string().min(3).max(300),
+                  })
+                  .strict(),
+              )
+              .min(1)
+              .max(3),
+            improvements: z
+              .array(
+                z
+                  .object({
+                    action: z.string().min(3).max(200),
+                    reason: z.string().min(3).max(300),
+                    estimatedMinutes: z.number().min(1).max(1440).nullable(),
+                  })
+                  .strict(),
+              )
+              .min(1)
+              .max(5),
+            captureDifferences: z.array(z.string().min(3).max(300)).min(1).max(6),
+            limitations: z.array(z.string().min(3).max(300)).max(6),
+            confidence: z.number().min(0).max(1),
+          })
+          .strict();
+        const raw = await ctx.inference.complete(
+          buildLongTermPrompt({
+            questionId: args.questionId as LongTermQuestionId,
+            pastDate,
+            currentDate,
+          }),
+          {
+            schema: outputSchema,
+            system:
+              "너는 과거 사진과 현재 사진을 비교해 인상 변화 요인을 설명하는 분석자다. 촬영 조건 차이와 실제 변화를 분리하고, 나이·건강·신체 치수를 추정하지 않으며, 시술·다이어트를 제안하지 않는다. 구조화된 결과만 반환한다.",
+            images: [
+              {
+                dataBase64: past!.imageBase64,
+                mimeType: "image/jpeg",
+                caption: "과거 사진",
+              },
+              {
+                dataBase64: current!.imageBase64,
+                mimeType: "image/jpeg",
+                caption: "현재 사진",
+              },
+            ],
+            timeout_secs: 50,
+          },
+        );
+        const validated = validateLongTermResult(raw, args.questionId as LongTermQuestionId);
+        if (!validated.ok)
+          fail(
+            "VISION_FAILED",
+            `비교 결과 검증에 실패했어요 (${validated.issues.join("; ")}). 다시 시도해주세요.`,
+          );
+        const id = `lt-${cacheKey.slice(0, 32)}`;
+        await db
+          .insert(schema.longtermComparisons)
+          .values({
+            id,
+            cacheKey,
+            questionId: args.questionId,
+            pastPhotoId: args.pastPhotoId,
+            currentPhotoId: args.currentPhotoId,
+            pastSha256: past!.sha256,
+            currentSha256: current!.sha256,
+            promptVersion: LONGTERM_PROMPT_VERSION,
+            modelVersion: VISION_MODEL_VERSION,
+            result: JSON.stringify(validated.result),
+            createdAt: Date.now(),
+          })
+          .onConflictDoNothing();
+        const [row] = await db
+          .select()
+          .from(schema.longtermComparisons)
+          .where(eq(schema.longtermComparisons.cacheKey, cacheKey));
+        return toLongtermComparisonRecord(row!);
+      })();
+      longtermInFlight.set(flightKey, run);
+      try {
+        const comparison = await run;
+        ctx.invalidateQueries();
+        return { comparison, cached: false };
+      } finally {
+        longtermInFlight.delete(flightKey);
+      }
+    },
+  }),
+
+  deleteLongTermComparison: defineAction({
+    description: "저장된 장기기록 비교 결과를 삭제한다 (사진은 유지).",
+    request: z.object({ id: z.string().min(8).max(80) }).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.longtermComparisons)
+        .where(eq(schema.longtermComparisons.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  /* ---------- Training Studio ↔ Python 파이프라인 연결 ----------
+   * export: 등록 샘플·라벨을 clip_pipeline dataset.json/embeddings.json
+   * 형식으로 내보낸다 (원본 사진 없음). import: Python이 만든 canonical
+   * artifact를 registry에 저장한다. 실제 runtime 활성화(파일 배치 +
+   * worker reload)는 standalone /api/inference/activate가 담당한다. */
+
+  exportTrainingDataset: defineAction({
+    description:
+      "관리자 학습 샘플·pair 라벨을 Python 파이프라인 입력(dataset/embeddings) 형식으로 내보낸다.",
+    request: z.object({}).strict(),
+    response: z.object({
+      dataset: z.object({
+        samples: z.array(z.record(z.string(), z.unknown())),
+        pairs: z.array(z.record(z.string(), z.unknown())),
+        anchors: z.array(z.record(z.string(), z.unknown())),
+      }),
+      embeddings: z.record(z.string(), z.array(z.number())),
+      sampleCount: z.number(),
+      pairCount: z.number(),
+    }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const samples = await db.select().from(schema.trainingSamples);
+      const pairs = await db.select().from(schema.trainingPairs);
+      const embeddings: Record<string, number[]> = {};
+      for (const s of samples) {
+        const emb = safeJsonNumberArray(s.embedding);
+        if (emb) embeddings[s.id] = emb;
+      }
+      return {
+        dataset: {
+          samples: samples.map((s) => ({
+            id: s.id,
+            imageRef: s.imageRef,
+            subjectGroupId: s.subjectGroupId,
+            gender: s.gender,
+            tier:
+              s.aestheticTier === "exceptional" || s.aestheticTier === "high"
+                ? "positive"
+                : s.aestheticTier === "unlabeled"
+                  ? "unlabeled"
+                  : "ordinary",
+            aestheticTier: s.aestheticTier,
+            styleTags: safeJsonArray(s.styleTags),
+            sourceType: s.sourceType,
+            usagePermission: s.usagePermission,
+            localFeatures: safeJsonRecord(s.localFeatures),
+          })),
+          pairs: pairs.map((p) => ({
+            aId: p.sampleAId,
+            bId: p.sampleBId,
+            label: p.label,
+          })),
+          anchors: [],
+        },
+        embeddings,
+        sampleCount: samples.length,
+        pairCount: pairs.length,
+      };
+    },
+  }),
+
+  importCanonicalArtifact: defineAction({
+    description:
+      "Python 파이프라인 canonical artifact(JSON)를 검증해 모델 registry에 저장한다. 활성화는 별도 runtime 절차이며, 검증 실패 artifact는 저장하지 않는다.",
+    request: z
+      .object({ artifactJson: z.string().min(2).max(2_000_000) })
+      .strict(),
+    response: z.object({
+      modelVersion: z.string(),
+      status: z.string(),
+      encoderId: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      let raw: unknown;
+      try {
+        raw = JSON.parse(args.artifactJson);
+      } catch {
+        fail("INVALID_INPUT", "artifact JSON 파싱에 실패했어요.");
+      }
+      const rec = (raw ?? {}) as Record<string, unknown>;
+      const manifest = (rec.manifest ?? {}) as Record<string, unknown>;
+      const modelVersion =
+        typeof manifest.modelVersion === "string"
+          ? manifest.modelVersion
+          : typeof rec.modelVersion === "string"
+            ? rec.modelVersion
+            : null;
+      if (!modelVersion || !rec.head || !rec.calibration)
+        fail("INVALID_INPUT", "canonical artifact에 modelVersion/head/calibration이 필요해요.");
+      const status =
+        typeof manifest.status === "string" ? manifest.status : "MODEL_TRAINED";
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.learnedModels)
+        .values({
+          modelVersion: modelVersion!,
+          artifact: args.artifactJson,
+          status,
+          active: 0,
+          createdAt: Date.now(),
+        })
+        .onConflictDoUpdate({
+          target: schema.learnedModels.modelVersion,
+          set: { artifact: args.artifactJson, status },
+        });
+      ctx.invalidateQueries();
+      return {
+        modelVersion: modelVersion!,
+        status,
+        encoderId:
+          typeof manifest.encoderId === "string" ? manifest.encoderId : null,
       };
     },
   }),

@@ -43,7 +43,7 @@ describe("learned engine fusion", () => {
     const x = buildFusionVector(
       synthEmbedding(rand, 1),
       {
-        faceAspectRatio: { value: 1.2, reliability: 0.9, valid: true, reasons: [] },
+        cheekWidthRatio: { value: 1.2, reliability: 0.9, valid: true, reasons: [] },
         rednessAreaRatio: { value: null, reliability: 0, valid: false, reasons: ["occluded"] },
       },
       stats,

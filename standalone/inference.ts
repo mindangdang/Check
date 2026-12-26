@@ -6,10 +6,10 @@
 // loads the ONNX vision session and the scoring artifact once at startup
 // and is never spawned per request.
 //
-// Not wired into app.ts/server.ts yet (existing files are untouched by the
-// change that introduced this module). Until an owner wires it behind an
-// authenticated action with new consent copy, the default legacy engine
-// remains the only user-facing score. See docs/AI-HARDENING.md.
+// Wired in app.ts behind POST /api/inference/analyze (authenticated,
+// scoring-transmission consent, canonical result persisted idempotently).
+// The legacy engine remains the default user-facing score until a trained
+// artifact is activated by the owner. See docs/AI-INTEGRATION.md.
 //
 // Guarantees:
 // - Consent, image size/MIME-magic/dimensions, and head bbox are validated
@@ -65,6 +65,9 @@ export interface InferenceRequest {
   headBbox: HeadBbox;
   /** User-declared only; never inferred from the image. */
   gender?: "male" | "female" | null;
+  /** Optional local features (artifact featureConfig가 요구할 때만 사용).
+   *  클라이언트 파생값이며 서버가 범위를 검증한다. 없으면 결측 mask. */
+  localFeatures?: Record<string, number | null> | null;
   /** Caller request id ([A-Za-z0-9-]{8,64}); generated when omitted. */
   requestId?: string;
   /** Opaque caller subject for per-subject caps. Never sent/logged. */
@@ -297,6 +300,12 @@ export function inferenceConfigFromEnv(
     );
   }
   const venvPython = join(cwd, "training", ".venv", "bin", "python");
+  // INFERENCE_ENCODER=siglip2-base-patch16-224 이면 SigLIP2 자산 기본값.
+  // 기본값은 기존 CLIP 연구 경로이며, production 활성화는 Owner가
+  // encoder·artifact를 명시 설정할 때만 일어난다.
+  const encoder = env.INFERENCE_ENCODER ?? "clip-vit-b-32";
+  const isSiglip2 = encoder === "siglip2-base-patch16-224";
+  const dataDir = env.DATA_DIR ?? join(cwd, "data");
   const intEnv = (name: string): number | undefined => {
     const n = Number(env[name] ?? "");
     return Number.isInteger(n) && n > 0 ? n : undefined;
@@ -306,12 +315,20 @@ export function inferenceConfigFromEnv(
     pythonPath: env.INFERENCE_PYTHON ?? (existsSync(venvPython) ? venvPython : "python3"),
     workerPath: env.INFERENCE_WORKER_PATH ?? join(cwd, "training", "inference_worker.py"),
     modelPath:
-      env.INFERENCE_MODEL_PATH ?? join(cwd, "training", "models", "clip-vision-fp32.onnx"),
-    manifestPath: env.INFERENCE_MANIFEST_PATH ?? join(cwd, "training", "models", "manifest.json"),
-    artifactPath: env.INFERENCE_ARTIFACT_PATH ?? null,
+      env.INFERENCE_MODEL_PATH ??
+      join(cwd, "training", "models", isSiglip2 ? "siglip2-vision-fp32.onnx" : "clip-vision-fp32.onnx"),
+    manifestPath:
+      env.INFERENCE_MANIFEST_PATH ??
+      join(cwd, "training", "models", isSiglip2 ? "manifest-siglip2-base-patch16-224.json" : "manifest.json"),
+    // 활성화된 artifact는 DATA_DIR/model-artifact/active.json이 기본 위치다.
+    // 파일이 없으면 worker가 artifact_missing으로 model_unavailable을 낸다.
+    artifactPath:
+      env.INFERENCE_ARTIFACT_PATH ??
+      join(dataDir, "model-artifact", "active.json"),
     expectedModelSha256: env.INFERENCE_MODEL_SHA256 ?? null,
     allowResearchOnly,
-    requiredConsentVersion: env.INFERENCE_CONSENT_VERSION ?? null,
+    requiredConsentVersion:
+      env.INFERENCE_CONSENT_VERSION ?? "scoring-transmission-v1",
     maxConcurrency: intEnv("INFERENCE_MAX_CONCURRENCY"),
     maxQueue: intEnv("INFERENCE_MAX_QUEUE"),
     requestTimeoutMs: intEnv("INFERENCE_TIMEOUT_MS"),
@@ -459,6 +476,8 @@ export interface InferenceService {
   analyze: (request: InferenceRequest) => Promise<AnalysisResult>;
   /** Re-take the artifact snapshot and restart the worker. Idle only. */
   reload: () => Promise<InferenceHealth>;
+  /** 활성화/rollback: artifact 경로를 바꾸고 idle 상태에서 reload한다. */
+  setArtifactPath: (path: string | null) => Promise<InferenceHealth>;
   close: () => Promise<void>;
   snapshot: () => ArtifactSnapshot;
 }
@@ -952,6 +971,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
         image: job.request.image,
         headBbox: job.request.headBbox,
         gender: job.request.gender ?? null,
+        localFeatures: job.request.localFeatures ?? null,
       });
       const result = validateWorkerResult(job, raw);
       log({ kind: "analyze", requestId: job.id, status: result.status,
@@ -1060,6 +1080,13 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
           && request.gender !== "male" && request.gender !== "female") {
         throw new InferenceError("invalid_request", "gender must be male|female|null");
       }
+      if (request.localFeatures != null) {
+        const entries = Object.entries(request.localFeatures);
+        if (entries.length > 32 || entries.some(([k, v]) =>
+          k.length > 40 || (v !== null && !Number.isFinite(v)))) {
+          throw new InferenceError("invalid_request", "localFeatures invalid");
+        }
+      }
     } catch (error) {
       return Promise.resolve(syntheticResult(stub, "invalid_request",
         "invalid_request", error instanceof Error ? error.message : "invalid request"));
@@ -1135,6 +1162,15 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     return start();
   }
 
+  async function setArtifactPath(path: string | null): Promise<InferenceHealth> {
+    if (queue.length > 0 || running.size > 0) {
+      throw new InferenceError("reload_busy",
+        "artifact activation requires an idle service");
+    }
+    cfg.artifactPath = path;
+    return reload();
+  }
+
   async function close(): Promise<void> {
     if (closed) return;
     closed = true;
@@ -1173,6 +1209,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     health,
     analyze,
     reload,
+    setArtifactPath,
     close,
     snapshot: () => ({ ...snapshot }),
   };

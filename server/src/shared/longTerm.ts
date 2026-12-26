@@ -1,0 +1,247 @@
+// 장기기록 비교 계약: 과거 사진 vs 현재 사진, 질문별 VLM 1회.
+//
+// 원칙:
+// - 과거 사진은 일일 통계·baseline에 절대 반영하지 않는다. checks와
+//   분리된 longterm_* 테이블만 쓴다.
+// - 날짜는 정확일/연월/미상을 구분하고, 미상을 임의 날짜로 만들지 않는다.
+// - VLM 결과는 strict schema + semantic validation을 통과해야만
+//   저장·표시한다. 촬영 조건 차이(조명/각도/거리/화질/표정/헤어/메이크업)를
+//   실제 변화와 분리해 보고하게 강제한다.
+// - 동의는 목적별 분리: 저장(photoStorage) / VLM 전송(vlmComparison) /
+//   학습(trainingUse) / 채점 전송(scoringTransmission, encoderContract).
+
+export const LONGTERM_QUESTIONS = [
+  {
+    id: "older",
+    text: "나 요즘 왜 이렇게 늙어 보이지?",
+    focus:
+      "나이 들어 보이는 인상의 변화 요인(피부 표현, 눈 밑·팔자 그림자, 헤어 볼륨·스타일, 표정·자세, 체형 인상, 촬영 조건)을 과거 사진과 비교해 설명하라. 실제 나이·건강 상태를 추정하지 마라.",
+  },
+  {
+    id: "head-size",
+    text: "나 요즘 왜 이렇게 머리가 커보이지?",
+    focus:
+      "머리가 커 보이는 인상의 요인(헤어 볼륨·실루엣, 어깨·상체 비율 인상, 카메라 거리·렌즈 왜곡, 각도, 옷 핏)을 과거 사진과 비교해 설명하라. 실제 머리 크기·신체 치수를 측정했다고 주장하지 마라.",
+  },
+  {
+    id: "uglier",
+    text: "나 요즘 왜 이렇게 못생겼지?",
+    focus:
+      "인상이 달라져 보이는 요인(헤어, 피부 표현, 표정, 자세, 착장 조화, 촬영 조건)을 과거 사진과 비교해 설명하라. 외모 등급을 매기거나 비하 표현을 쓰지 말고, 바꿀 수 있는 요소 중심으로 설명하라.",
+  },
+] as const;
+export type LongTermQuestionId = (typeof LONGTERM_QUESTIONS)[number]["id"];
+
+export function longTermQuestion(id: string) {
+  return LONGTERM_QUESTIONS.find((q) => q.id === id) ?? null;
+}
+
+export const LONGTERM_PROMPT_VERSION = "longterm-vlm-v1";
+export const LONGTERM_RESULT_SCHEMA_VERSION = "longterm-result-v1";
+
+export type DatePrecision = "exact" | "month" | "unknown";
+
+export interface PhotoDate {
+  precision: DatePrecision;
+  /** exact: YYYY-MM-DD, month: YYYY-MM, unknown: null */
+  dateKey: string | null;
+}
+
+export function validatePhotoDate(
+  precision: string,
+  dateKey: string | null,
+  todayKey: string,
+): { ok: true; date: PhotoDate } | { ok: false; message: string } {
+  if (precision === "unknown") {
+    if (dateKey != null) return { ok: false, message: "날짜 미상은 날짜를 함께 저장할 수 없어요." };
+    return { ok: true, date: { precision, dateKey: null } };
+  }
+  if (precision === "month") {
+    if (!dateKey || !/^\d{4}-(0[1-9]|1[0-2])$/.test(dateKey))
+      return { ok: false, message: "연월은 YYYY-MM 형식이어야 해요." };
+    if (dateKey > todayKey.slice(0, 7))
+      return { ok: false, message: "미래 날짜는 등록할 수 없어요." };
+    return { ok: true, date: { precision, dateKey } };
+  }
+  if (precision === "exact") {
+    if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey))
+      return { ok: false, message: "날짜는 YYYY-MM-DD 형식이어야 해요." };
+    const d = new Date(`${dateKey}T00:00:00Z`);
+    if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== dateKey)
+      return { ok: false, message: "유효하지 않은 날짜예요." };
+    if (dateKey > todayKey)
+      return { ok: false, message: "미래 날짜는 등록할 수 없어요." };
+    return { ok: true, date: { precision, dateKey } };
+  }
+  return { ok: false, message: "날짜 정확도가 올바르지 않아요." };
+}
+
+export function photoDateLabel(date: PhotoDate): string {
+  if (date.precision === "unknown" || !date.dateKey) return "날짜 미상";
+  if (date.precision === "month") {
+    const [y, m] = date.dateKey.split("-");
+    return `${y}년 ${Number(m)}월쯤`;
+  }
+  const [y, m, d] = date.dateKey.split("-");
+  return `${y}년 ${Number(m)}월 ${Number(d)}일`;
+}
+
+/** VLM 비교 결과 (strict). 핵심답변 → 변화 TOP3 → 개선 → 촬영조건 차이. */
+export interface LongTermChange {
+  factor: string;
+  observation: string;
+  /** 실제 변화 가능성 vs 촬영 조건 영향 구분 */
+  attribution: "likely_real" | "likely_capture" | "uncertain";
+  evidence: string;
+}
+export interface LongTermImprovement {
+  action: string;
+  reason: string;
+  estimatedMinutes: number | null;
+}
+export interface LongTermResult {
+  schemaVersion: typeof LONGTERM_RESULT_SCHEMA_VERSION;
+  questionId: LongTermQuestionId;
+  coreAnswer: string;
+  changesTop3: LongTermChange[];
+  improvements: LongTermImprovement[];
+  captureDifferences: string[];
+  limitations: string[];
+  confidence: number;
+}
+
+const FORBIDDEN_PATTERNS = [
+  /성형|시술|보톡스|필러|수술/,
+  /다이어트|살을 빼|체중을 줄/,
+  /진단|질환|질병|건강 상태가/,
+  /못생겼|추하|역겹/,
+  /\d+\s*살로 보|실제 나이/,
+];
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function str(v: unknown, min: number, max: number): v is string {
+  return typeof v === "string" && v.trim().length >= min && v.length <= max;
+}
+
+/**
+ * strict schema + semantic validation. zod 스키마를 통과해도 여기서
+ * 다시 검사한다: 질문 일치, TOP3 정확히 3개 이하·중복 factor 금지,
+ * 금지 표현(시술/진단/비하/나이 추정), 촬영조건 분리 존재.
+ */
+export function validateLongTermResult(
+  input: unknown,
+  questionId: LongTermQuestionId,
+): { ok: true; result: LongTermResult } | { ok: false; issues: string[] } {
+  const issues: string[] = [];
+  if (!isRecord(input)) return { ok: false, issues: ["result not object"] };
+  if (input.questionId !== questionId) issues.push("questionId mismatch");
+  if (!str(input.coreAnswer, 10, 600)) issues.push("coreAnswer invalid");
+  const changes = input.changesTop3;
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > 3) {
+    issues.push("changesTop3 must be 1..3");
+  } else {
+    const factors = new Set<string>();
+    for (const c of changes) {
+      if (!isRecord(c) || !str(c.factor, 1, 60) || !str(c.observation, 5, 400) ||
+          !str(c.evidence, 3, 300) ||
+          !["likely_real", "likely_capture", "uncertain"].includes(String(c.attribution))) {
+        issues.push("change item invalid");
+        break;
+      }
+      if (factors.has(c.factor)) issues.push("duplicate factor");
+      factors.add(c.factor);
+    }
+  }
+  const improvements = input.improvements;
+  if (!Array.isArray(improvements) || improvements.length < 1 || improvements.length > 5) {
+    issues.push("improvements must be 1..5");
+  } else {
+    for (const im of improvements) {
+      if (!isRecord(im) || !str(im.action, 3, 200) || !str(im.reason, 3, 300) ||
+          !(im.estimatedMinutes === null ||
+            (typeof im.estimatedMinutes === "number" &&
+              im.estimatedMinutes >= 1 && im.estimatedMinutes <= 1440))) {
+        issues.push("improvement item invalid");
+        break;
+      }
+    }
+  }
+  if (!Array.isArray(input.captureDifferences) ||
+      input.captureDifferences.length < 1 ||
+      !input.captureDifferences.every((s) => str(s, 3, 300))) {
+    issues.push("captureDifferences required (촬영 조건 분리 필수)");
+  }
+  if (!Array.isArray(input.limitations) ||
+      !input.limitations.every((s) => str(s, 3, 300))) {
+    issues.push("limitations invalid");
+  }
+  if (typeof input.confidence !== "number" ||
+      input.confidence < 0 || input.confidence > 1) {
+    issues.push("confidence invalid");
+  }
+  const allText = JSON.stringify(input);
+  for (const re of FORBIDDEN_PATTERNS) {
+    if (re.test(allText)) issues.push(`forbidden content: ${re.source}`);
+  }
+  if (issues.length) return { ok: false, issues };
+  return {
+    ok: true,
+    result: {
+      schemaVersion: LONGTERM_RESULT_SCHEMA_VERSION,
+      questionId,
+      coreAnswer: input.coreAnswer as string,
+      changesTop3: changes as LongTermChange[],
+      improvements: improvements as LongTermImprovement[],
+      captureDifferences: input.captureDifferences as string[],
+      limitations: input.limitations as string[],
+      confidence: input.confidence as number,
+    },
+  };
+}
+
+export function buildLongTermPrompt(args: {
+  questionId: LongTermQuestionId;
+  pastDate: PhotoDate;
+  currentDate: PhotoDate;
+}): string {
+  const q = longTermQuestion(args.questionId)!;
+  return [
+    `사용자 질문: "${q.text}"`,
+    "",
+    `첫 번째 이미지는 과거 사진(${photoDateLabel(args.pastDate)}), 두 번째 이미지는 현재 사진(${photoDateLabel(args.currentDate)})이다. 두 사진의 같은 사람을 비교하라.`,
+    q.focus,
+    "",
+    "규칙:",
+    "- 핵심 답변(coreAnswer)을 먼저 2~4문장으로 답하라. 단정하지 말고 관찰 근거를 함께 말하라.",
+    "- 변화 요인(changesTop3)은 최대 3개, 영향이 큰 순서로. 각 요인은 attribution으로 실제 변화 가능성(likely_real)/촬영 조건 영향(likely_capture)/판단 어려움(uncertain)을 구분하라.",
+    "- 촬영 조건 차이(captureDifferences)에 조명·각도·거리·렌즈·화질·표정·헤어·메이크업 차이를 실제 변화와 분리해 적어라. 차이가 없어 보여도 그 사실을 적어라.",
+    "- 개선(improvements)은 지금 바꿀 수 있는 것만: 헤어, 그루밍, 피부 표현, 자세, 착장, 촬영 방법. 시술·성형·다이어트·건강 진단은 제안하지 마라.",
+    "- 실제 나이, 건강 상태, 신체 치수를 추정하지 마라. 외모 등급·비하 표현을 쓰지 마라.",
+    "- 날짜가 미상/연월이면 기간을 단정하지 마라.",
+    "- confidence는 검증된 확률이 아니라 근거 충분성 heuristic(0..1)이다.",
+    "- 모든 텍스트는 한국어로 쓴다.",
+  ].join("\n");
+}
+
+/** cache key 재료. 사진 내용·날짜·질문·프롬프트·모델이 바뀌면 다른 결과다. */
+export function longTermCacheKeyMaterial(args: {
+  questionId: string;
+  pastSha256: string;
+  currentSha256: string;
+  pastDate: PhotoDate;
+  currentDate: PhotoDate;
+  modelVersion: string;
+}): Record<string, unknown> {
+  return {
+    schemaVersion: LONGTERM_RESULT_SCHEMA_VERSION,
+    promptVersion: LONGTERM_PROMPT_VERSION,
+    questionId: args.questionId,
+    pastSha256: args.pastSha256,
+    currentSha256: args.currentSha256,
+    pastDate: args.pastDate,
+    currentDate: args.currentDate,
+    modelVersion: args.modelVersion,
+  };
+}

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { memeMirrorUrl, memeScreamUrl, memeShrekUrl } from "./assets/memes";
+import {
+  analyzeInference,
+  inferenceEnabled,
+  type InferenceResult,
+} from "./inferenceClient";
+import { LongTermSection } from "./LongTerm";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -568,6 +574,31 @@ export function App() {
   });
   const visionConsentRef = useRef(visionConsent);
   visionConsentRef.current = visionConsent;
+  // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
+  const [scoringConsent, setScoringConsent] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("oemo-scoring-consent") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const scoringConsentRef = useRef(scoringConsent);
+  scoringConsentRef.current = scoringConsent;
+  const toggleScoringConsent = useCallback((next: boolean) => {
+    setScoringConsent(next);
+    try {
+      window.localStorage.setItem("oemo-scoring-consent", next ? "1" : "0");
+    } catch {
+      /* 세션 내 설정으로만 유지 */
+    }
+  }, []);
+  const [inference, setInference] = useState<{
+    measurementId: string;
+    phase: "running" | "done" | "error";
+    result: InferenceResult | null;
+    error: string | null;
+  } | null>(null);
+  const inferenceSeqRef = useRef(0);
   const toggleVisionConsent = useCallback((next: boolean) => {
     setVisionConsent(next);
     try {
@@ -1476,6 +1507,68 @@ export function App() {
               : null,
         });
         setScanning(false);
+        // 학습형 채점 (동의·활성화 시에만 전송). legacy 점수를 대체하지
+        // 않고 별도 카드로 표시한다. stale 응답은 seq로 버린다.
+        if (
+          inferenceEnabled() &&
+          scoringConsentRef.current &&
+          !guestSession &&
+          result.status !== "retake" &&
+          extraction.box
+        ) {
+          const seq = ++inferenceSeqRef.current;
+          const headBox = extraction.box;
+          setInference({
+            measurementId,
+            phase: "running",
+            result: null,
+            error: null,
+          });
+          const localFeatures: Record<string, number | null> = {};
+          for (const key of [
+            "cheekWidthRatio",
+            "lowerFaceWidth",
+            "jawSharpness",
+            "eyeOpenness",
+            "rednessAreaRatio",
+            "blemishAreaRatio",
+            "skinTexture",
+            "glossDeviation",
+          ]) {
+            const m = extraction.measured[key];
+            localFeatures[key] =
+              m && m.valid && isNum(m.value) ? m.value : null;
+          }
+          void analyzeInference({
+            measurementId,
+            canvas,
+            box: headBox,
+            gender: genderRef.current,
+            localFeatures,
+          })
+            .then((r) => {
+              if (inferenceSeqRef.current !== seq) return; // stale
+              setInference({
+                measurementId,
+                phase: "done",
+                result: r,
+                error: null,
+              });
+            })
+            .catch((e: unknown) => {
+              if (inferenceSeqRef.current !== seq) return; // stale
+              setInference({
+                measurementId,
+                phase: "error",
+                result: null,
+                error:
+                  e instanceof Error ? e.message : "학습형 분석에 실패했어요.",
+              });
+            });
+        } else {
+          inferenceSeqRef.current += 1;
+          setInference(null);
+        }
         dispatchVisionJob({ type: "local_ready", consent: consentAtCapture });
         setVision((prev) => ({
           ...prev,
@@ -2611,6 +2704,39 @@ export function App() {
       </button>
     </div>
   );
+  const scoringToggle = inferenceEnabled() ? (
+    <div className="ai-toggle-row">
+      <div className="ai-toggle-text">
+        <b>학습형 점수 전송</b>
+        <span>
+          {scoringConsent
+            ? "켜짐 · 사진을 서버 모델로 보내 학습형 점수를 따로 받아요"
+            : "꺼짐 · 사진이 채점 서버로 전송되지 않아요"}
+        </span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={scoringConsent}
+        aria-label="학습형 점수 전송"
+        className={"switch" + (scoringConsent ? " on" : "")}
+        onClick={() => {
+          if (!scoringConsent && guestSession) {
+            toast("학습형 점수는 로그인 후 이용할 수 있어요.");
+            return;
+          }
+          toggleScoringConsent(!scoringConsent);
+          toast(
+            !scoringConsent
+              ? "학습형 점수 전송을 켰어요. 다음 촬영부터 적용돼요"
+              : "학습형 점수 전송을 껐어요",
+          );
+        }}
+      >
+        <span className="switch-knob" aria-hidden="true" />
+      </button>
+    </div>
+  ) : null;
   const aiDetails = (
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
@@ -2985,6 +3111,43 @@ export function App() {
               onFeedback={submitFeedback}
               visionConfigured={visionConfigured}
             />
+          )}
+          {!viewingRecord && inference && (
+            <section
+              className="glass-card inference-card"
+              aria-label="학습형 점수"
+            >
+              <h4 className="advisor-h4">학습형 점수</h4>
+              {inference.phase === "running" ? (
+                <p className="evidence" role="status">
+                  서버 모델이 분석 중이에요…
+                </p>
+              ) : inference.phase === "error" ? (
+                <p className="evidence">{inference.error}</p>
+              ) : inference.result?.status === "ok" &&
+                inference.result.score != null ? (
+                <>
+                  <p className="inference-score">
+                    {Math.round(inference.result.score)}
+                    <span className="score-unit">점</span>
+                  </p>
+                  <p className="evidence">
+                    학습형 모델 점수예요. 위 기본 점수와는 별도로 봐주세요.
+                    {inference.result.model?.modelVersion
+                      ? ` (${inference.result.model.modelVersion})`
+                      : ""}
+                  </p>
+                </>
+              ) : (
+                <p className="evidence">
+                  지금은 학습형 모델을 사용할 수 없어요
+                  {inference.result?.reason
+                    ? ` (${inference.result.reason})`
+                    : ""}
+                  . 기본 점수는 그대로예요.
+                </p>
+              )}
+            </section>
           )}
           {viewingRecord && (
             <p className="evidence" style={{ marginTop: 12 }}>
@@ -3484,7 +3647,10 @@ export function App() {
       >
         사진으로 check
       </button>
-        <div className="ai-box ai-box-compact">{aiToggle}</div>
+        <div className="ai-box ai-box-compact">
+          {aiToggle}
+          {scoringToggle}
+        </div>
       </div>
       {aiDetails}
 
@@ -3759,7 +3925,8 @@ export function App() {
         ) : (
           <>
             {recentChart.length > 0 ? (
-              <>
+              <details className="fold chart-fold">
+                <summary>느좋력 그래프 보기</summary>
                 <div
                   className={"chart" + (historyRange === 30 ? " chart-dense" : "")}
                   role="img"
@@ -3791,7 +3958,7 @@ export function App() {
                     </span>
                   ))}
                 </div>
-              </>
+              </details>
             ) : (
               <div className="empty">최근 {historyRange}일 기록이 없어요.</div>
             )}
@@ -3872,6 +4039,7 @@ export function App() {
         )}
       </section>
 
+      <LongTermSection toast={toast} guest={guestSession} />
     </div>
   );
 
@@ -3923,6 +4091,7 @@ export function App() {
       <section className="section" aria-labelledby="aiTitle">
         <h2 id="aiTitle" className="sr-only">AI 맞춤 스타일링 설정</h2>
         {aiToggle}
+        {scoringToggle}
         {aiDetails}
       </section>
 

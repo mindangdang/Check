@@ -103,6 +103,22 @@ export function limitsForAction(
   name: string,
   env: Record<string, string | undefined>,
 ): ActionLimits {
+  if (name === "compareLongTerm") {
+    // VLM 1회 호출. Vision과 같은 비용 캡 버킷을 쓴다.
+    return {
+      bucket: "vision",
+      bodyBytes: 64 * KB,
+      perUserPerMinute: envInt(env, "VISION_RATE_PER_MINUTE", 6),
+      perIpPerMinute: envInt(env, "VISION_IP_RATE_PER_MINUTE", 12),
+    };
+  }
+  if (
+    name === "registerLongTermPhoto" ||
+    name === "replaceLongTermPhoto" ||
+    name === "importCanonicalArtifact"
+  ) {
+    return { bucket: "write", bodyBytes: 2 * MB, perUserPerMinute: 30, perIpPerMinute: 90 };
+  }
   if (name === "analyzeStyleVision") {
     return {
       bucket: "vision",

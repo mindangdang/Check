@@ -217,3 +217,18 @@ curl -s https://<도메인>/config.js # 로그인 공개 설정 (secret 없음)
 - [ ] Training Studio: 비관리자 계정에서 관리자 액션 차단,
       활성화/rollback 동작
 - [ ] staging 링크 토큰 없이 접근 시 차단, production에서 staging 거부
+
+## 12. 학습형 inference / 장기기록 (2026-12-26 배선)
+
+상세: [AI-INTEGRATION.md](AI-INTEGRATION.md). 활성화 전제 조건:
+
+- [ ] 권리 확보 실사진 + 라벨링 (성별별 목표 각 50장 이상) —
+      없으면 `TRAINING_DATA_REQUIRED` 유지, 가짜 점수 금지
+- [ ] `clip_pipeline.py` 학습 → 품질·편향 검증 → artifact status를
+      `QUALITY_VALIDATED` 이상으로 export
+- [ ] Training Studio에서 import → 활성화, `/api/inference/health` 확인
+- [ ] Docker 이미지 빌드 확인 (vision provisioning 포함):
+      `docker build -f standalone/Dockerfile .`
+- [ ] Vision 키는 제공자 설정(Vercel/Railway env)에만 설정 — 채팅 금지.
+      키가 없으면 장기기록 비교와 AI 맞춤은 비활성으로 표시된다
+- [ ] 실기기에서 채점 동의 토글·학습형 카드·장기기록 등록/비교 확인

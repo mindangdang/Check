@@ -1,0 +1,4 @@
+# inference worker 전용 (Docker 이미지). 학습/tokenizer 의존성 제외.
+numpy>=1.26,<3
+Pillow>=10.0
+onnxruntime>=1.17

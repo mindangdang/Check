@@ -56,6 +56,10 @@ from types import SimpleNamespace
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from encoder_contract import (  # noqa: E402
+    CROP_PAD, CROP_VERSION, ENCODERS, LOCAL_FEATURE_KEYS, get_encoder)
+
 ROOT = Path(__file__).resolve().parent
 MODELS = ROOT / "models"
 
@@ -85,12 +89,15 @@ IMAGE_LIMITS = {
     "exifTranspose": True,
     "validationVersion": "image-validation-v1",
 }
+# head-crop-v1: inference_worker와 동일 패딩/반올림 (golden parity).
+# 구 head-aware-v1(0.45/0.60/0.40)은 추론 crop과 달라 폐기했다.
 CROP_CONFIG = {
     "mode": "auto",  # auto | head-aware | center
-    "version": "head-aware-v1",
-    "marginXRatio": 0.45,
-    "marginTopRatio": 0.60,
-    "marginBottomRatio": 0.40,
+    "version": CROP_VERSION,
+    "marginLeftRatio": CROP_PAD["left"],
+    "marginRightRatio": CROP_PAD["right"],
+    "marginTopRatio": CROP_PAD["top"],
+    "marginBottomRatio": CROP_PAD["bottom"],
     "targetAspect": 1.0,
     "noFaceBboxMode": "center-square",
 }
@@ -123,6 +130,54 @@ URLS = {
     "clip-full-fp32.onnx": f"https://huggingface.co/{MANIFEST['onnxSource']}/resolve/{MANIFEST['onnxRevision']}/onnx/model.onnx",
     "clip-full-int8.onnx": f"https://huggingface.co/{MANIFEST['onnxSource']}/resolve/{MANIFEST['onnxRevision']}/onnx/model_int8.onnx",
 }
+
+ENCODER_ID = "clip-vit-b-32"
+CONTRACT = ENCODERS[ENCODER_ID]
+_CLIP_MANIFEST = MANIFEST
+
+
+def _manifest_files(contract):
+    """provision manifest에서 파일 checksum을 읽는다 (없으면 빈 dict)."""
+    for name in (f"manifest-{contract['encoderId']}.json", "manifest.json"):
+        path = MODELS / name
+        if path.exists():
+            try:
+                data = json.loads(path.read_text())
+            except Exception:
+                continue
+            if data.get("modelId") in (None, contract["modelId"]):
+                out = {}
+                for k, v in (data.get("files") or {}).items():
+                    out[k] = v.get("sha256") if isinstance(v, dict) else v
+                return out
+    return {}
+
+
+def set_encoder(encoder_id):
+    """활성 encoder 계약 전환. dim/전처리/manifest가 함께 바뀐다.
+    학습·추론·semantic·ablation이 같은 계약을 쓰도록 프로세스 전역으로 둔다."""
+    global ENCODER_ID, CONTRACT, EMBEDDING_DIM, MANIFEST
+    CONTRACT = get_encoder(encoder_id)
+    ENCODER_ID = encoder_id
+    EMBEDDING_DIM = CONTRACT["embeddingDim"]
+    if encoder_id == "clip-vit-b-32":
+        MANIFEST = _CLIP_MANIFEST
+    else:
+        MANIFEST = {
+            "encoderId": CONTRACT["encoderId"],
+            "modelId": CONTRACT["modelId"],
+            "revision": CONTRACT["revision"],
+            "onnxSource": CONTRACT["onnxSource"],
+            "onnxRevision": CONTRACT["onnxRevision"],
+            "embeddingDim": EMBEDDING_DIM,
+            "preprocessing": CONTRACT["preprocessing"],
+            "preprocessingVersion": CONTRACT["preprocessingVersion"],
+            "cropVersion": CROP_VERSION,
+            "license": CONTRACT["license"],
+            "deploymentRestriction": CONTRACT["deploymentRestriction"],
+            "files": _manifest_files(CONTRACT),
+        }
+    return CONTRACT
 
 
 # ---------- 오류 (오류코드 명시 예외) ----------
@@ -425,19 +480,18 @@ def head_aware_crop(img, face_bbox=None, crop_config=None):
         applied = "center" if mode == "center" else "center-no-face-bbox"
     else:
         fx, fy, fw, fh = face_px["x"], face_px["y"], face_px["width"], face_px["height"]
-        ex0 = fx - cfg["marginXRatio"] * fw
-        ex1 = fx + fw + cfg["marginXRatio"] * fw
+        ex0 = fx - cfg.get("marginLeftRatio", CROP_PAD["left"]) * fw
+        ex1 = fx + fw + cfg.get("marginRightRatio", CROP_PAD["right"]) * fw
         ey0 = fy - cfg["marginTopRatio"] * fh
         ey1 = fy + fh + cfg["marginBottomRatio"] * fh
         side = max(ex1 - ex0, ey1 - ey0)
         side = min(side, float(min(width, height)))
+        # worker head_crop_box와 동일: ceil side + floor 중심, 정사각형 보장
+        side_px = int(math.ceil(side))
         cx, cy = (ex0 + ex1) / 2, (ey0 + ey1) / 2
-        left = min(max(cx - side / 2, 0.0), width - side)
-        top = min(max(cy - side / 2, 0.0), height - side)
-        box = (int(round(left)), int(round(top)),
-               int(round(left + side)), int(round(top + side)))
-        box = (max(0, box[0]), max(0, box[1]),
-               min(width, max(box[2], box[0] + 1)), min(height, max(box[3], box[1] + 1)))
+        left = int(min(max(math.floor(cx - side_px / 2), 0), width - side_px))
+        top = int(min(max(math.floor(cy - side_px / 2), 0), height - side_px))
+        box = (left, top, left + side_px, top + side_px)
         applied = "head-aware"
     cropped = img.crop(box)
     info = {
@@ -454,38 +508,56 @@ def head_aware_crop(img, face_bbox=None, crop_config=None):
 
 
 def preprocess(img):
-    """공식 CLIP 전처리: resize shortest 224 bicubic → center crop 224 → 정규화."""
+    """계약 전처리 (inference_worker.preprocess와 동일 수학, golden parity).
+    CLIP: shortest 224 bicubic → center crop. SigLIP2: 224x224 bilinear."""
     from PIL import Image
 
     if img.mode != "RGB":
         _fail(ImageValidationError, "IMAGE_MODE_NOT_RGB",
               f"preprocess 입력은 RGB여야 함 (validate_image 경유): {img.mode}")
-    mean = np.array(MANIFEST["preprocessing"]["mean"], dtype=np.float32)
-    std = np.array(MANIFEST["preprocessing"]["std"], dtype=np.float32)
+    pre = CONTRACT["preprocessing"]
+    size = int(pre["size"])
+    resample = Image.BICUBIC if pre["resample"] == "bicubic" else Image.BILINEAR
+    mean = np.array(pre["mean"], dtype=np.float32)
+    std = np.array(pre["std"], dtype=np.float32)
     w, h = img.size
     if min(w, h) < 1:
         _fail(ImageValidationError, "IMAGE_DIMENSIONS_TOO_SMALL", f"이미지 크기 오류: {img.size}")
-    s = 224 / min(w, h)
-    img = img.resize((max(224, round(w * s)), max(224, round(h * s))), Image.BICUBIC)
-    w, h = img.size
-    l, t = (w - 224) // 2, (h - 224) // 2
-    a = np.asarray(img.crop((l, t, l + 224, t + 224)), dtype=np.float32) / 255.0
+    if pre["crop"] == "center":
+        scale = size / min(w, h)
+        img = img.resize((max(size, round(w * scale)),
+                          max(size, round(h * scale))), resample)
+        w, h = img.size
+        l, t = (w - size) // 2, (h - size) // 2
+        cropped = img.crop((l, t, l + size, t + size))
+    else:
+        cropped = img.resize((size, size), resample)
+    a = np.asarray(cropped, dtype=np.float32) / 255.0
     return ((a - mean) / std).transpose(2, 0, 1)[None]
 
 
 # ---------- feature config / embedding cache ----------
-def feature_config(quant="fp32", crop_config=None):
+def feature_config(quant="fp32", crop_config=None, layout=None):
     if quant not in ("fp32", "int8"):
         _fail(PipelineError, "INVALID_QUANTIZATION", f"quant는 fp32|int8: {quant!r}")
-    model_file = f"clip-vision-{quant}.onnx"
+    if ENCODER_ID == "clip-vit-b-32":
+        model_file = f"clip-vision-{quant}.onnx"
+    else:
+        if quant != "fp32":
+            _fail(PipelineError, "INVALID_QUANTIZATION",
+                  f"{ENCODER_ID}는 fp32 자산만 provisioning됨: {quant!r}")
+        model_file = CONTRACT["visionFile"]
+    files = _manifest_files(CONTRACT) or MANIFEST.get("files") or {}
     return {
-        "encoderId": MANIFEST["modelId"],
+        "encoderId": ENCODER_ID,
+        "modelId": MANIFEST["modelId"],
         "encoderRevision": MANIFEST["revision"],
         "onnxSource": MANIFEST["onnxSource"],
         "onnxRevision": MANIFEST["onnxRevision"],
         "modelFile": model_file,
-        "modelChecksum": MANIFEST["files"][model_file],
+        "modelChecksum": files.get(model_file),
         "quant": quant,
+        "layout": layout or {"semantic": False, "local": False},
         "preprocessing": {
             **MANIFEST["preprocessing"],
             "version": MANIFEST["preprocessingVersion"],
@@ -575,22 +647,49 @@ def _write_cache(cache_dir, key, material, embedding):
     atomic_write_json(Path(cache_dir) / f"{key}.json", meta)
 
 
-def load_session(quant="fp32", verify_checksum=True):
+def load_session(quant="fp32", verify_checksum=True, model_file=None):
     import onnxruntime as ort
 
     if quant not in ("fp32", "int8"):
         _fail(PipelineError, "INVALID_QUANTIZATION", f"quant는 fp32|int8: {quant!r}")
-    p = MODELS / f"clip-vision-{quant}.onnx"
+    name = model_file or (
+        f"clip-vision-{quant}.onnx" if ENCODER_ID == "clip-vit-b-32"
+        else CONTRACT["visionFile"])
+    p = MODELS / name
     if not p.exists():
         _fail(PipelineError, "MODEL_NOT_FOUND",
-              "모델 없음: 먼저 `clip_pipeline.py download` 실행", {"path": str(p)})
+              "모델 없음: 먼저 `provision_encoder.py --encoder "
+              f"{ENCODER_ID}` 실행", {"path": str(p)})
     if verify_checksum:
-        got = sha256(p)
-        want = MANIFEST["files"][p.name]
-        if got != want:
-            _fail(PipelineError, "MODEL_CHECKSUM_MISMATCH",
-                  f"모델 checksum 불일치 {p.name}: {got} != {want}", {"path": str(p)})
-    return ort.InferenceSession(str(p), providers=["CPUExecutionProvider"])
+        files = _manifest_files(CONTRACT) or MANIFEST.get("files") or {}
+        want = files.get(p.name)
+        if want:
+            got = sha256(p)
+            if got != want:
+                _fail(PipelineError, "MODEL_CHECKSUM_MISMATCH",
+                      f"모델 checksum 불일치 {p.name}: {got} != {want}",
+                      {"path": str(p)})
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return ort.InferenceSession(str(p), sess_options=opts,
+                                providers=["CPUExecutionProvider"])
+
+
+def run_vision_session(sess, pixel_values):
+    """pooler/image_embeds 2D 출력을 골라 embedding 1개를 반환한다."""
+    outputs = sess.get_outputs()
+    chosen = None
+    for out in outputs:
+        shape = out.shape or []
+        if len(shape) == 2 and shape[-1] == EMBEDDING_DIM:
+            chosen = out.name
+            if out.name in ("pooler_output", "image_embeds"):
+                break
+    if chosen is None:
+        chosen = outputs[0].name
+    return sess.run([chosen], {"pixel_values": pixel_values})[0][0]
 
 
 def _validate_encoder_output(y, source):
@@ -608,7 +707,7 @@ def embed_images(paths, quant="fp32", face_bboxes=None, crop_config=None,
                  cache_dir=None, encoder=None, return_report=False):
     """이미지 검증 → head-aware crop → cache(검증된 hit만) → encoder.
 
-    encoder: PIL Image -> 512d vector callable (테스트 주입용). None이면
+    encoder: PIL Image -> embedding vector callable (테스트 주입용). None이면
     ONNX session을 cache miss가 있을 때만 lazy load한다."""
     config = feature_config(quant, crop_config)
     cache_dir = Path(cache_dir) if cache_dir else ROOT / "data" / "embedding-cache"
@@ -639,7 +738,7 @@ def embed_images(paths, quant="fp32", face_bboxes=None, crop_config=None,
             else:
                 if sess is None:
                     sess = load_session(quant)
-                y = sess.run(None, {"pixel_values": preprocess(cropped)})[0][0]
+                y = run_vision_session(sess, preprocess(cropped))
             emb = _validate_encoder_output(y, str(path))
             _write_cache(cache_dir, key, material, emb)
             out.append(emb)
@@ -1369,7 +1468,88 @@ def semantic_normalization(train_samples, embs, bank):
             "estimatedOn": "train split only"}
 
 
-# ---------- ablation F0-F3 ----------
+# ---------- local feature (ablation F4/F5, layout local) ----------
+def local_feature_row(sample):
+    """sample.localFeatures dict -> (values, mask). 결측은 mask 0."""
+    lf = sample.get("localFeatures") or {}
+    values, mask = [], []
+    for key in LOCAL_FEATURE_KEYS:
+        v = lf.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and math.isfinite(float(v)):
+            values.append(float(v)); mask.append(1.0)
+        else:
+            values.append(0.0); mask.append(0.0)
+    return values, mask
+
+
+def has_local_features(samples):
+    return any(any(m == 1.0 for m in local_feature_row(s)[1])
+               for s in samples)
+
+
+def local_normalization(train_samples):
+    """local feature mean/std는 train split에서만 추정한다."""
+    if not train_samples or not has_local_features(train_samples):
+        return {"status": "NOT_COMPUTED", "featureNames": list(LOCAL_FEATURE_KEYS),
+                "mean": None, "std": None, "trainCount": 0}
+    rows, masks = [], []
+    for s in train_samples:
+        v, m = local_feature_row(s)
+        rows.append(v); masks.append(m)
+    rows = np.array(rows); masks = np.array(masks)
+    mean, std = [], []
+    for j in range(len(LOCAL_FEATURE_KEYS)):
+        vals = rows[masks[:, j] == 1.0, j]
+        mean.append(float(vals.mean()) if len(vals) else 0.0)
+        std.append(float(vals.std()) if len(vals) and vals.std() > 0 else 1.0)
+    return {"status": "COMPUTED", "featureNames": list(LOCAL_FEATURE_KEYS),
+            "mean": mean, "std": std, "stdFloor": 1e-6,
+            "trainCount": len(train_samples),
+            "estimatedOn": "train split only"}
+
+
+def local_feature_vector(sample, norm):
+    values, mask = local_feature_row(sample)
+    mean = np.array(norm["mean"], dtype=np.float64)
+    std = np.maximum(np.array(norm["std"], dtype=np.float64), 1e-6)
+    standardized = (np.array(values) - mean) / std * np.array(mask)
+    return np.concatenate([standardized, np.array(mask)])
+
+
+def build_feature_vectors(samples, embs, layout, semantic_bank=None,
+                          semantic_norm=None, local_norm=None):
+    """layout대로 {sampleId: feature vector}. worker build_feature_vector와
+    같은 순서: [embedding, semantic?, local value+mask?]."""
+    out = {}
+    for s in samples:
+        parts = [np.asarray(embs[s["id"]], dtype=np.float64)]
+        if layout.get("semantic"):
+            vals = semantic_features(embs[s["id"]], semantic_bank)
+            mean = np.array(semantic_norm["mean"], dtype=np.float64)
+            std = np.maximum(np.array(semantic_norm["std"], dtype=np.float64), 1e-6)
+            parts.append((vals - mean) / std)
+        if layout.get("local"):
+            parts.append(local_feature_vector(s, local_norm))
+        out[s["id"]] = np.concatenate(parts)
+    return out
+
+
+def feature_dim_for_layout(layout, semantic_count=0):
+    return (EMBEDDING_DIM
+            + (semantic_count if layout.get("semantic") else 0)
+            + (2 * len(LOCAL_FEATURE_KEYS) if layout.get("local") else 0))
+
+
+LAYOUTS = {
+    "embedding": {"semantic": False, "local": False},
+    "embedding+semantic": {"semantic": True, "local": False},
+    "embedding+local": {"semantic": False, "local": True},
+    "embedding+semantic+local": {"semantic": True, "local": True},
+}
+
+
+# ---------- ablation F0-F6 ----------
 def run_ablation(samples, pairs, anchors, embs, sp, semantic_bank=None,
                  epochs=300, seed=42, min_train_pairs=MIN_TRAIN_PAIRS,
                  min_val_pairs=MIN_VAL_PAIRS,
@@ -1439,7 +1619,58 @@ def run_ablation(samples, pairs, anchors, embs, sp, semantic_bank=None,
             "status": "NOT_RUN", "reason": "SEMANTIC_BANK_NOT_COMPUTED",
             "featureDim": EMBEDDING_DIM + len(SEMANTIC_FEATURES),
             "valPairAccuracy": None, "testPairAccuracy": None}
+    # F4 local-only / F5 embedding+local / F6 embedding+semantic+local.
+    # local feature가 없으면 지어내지 않고 NOT_RUN으로 보고한다.
+    if has_local_features(train_samples):
+        lnorm = local_normalization(train_samples)
+        local_only = {s["id"]: local_feature_vector(s, lnorm) for s in samples}
+        head, _ = train_head("linear", within["train"], local_only,
+                             within["val"], epochs=epochs, seed=seed,
+                             min_train_pairs=min_train_pairs)
+        results["F4"] = {
+            "definition": "linear head on local features only (value+mask)",
+            "localNormalization": lnorm,
+            **evaluate_variant(head, 2 * len(LOCAL_FEATURE_KEYS), local_only)}
+        emb_local = build_feature_vectors(
+            samples, embs, {"semantic": False, "local": True},
+            local_norm=lnorm)
+        head, _ = train_head("linear", within["train"], emb_local,
+                             within["val"], epochs=epochs, seed=seed,
+                             min_train_pairs=min_train_pairs)
+        results["F5"] = {
+            "definition": "linear head on embedding + local features",
+            "localNormalization": lnorm,
+            **evaluate_variant(
+                head, EMBEDDING_DIM + 2 * len(LOCAL_FEATURE_KEYS), emb_local)}
+        if semantic_bank and semantic_bank.get("status") == "COMPUTED":
+            snorm = semantic_normalization(train_samples, embs, semantic_bank)
+            full = build_feature_vectors(
+                samples, embs, {"semantic": True, "local": True},
+                semantic_bank, snorm, lnorm)
+            head, _ = train_head("linear", within["train"], full,
+                                 within["val"], epochs=epochs, seed=seed,
+                                 min_train_pairs=min_train_pairs)
+            results["F6"] = {
+                "definition": "linear head on embedding + semantic + local",
+                **evaluate_variant(
+                    head,
+                    EMBEDDING_DIM + len(semantic_bank["features"])
+                    + 2 * len(LOCAL_FEATURE_KEYS), full)}
+        else:
+            results["F6"] = {"definition": "embedding + semantic + local",
+                             "status": "NOT_RUN",
+                             "reason": "SEMANTIC_BANK_NOT_COMPUTED",
+                             "valPairAccuracy": None, "testPairAccuracy": None}
+    else:
+        for name, definition in (
+                ("F4", "linear head on local features only (value+mask)"),
+                ("F5", "linear head on embedding + local features"),
+                ("F6", "linear head on embedding + semantic + local")):
+            results[name] = {"definition": definition, "status": "NOT_RUN",
+                             "reason": "LOCAL_FEATURES_MISSING",
+                             "valPairAccuracy": None, "testPairAccuracy": None}
     return {"ablationVersion": ABLATION_VERSION,
+            "encoderId": ENCODER_ID, "embeddingDim": EMBEDDING_DIM,
             "semanticStatus": (semantic_bank or {}).get("status", "NOT_COMPUTED"),
             "crossSplitPairsExcluded": len(cross),
             "split": split_report(samples, pairs, anchors, sp, seed),
@@ -1535,10 +1766,22 @@ def build_artifact(head, calibration, evaluation, semantic_bank, config,
                    normalization, dataset_info, provenance=None):
     """schemaVersion/manifest/featureConfig/normalization/semantic/head/
     calibration/evaluation + SHA256 canonical checksum을 갖춘 artifact."""
+    layout = (config or {}).get("layout") or {"semantic": False, "local": False}
+    manifest = {
+        **MANIFEST,
+        "encoderId": ENCODER_ID,
+        "cropVersion": CROP_VERSION,
+        "modelVersion": (provenance or {}).get("modelVersion")
+        or f"{ENCODER_ID}-{(head or {}).get('kind', 'head')}",
+        # 실데이터 품질 검증 전에는 READY_FOR_ACTIVATION으로 표시하지 않는다.
+        "status": (provenance or {}).get("status", "MODEL_TRAINED"),
+        "quantization": (config or {}).get("quant", "fp32"),
+        "modelFile": (config or {}).get("modelFile"),
+    }
     artifact = {
         "schemaVersion": SCHEMA_VERSION,
-        "artifactKind": "clip-preference-head",
-        "manifest": MANIFEST,
+        "artifactKind": "preference-head",
+        "manifest": manifest,
         "featureConfig": config,
         "normalization": normalization,
         "semantic": semantic_bank,
@@ -1569,9 +1812,15 @@ def verify_artifact(artifact):
         if section not in artifact:
             _fail(ArtifactError, "ARTIFACT_SECTION_MISSING",
                   f"artifact 필수 section 없음: {section}", {"section": section})
-    if artifact["manifest"].get("embeddingDim") != EMBEDDING_DIM:
+    manifest_dim = artifact["manifest"].get("embeddingDim")
+    if not isinstance(manifest_dim, int) or manifest_dim <= 0:
         _fail(ArtifactError, "ARTIFACT_MANIFEST_INVALID",
-              f"manifest.embeddingDim은 {EMBEDDING_DIM} 필수")
+              "manifest.embeddingDim 양의 정수 필수")
+    # 검증은 artifact가 선언한 encoder 계약 기준으로 한다.
+    declared = ENCODERS.get(artifact["manifest"].get("encoderId") or "")
+    if declared and manifest_dim != declared["embeddingDim"]:
+        _fail(ArtifactError, "ARTIFACT_MANIFEST_INVALID",
+              f"manifest.embeddingDim {manifest_dim} != 계약 {declared['embeddingDim']}")
     config = artifact["featureConfig"]
     for key in ("encoderId", "encoderRevision", "modelChecksum", "quant",
                 "preprocessing", "crop", "featureSchemaVersion", "embeddingDim"):
@@ -1580,21 +1829,34 @@ def verify_artifact(artifact):
                   f"featureConfig 필수 key 없음: {key}", {"key": key})
     head = artifact["head"]
     kind = head.get("kind") if isinstance(head, dict) else None
+    layout = config.get("layout") or {"semantic": False, "local": False}
+    semantic_count = len((artifact.get("semantic") or {}).get("features") or [])
+    feature_dim = (manifest_dim
+                   + (semantic_count if layout.get("semantic") else 0)
+                   + (2 * len(LOCAL_FEATURE_KEYS) if layout.get("local") else 0))
+    if layout.get("semantic") and \
+            (artifact.get("semantic") or {}).get("status") != "COMPUTED":
+        _fail(ArtifactError, "ARTIFACT_SEMANTIC_INVALID",
+              "layout.semantic인데 semantic bank가 COMPUTED가 아님")
     if kind == "linear":
-        if len(head.get("weights") or []) != EMBEDDING_DIM:
+        if len(head.get("weights") or []) != feature_dim:
             _fail(ArtifactError, "ARTIFACT_HEAD_INVALID",
-                  f"linear weights 길이는 {EMBEDDING_DIM} 필수")
+                  f"linear weights 길이는 layout featureDim {feature_dim} 필수")
     elif kind == "mlp":
         w1 = head.get("w1") or []
-        if not w1 or len(w1[0]) != EMBEDDING_DIM:
+        if not w1 or len(w1[0]) != feature_dim:
             _fail(ArtifactError, "ARTIFACT_HEAD_INVALID",
-                  f"mlp w1 입력 dim은 {EMBEDDING_DIM} 필수")
+                  f"mlp w1 입력 dim은 layout featureDim {feature_dim} 필수")
     elif kind == "prototype":
+        if layout.get("semantic") or layout.get("local"):
+            _fail(ArtifactError, "ARTIFACT_HEAD_INVALID",
+                  "prototype head는 embedding layout만 지원")
         for tier in ("positive", "ordinary"):
-            vec = (head.get(tier) or {}).get("all")
+            table = head.get(tier) or {}
+            vec = table.get("all") or table.get("common") or table.get("null")
             if not vec or len(vec) != EMBEDDING_DIM:
                 _fail(ArtifactError, "ARTIFACT_HEAD_INVALID",
-                      f"prototype {tier}.all 길이는 {EMBEDDING_DIM} 필수")
+                      f"prototype {tier} common 길이는 {EMBEDDING_DIM} 필수")
     else:
         _fail(ArtifactError, "HEAD_KIND_UNSUPPORTED", f"지원하지 않는 head kind: {kind!r}")
     calib = artifact["calibration"]
@@ -1606,9 +1868,9 @@ def verify_artifact(artifact):
     if semantic.get("status") == "COMPUTED":
         for feat in semantic.get("features", []):
             for key in ("positivePrototype", "negativePrototype", "direction"):
-                if not feat.get(key) or len(feat[key]) != EMBEDDING_DIM:
+                if not feat.get(key) or len(feat[key]) != manifest_dim:
                     _fail(ArtifactError, "ARTIFACT_SEMANTIC_INVALID",
-                          f"semantic {feat.get('name')}.{key} 길이는 {EMBEDDING_DIM} 필수")
+                          f"semantic {feat.get('name')}.{key} 길이는 {manifest_dim} 필수")
     checksum = artifact["checksum"]
     if checksum.get("algorithm") != "SHA-256" or not checksum.get("value"):
         _fail(ArtifactError, "ARTIFACT_CHECKSUM_INVALID", "checksum algorithm/value 필수")
@@ -1770,6 +2032,7 @@ def cmd_download(_a):
 
 
 def _prepare(a, need_embeddings=True):
+    set_encoder(getattr(a, "encoder", None) or "clip-vit-b-32")
     samples, pairs, anchors = load_dataset(a.data)
     report = validate_dataset(samples, pairs, anchors)
     if getattr(a, "check_images", False):
@@ -1792,8 +2055,14 @@ def _prepare(a, need_embeddings=True):
         ctx.config = ctx.provenance.get("featureConfig") or feature_config(
             getattr(a, "quant", "fp32"), crop_cfg)
     text_path = getattr(a, "text_embeddings", None)
-    ctx.semantic_bank = build_semantic_bank(
-        load_text_embeddings(text_path) if text_path else None)
+    if text_path:
+        ctx.semantic_bank = build_semantic_bank(load_text_embeddings(text_path))
+    elif getattr(a, "semantic_generate", False):
+        ctx.semantic_bank = build_semantic_bank(
+            generate_text_embeddings(semantic_prompts()))
+    else:
+        ctx.semantic_bank = build_semantic_bank(None)
+    ctx.layout = LAYOUTS[getattr(a, "layout", None) or "embedding"]
     return ctx
 
 
@@ -1801,7 +2070,32 @@ def _normalization(ctx):
     train_samples = [s for s in ctx.samples if s["subjectGroupId"] in ctx.sp["train"]]
     return {"embedding": "l2",
             "semantic": semantic_normalization(train_samples, ctx.embs, ctx.semantic_bank),
+            "local": local_normalization(train_samples),
             "score": "100*sigmoid((z-center)/temperature)"}
+
+
+def _feature_vectors_for(ctx):
+    """ctx.layout 기준 학습 feature. semantic/local 통계는 train split만."""
+    layout = getattr(ctx, "layout", {"semantic": False, "local": False})
+    if not layout.get("semantic") and not layout.get("local"):
+        return ctx.embs
+    train_samples = [s for s in ctx.samples
+                     if s["subjectGroupId"] in ctx.sp["train"]]
+    semantic_norm = local_norm = None
+    if layout.get("semantic"):
+        if ctx.semantic_bank.get("status") != "COMPUTED":
+            _fail(PipelineError, "SEMANTIC_BANK_NOT_COMPUTED",
+                  "layout에 semantic이 있는데 bank가 없음. "
+                  "--semantic-generate 또는 --text-embeddings 필요")
+        semantic_norm = semantic_normalization(
+            train_samples, ctx.embs, ctx.semantic_bank)
+    if layout.get("local"):
+        if not has_local_features(train_samples):
+            _fail(InsufficientDataError, "LOCAL_FEATURES_MISSING",
+                  "layout에 local이 있는데 train sample localFeatures가 없음")
+        local_norm = local_normalization(train_samples)
+    return build_feature_vectors(ctx.samples, ctx.embs, layout,
+                                 ctx.semantic_bank, semantic_norm, local_norm)
 
 
 def _dataset_info(ctx):
@@ -1880,19 +2174,22 @@ def _train(a, kind):
     _require_count(len(calib_anchors), a.min_calibration_anchors,
                    "INSUFFICIENT_CALIBRATION_ANCHORS", "calibration anchor",
                    {"calibrationAnchorsExcludedOtherSplits": calib_excluded})
-    head, val_acc = train_head(kind, within["train"], ctx.embs, within["val"],
+    feats = _feature_vectors_for(ctx)
+    head, val_acc = train_head(kind, within["train"], feats, within["val"],
                                epochs=a.epochs, seed=ctx.seed,
                                min_train_pairs=a.min_train_pairs)
-    calib = calibrate(head, calib_anchors, ctx.embs, ctx.gender_by_id,
+    calib = calibrate(head, calib_anchors, feats, ctx.gender_by_id,
                       a.min_calibration_anchors)
     evaluation = evaluate_head(head, calib, ctx.samples, ctx.pairs, ctx.anchors,
-                               ctx.embs, ctx.sp, ctx.seed)
+                               feats, ctx.sp, ctx.seed)
+    config = {**ctx.config, "layout": ctx.layout}
     artifact = build_artifact(head, calib, evaluation, ctx.semantic_bank,
-                              ctx.config, _normalization(ctx), _dataset_info(ctx),
+                              config, _normalization(ctx), _dataset_info(ctx),
                               ctx.provenance)
     write_artifact(a.out, artifact)
     print(json.dumps(to_jsonable(
-        {"kind": kind, "valPairAccuracy": val_acc,
+        {"kind": kind, "encoderId": ENCODER_ID, "layout": ctx.layout,
+         "valPairAccuracy": val_acc,
          "testPairAccuracy": evaluation["perSplit"]["test"]["pairAccuracy"],
          "trainedPairs": len(_usable_pairs(within["train"])),
          "crossSplitPairsExcluded": len(cross),
@@ -1905,6 +2202,9 @@ def _train(a, kind):
 
 def cmd_prototype(a):
     ctx = _prepare(a)
+    if ctx.layout.get("semantic") or ctx.layout.get("local"):
+        _fail(PipelineError, "LAYOUT_UNSUPPORTED_FOR_PROTOTYPE",
+              "prototype head는 embedding layout만 지원")
     train_samples = [s for s in ctx.samples if s["subjectGroupId"] in ctx.sp["train"]]
     head = prototype(train_samples, ctx.embs)
     calib_anchors, calib_excluded = _calibration_anchors(ctx)
@@ -1961,14 +2261,73 @@ def cmd_ablation(a):
     print(json.dumps(to_jsonable(result), ensure_ascii=False))
 
 
+def generate_text_embeddings(prompts):
+    """text tower ONNX로 semantic prompt embedding을 직접 생성한다.
+
+    SigLIP2: lowercase + Gemma tokenizer(tokenizer.json) + <eos> +
+    <pad>(0) 64 토큰 패딩. tokenizers 패키지가 없으면 오류코드로
+    중단한다 (지어낸 embedding 금지). CLIP은 text tower 단독 자산이
+    없어 --text-embeddings 파일 입력을 쓴다."""
+    if ENCODER_ID != "siglip2-base-patch16-224":
+        _fail(PipelineError, "TEXT_EMBEDDING_GENERATION_UNSUPPORTED",
+              f"{ENCODER_ID}는 text embedding 자동 생성을 지원하지 않음. "
+              "--text-embeddings 파일을 입력하세요")
+    try:
+        from tokenizers import Tokenizer
+    except ImportError:
+        _fail(PipelineError, "TOKENIZERS_NOT_INSTALLED",
+              "tokenizers 패키지 필요: pip install -r training/requirements.txt")
+    tokenizer_path = MODELS / CONTRACT["tokenizerFile"]
+    text_path = MODELS / CONTRACT["textFile"]
+    for path in (tokenizer_path, text_path):
+        if not path.exists():
+            _fail(PipelineError, "MODEL_NOT_FOUND",
+                  f"자산 없음: {path.name}. provision_encoder.py 먼저 실행",
+                  {"path": str(path)})
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    max_len = int(CONTRACT.get("textMaxLength", 64))
+    # Gemma special token: <pad>=0, <eos>=1 (tokenizer.json 기준 조회 우선)
+    eos_id = tokenizer.token_to_id("<eos>")
+    pad_id = tokenizer.token_to_id("<pad>")
+    if eos_id is None:
+        eos_id = 1
+    if pad_id is None:
+        pad_id = 0
+    sess = load_session(model_file=CONTRACT["textFile"])
+    out_names = [o.name for o in sess.get_outputs()]
+    chosen = "pooler_output" if "pooler_output" in out_names else out_names[-1]
+    result = {}
+    for prompt in prompts:
+        text = prompt.lower() if CONTRACT.get("textLowercase") else prompt
+        ids = tokenizer.encode(text, add_special_tokens=False).ids
+        # tokenizer.json post-processor가 이미 pad로 채우므로 제거 후 eos 부착
+        ids = [i for i in ids if i != pad_id]
+        ids = (ids + [eos_id])[:max_len]
+        ids = ids + [pad_id] * (max_len - len(ids))
+        y = sess.run([chosen], {
+            "input_ids": np.array([ids], dtype=np.int64)})[0][0]
+        result[prompt] = _validate_encoder_output(y, f"text:{prompt!r}").tolist()
+    return result
+
+
 def cmd_semantic_bank(a):
-    bank = build_semantic_bank(
-        load_text_embeddings(a.text_embeddings) if a.text_embeddings else None)
+    set_encoder(getattr(a, "encoder", "clip-vit-b-32") or "clip-vit-b-32")
+    if getattr(a, "generate", False):
+        text_embs = generate_text_embeddings(semantic_prompts())
+        if getattr(a, "text_embeddings_out", None):
+            atomic_write_json(a.text_embeddings_out, text_embs)
+        bank = build_semantic_bank(text_embs)
+    else:
+        bank = build_semantic_bank(
+            load_text_embeddings(a.text_embeddings) if a.text_embeddings else None)
     atomic_write_json(a.out, bank)
     print(json.dumps({"status": bank["status"], "version": bank["version"],
+                      "encoderId": ENCODER_ID, "embeddingDim": EMBEDDING_DIM,
                       "features": [f["name"] for f in bank["features"]],
                       "prompts": len(semantic_prompts()), "out": a.out},
                      ensure_ascii=False))
+    return
+
 
 
 def cmd_quant_compare(a):
@@ -2047,26 +2406,32 @@ def cmd_label(a):
 def cmd_bench(a):
     from PIL import Image
 
+    set_encoder(getattr(a, "encoder", None) or "clip-vit-b-32")
     rng = np.random.default_rng(0)
     imgs = [Image.fromarray(rng.integers(0, 255, (400, 300, 3), dtype=np.uint8))
             for _ in range(10)]
+    quants = ("fp32", "int8") if ENCODER_ID == "clip-vit-b-32" else ("fp32",)
     ref = None
-    for quant in ("fp32", "int8"):
+    for quant in quants:
         t0 = time.time(); sess = load_session(quant); cold = time.time() - t0
         ts, outs = [], []
         for img in imgs:
             t0 = time.time()
-            y = sess.run(None, {"pixel_values": preprocess(img)})[0][0]
+            y = run_vision_session(sess, preprocess(img))
             ts.append((time.time() - t0) * 1000); outs.append(l2(y))
         if quant == "fp32":
             ref = outs
         cos = float(np.mean([float(x @ y) for x, y in zip(ref, outs)]))
-        print(json.dumps({"quant": quant,
-                          "sizeMB": round((MODELS / f"clip-vision-{quant}.onnx").stat().st_size / 1e6, 1),
+        model_file = (f"clip-vision-{quant}.onnx"
+                      if ENCODER_ID == "clip-vit-b-32" else CONTRACT["visionFile"])
+        print(json.dumps({"encoderId": ENCODER_ID, "quant": quant,
+                          "modelFile": model_file,
+                          "sizeMB": round((MODELS / model_file).stat().st_size / 1e6, 1),
                           "coldLoadS": round(cold, 2),
                           "warmMsMean": round(float(np.mean(ts)), 1),
                           "warmMsP95": round(float(np.percentile(ts, 95)), 1),
-                          "cosineVsFp32": round(cos, 4), "dim": EMBEDDING_DIM}))
+                          "cosineVsFp32": round(cos, 4), "dim": EMBEDDING_DIM,
+                          "note": "합성 이미지 latency 실측, 품질 아님"}))
 
 
 def _default_args(**over):
@@ -2078,7 +2443,9 @@ def _default_args(**over):
             "min_calibration_anchors": MIN_CALIBRATION_ANCHORS,
             "min_test_pairs": MIN_TEST_PAIRS, "text_embeddings": None,
             "candidate_embeddings": None, "cache_dir": None,
-            "crop_mode": "auto", "check_images": False}
+            "crop_mode": "auto", "check_images": False,
+            "encoder": "clip-vit-b-32", "layout": "embedding",
+            "semantic_generate": False}
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -2148,9 +2515,26 @@ def cmd_smoke(_a):
         for name in ("F0", "F1", "F2", "F3"):
             if ablation["results"][name]["status"] != "COMPLETED":
                 _fail(PipelineError, "SMOKE_FAILED", f"ablation {name} 미완료")
-        print("golden+artifact+ablation F0-F3 OK",
-              {k: round(v["testPairAccuracy"], 3)
+        for name in ("F4", "F5", "F6"):
+            if ablation["results"][name]["status"] != "NOT_RUN":
+                _fail(PipelineError, "SMOKE_FAILED",
+                      f"local feature 없는데 {name}이 NOT_RUN이 아님")
+        print("golden+artifact+ablation F0-F3 OK, F4-F6 NOT_RUN(local 없음)",
+              {k: (round(v["testPairAccuracy"], 3)
+                   if v.get("testPairAccuracy") is not None else v["status"])
                for k, v in ablation["results"].items()})
+        # local feature가 있으면 F4-F6 완료 (합성 local 값)
+        local_samples = []
+        for s in samples:
+            base = 1.0 if s["tier"] == "positive" else 0.0
+            local_samples.append({**s, "localFeatures": {
+                k: base + float(rng.normal(0, 0.1)) for k in LOCAL_FEATURE_KEYS}})
+        ablation_local = run_ablation(
+            local_samples, pairs, anchors, embs, sp, bank, epochs=80)
+        for name in ("F4", "F5", "F6"):
+            if ablation_local["results"][name]["status"] != "COMPLETED":
+                _fail(PipelineError, "SMOKE_FAILED", f"ablation {name} 미완료")
+        print("ablation F4-F6 local OK (합성)")
         # train pair 부족 fail-closed (대체 데이터 없음)
         small = {"samples": samples[:8], "pairs": pairs[:2], "anchors": []}
         atomic_write_json(td / "small.json", small)
@@ -2191,6 +2575,24 @@ def cmd_smoke(_a):
                     lambda: validate_image_bytes(_png_bytes(Image.new("RGB", (8, 8))), "tiny"))
         cropped, crop_info = head_aware_crop(
             img, [0.4, 0.25, 0.2, 0.3], {"mode": "head-aware"})
+        # crop golden parity: inference_worker.head_crop_box와 같은 박스
+        sys.path.insert(0, str(ROOT))
+        import inference_worker as worker
+        worker_box = worker.head_crop_box(
+            {"x0": 0.4, "y0": 0.25, "x1": 0.6, "y1": 0.55}, 200, 160)
+        if list(worker_box) != crop_info["cropBoxPx"]:
+            _fail(PipelineError, "SMOKE_FAILED",
+                  f"crop parity 불일치 worker={worker_box} pipeline={crop_info['cropBoxPx']}")
+        # preprocess parity (양 encoder 계약)
+        for enc_id in ENCODERS:
+            set_encoder(enc_id)
+            a_arr = preprocess(img)
+            b_arr = worker.preprocess(img, ENCODERS[enc_id])
+            if a_arr.shape != (1, 3, 224, 224) or not np.allclose(a_arr, b_arr):
+                _fail(PipelineError, "SMOKE_FAILED",
+                      f"preprocess parity 불일치: {enc_id}")
+        set_encoder("clip-vit-b-32")
+        print("crop+preprocess golden parity OK (clip/siglip2)")
         if crop_info["appliedMode"] != "head-aware" or cropped.size[0] != cropped.size[1]:
             _fail(PipelineError, "SMOKE_FAILED", "head-aware crop 실패")
         expect_code("FACE_BBOX_REQUIRED",
@@ -2281,13 +2683,25 @@ def _add_common(p, out_default="training/data/artifact.json"):
     p.add_argument("--crop-mode", default="auto",
                    choices=["auto", "head-aware", "center"])
     p.add_argument("--check-images", action="store_true")
+    p.add_argument("--encoder", default="clip-vit-b-32",
+                   choices=sorted(ENCODERS))
+    p.add_argument("--layout", default="embedding", choices=sorted(LAYOUTS))
+    p.add_argument("--semantic-generate", action="store_true",
+                   help="text tower로 semantic bank 직접 생성 (SigLIP2)")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("download", "smoke", "bench", "setup"):
+    for name in ("download", "smoke", "setup"):
         sub.add_parser(name)
+    p = sub.add_parser("bench")
+    p.add_argument("--encoder", default="clip-vit-b-32", choices=sorted(ENCODERS))
+    p = sub.add_parser("provision")
+    p.add_argument("--encoder", default="siglip2-base-patch16-224",
+                   choices=sorted(ENCODERS))
+    p.add_argument("--vision-only", action="store_true")
+    p.add_argument("--force", action="store_true")
     for name in ("validate", "split", "embed", "prototype", "train-linear",
                  "train-mlp", "calibrate", "evaluate", "export", "verify", "all"):
         _add_common(sub.add_parser(name))
@@ -2295,6 +2709,10 @@ def main(argv=None):
     _add_common(sub.add_parser("quant-compare"), out_default=None)
     p = sub.add_parser("semantic-bank")
     p.add_argument("--text-embeddings")
+    p.add_argument("--generate", action="store_true",
+                   help="text tower ONNX로 prompt embedding 직접 생성")
+    p.add_argument("--text-embeddings-out")
+    p.add_argument("--encoder", default="clip-vit-b-32", choices=sorted(ENCODERS))
     p.add_argument("--out", default="training/data/semantic-bank.json")
     p = sub.add_parser("golden-fixture")
     p.add_argument("--out-dir", "--out", dest="out_dir",
@@ -2310,9 +2728,15 @@ def main(argv=None):
     try:
         if a.cmd == "setup":
             print("python3 -m venv training/.venv && training/.venv/bin/pip install "
-                  "onnxruntime onnx numpy pillow  # CPU-only, torch 불필요")
+                  "-r training/requirements.txt  # CPU-only, torch 불필요")
         elif a.cmd == "download":
             cmd_download(a)
+        elif a.cmd == "provision":
+            import provision_encoder
+            raise SystemExit(provision_encoder.main(
+                ["--encoder", a.encoder]
+                + (["--vision-only"] if a.vision_only else [])
+                + (["--force"] if a.force else [])))
         elif a.cmd == "smoke":
             cmd_smoke(a)
         elif a.cmd == "bench":

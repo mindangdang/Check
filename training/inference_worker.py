@@ -51,10 +51,10 @@ Artifact formats accepted (both existing producers):
    Its FNV checksum is not re-verified here; integrity is the SHA-256
    snapshot pinned by the supervisor (``--expected-artifact-sha256``).
 
-Switching encoder family (e.g. SigLIP 768d, mean/std 0.5) is NOT a file
-swap: preprocessing constants, embedding dim and the head all change.
-That requires a new preprocessingVersion and code change here; see
-docs/AI-HARDENING.md.
+Encoder contracts live in encoder_contract.py (CLIP research-only 512d,
+SigLIP2 production-candidate 768d). The manifest selects the contract;
+preprocessing, dim and head layout must all match it or scoring stays
+model_unavailable. See docs/AI-INTEGRATION.md.
 """
 from __future__ import annotations
 
@@ -73,18 +73,14 @@ from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from encoder_contract import (  # noqa: E402
+    CROP_PAD, CROP_VERSION, ENCODERS, LOCAL_FEATURE_KEYS, encoder_for_model_id)
+
 PROTOCOL_VERSION = 1
-PREPROCESSING_VERSION = "clip-official-224-v1"
-CROP_VERSION = "head-crop-v1"
 INPUT_SIZE = 224
-CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
-CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
-# Head-crop expansion relative to the face box. Matches the client Style
-# ROI padding (client/src/face/styleContext.ts) so training crops and
-# inference crops frame hair/neck/shoulders the same way.
-PAD_LEFT = PAD_RIGHT = 0.55
-PAD_TOP = 0.45
-PAD_BOTTOM = 0.85
+PAD_LEFT, PAD_RIGHT = CROP_PAD["left"], CROP_PAD["right"]
+PAD_TOP, PAD_BOTTOM = CROP_PAD["top"], CROP_PAD["bottom"]
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = ROOT / "models" / "clip-vision-fp32.onnx"
@@ -141,7 +137,7 @@ def _finite_matrix(value, rows: int, cols: int, what: str) -> list[list[float]]:
     return [_finite_vec(row, cols, what) for row in value]
 
 
-def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
+def normalize_artifact(raw: dict, embedding_dim: int, contract: dict | None = None) -> dict:
     """Validate + normalize either artifact format. Raises WorkerError
     with code model_unavailable on any incompleteness (fail-closed)."""
     if not isinstance(raw, dict):
@@ -149,14 +145,66 @@ def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
     manifest = raw.get("manifest") if isinstance(raw.get("manifest"), dict) else {}
     warnings: list[str] = []
 
-    preprocessing = manifest.get("preprocessingVersion")
+    expected_pre = (contract or ENCODERS["clip-vit-b-32"])["preprocessingVersion"]
+    preprocessing = manifest.get("preprocessingVersion") or \
+        (raw.get("featureConfig") or {}).get("preprocessing", {}).get("version")
     if preprocessing is None:
         warnings.append("preprocessing_version_undeclared")
-    elif preprocessing != PREPROCESSING_VERSION:
+    elif preprocessing != expected_pre:
         raise WorkerError(
             "model_unavailable",
             f"artifact preprocessingVersion {preprocessing!r} != "
-            f"{PREPROCESSING_VERSION!r}; re-embed/re-export canonically")
+            f"{expected_pre!r}; re-embed/re-export canonically")
+    # canonical checksum 검증 (있으면 반드시 일치)
+    checksum = raw.get("checksum")
+    if isinstance(checksum, dict) and checksum.get("value"):
+        body = {k: v for k, v in raw.items() if k != "checksum"}
+        actual = hashlib.sha256(json.dumps(
+            body, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False).encode()).hexdigest()
+        if actual != checksum["value"]:
+            raise WorkerError("model_unavailable",
+                              "artifact canonical checksum mismatch")
+    # feature layout: embedding [+ semantic] [+ local value+mask]
+    feature_config = raw.get("featureConfig") or {}
+    layout = feature_config.get("layout") or {}
+    use_semantic = bool(layout.get("semantic"))
+    use_local = bool(layout.get("local"))
+    semantic = raw.get("semantic") or {}
+    semantic_features = []
+    if use_semantic:
+        if semantic.get("status") != "COMPUTED":
+            raise WorkerError("model_unavailable",
+                              "artifact layout requires computed semantic bank")
+        for feat in semantic.get("features", []):
+            semantic_features.append({
+                "name": feat.get("name"),
+                "positivePrototype": _finite_vec(
+                    feat.get("positivePrototype"), embedding_dim,
+                    "semantic positivePrototype"),
+                "negativePrototype": _finite_vec(
+                    feat.get("negativePrototype"), embedding_dim,
+                    "semantic negativePrototype"),
+            })
+        if not semantic_features:
+            raise WorkerError("model_unavailable", "semantic bank empty")
+    normalization = raw.get("normalization") or {}
+    def _norm(section, length):
+        sec = normalization.get(section) or {}
+        if sec.get("status") == "COMPUTED" or sec.get("mean") is not None:
+            return {"mean": _finite_vec(sec.get("mean"), length, f"{section} mean"),
+                    "std": _finite_vec(sec.get("std"), length, f"{section} std")}
+        return None
+    semantic_norm = _norm("semantic", len(semantic_features)) if use_semantic else None
+    if use_semantic and semantic_norm is None:
+        raise WorkerError("model_unavailable",
+                          "semantic normalization missing (train split stats required)")
+    local_norm = _norm("local", len(LOCAL_FEATURE_KEYS)) if use_local else None
+    if use_local and local_norm is None:
+        raise WorkerError("model_unavailable",
+                          "local feature normalization missing (train split stats required)")
+    feature_dim = embedding_dim + (len(semantic_features) if use_semantic else 0) \
+        + (2 * len(LOCAL_FEATURE_KEYS) if use_local else 0)
 
     crop_version = manifest.get("cropVersion")
     if crop_version is None:
@@ -186,7 +234,7 @@ def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
     kind = head["kind"]
     norm_head: dict = {"kind": kind}
     if kind == "linear":
-        norm_head["weights"] = _finite_vec(head.get("weights"), embedding_dim,
+        norm_head["weights"] = _finite_vec(head.get("weights"), feature_dim,
                                            "linear weights")
         bias = head.get("bias", 0.0)
         if isinstance(bias, bool) or not isinstance(bias, (int, float)) \
@@ -198,7 +246,7 @@ def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
         if not isinstance(w1, (list, tuple)) or not w1:
             raise WorkerError("model_unavailable", "artifact mlp w1 missing")
         hidden1 = len(w1)
-        norm_head["w1"] = _finite_matrix(w1, hidden1, embedding_dim, "mlp w1")
+        norm_head["w1"] = _finite_matrix(w1, hidden1, feature_dim, "mlp w1")
         norm_head["b1"] = _finite_vec(head.get("b1"), hidden1, "mlp b1")
         w2 = head.get("w2")
         if not isinstance(w2, (list, tuple)) or not w2:
@@ -223,7 +271,7 @@ def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
                 # clip_pipeline serializes the common prototype under the
                 # JSON key "null" (Python None key); learnedEngine uses
                 # "common". Normalize both.
-                norm_key = "common" if key in ("null", "common", None) else key
+                norm_key = "common" if key in ("null", "common", "all", None) else key
                 if norm_key not in ("male", "female", "common"):
                     continue
                 if vec is None:
@@ -287,8 +335,14 @@ def normalize_artifact(raw: dict, embedding_dim: int) -> dict:
         "encoderRevision": manifest.get("revision") or manifest.get("encoderRevision"),
         "modelVersion": manifest.get("modelVersion"),
         "deploymentRestriction": manifest.get("deploymentRestriction"),
-        "quantization": manifest.get("quantization"),
-        "modelFile": manifest.get("modelFile"),
+        "quantization": manifest.get("quantization") or feature_config.get("quant"),
+        "modelFile": manifest.get("modelFile") or feature_config.get("modelFile"),
+        "featureDim": feature_dim,
+        "useSemantic": use_semantic,
+        "useLocal": use_local,
+        "semanticFeatures": semantic_features,
+        "semanticNorm": semantic_norm,
+        "localNorm": local_norm,
     }
 
 
@@ -423,33 +477,79 @@ def head_crop_box(bbox: dict, width: int, height: int) -> tuple[int, int, int, i
     side = min(side, float(width), float(height))
     if side < 32:
         raise WorkerError("invalid_request", "head crop too small in pixels")
+    side_px = int(math.ceil(side))
     cx, cy = (ex0 + ex1) / 2.0, (ey0 + ey1) / 2.0
-    left = min(max(cx - side / 2.0, 0.0), width - side)
-    top = min(max(cy - side / 2.0, 0.0), height - side)
-    box = (int(math.floor(left)), int(math.floor(top)),
-           int(math.ceil(left + side)), int(math.ceil(top + side)))
-    box = (max(0, box[0]), max(0, box[1]),
-           min(width, box[2]), min(height, box[3]))
+    left = int(min(max(math.floor(cx - side_px / 2.0), 0), width - side_px))
+    top = int(min(max(math.floor(cy - side_px / 2.0), 0), height - side_px))
+    box = (left, top, left + side_px, top + side_px)
     if box[2] - box[0] < 32 or box[3] - box[1] < 32:
         raise WorkerError("invalid_request", "head crop too small in pixels")
     return box
 
 
-def preprocess(img) -> np.ndarray:
-    """clip-official-224-v1. Identical math to clip_pipeline.preprocess."""
+def preprocess(img, contract: dict | None = None) -> np.ndarray:
+    """계약 전처리. clip_pipeline.preprocess와 동일 수학 (golden parity)."""
     from PIL import Image
 
-    w, h = img.size
-    scale = INPUT_SIZE / min(w, h)
-    resized = img.resize((round(w * scale), round(h * scale)), Image.BICUBIC)
-    rw, rh = resized.size
-    left, top = (rw - INPUT_SIZE) // 2, (rh - INPUT_SIZE) // 2
-    cropped = resized.crop((left, top, left + INPUT_SIZE, top + INPUT_SIZE))
+    contract = contract or ENCODERS["clip-vit-b-32"]
+    pre = contract["preprocessing"]
+    size = int(pre["size"])
+    resample = Image.BICUBIC if pre["resample"] == "bicubic" else Image.BILINEAR
+    if pre["crop"] == "center":
+        w, h = img.size
+        scale = size / min(w, h)
+        resized = img.resize(
+            (max(size, round(w * scale)), max(size, round(h * scale))), resample)
+        rw, rh = resized.size
+        left, top = (rw - size) // 2, (rh - size) // 2
+        cropped = resized.crop((left, top, left + size, top + size))
+    else:
+        # SigLIP2 공식: 224x224 resize (입력은 head-crop 정사각형)
+        cropped = img.resize((size, size), resample)
     arr = np.asarray(cropped, dtype=np.float32) / 255.0
-    mean = np.array(CLIP_MEAN, dtype=np.float32)
-    std = np.array(CLIP_STD, dtype=np.float32)
+    mean = np.array(pre["mean"], dtype=np.float32)
+    std = np.array(pre["std"], dtype=np.float32)
     chw = ((arr - mean) / std).transpose(2, 0, 1)[None]
     return np.ascontiguousarray(chw, dtype=np.float32)
+
+
+def build_feature_vector(artifact: dict, embedding: np.ndarray,
+                         local_features: dict | None) -> np.ndarray:
+    """artifact layout대로 [embedding, semantic?, local value+mask?] 구성.
+    semantic/local 표준화 통계는 artifact(train split 추정)를 쓴다."""
+    parts = [embedding.astype(np.float64)]
+    if artifact.get("useSemantic"):
+        e = embedding.astype(np.float64)
+        e = e / max(float(np.linalg.norm(e)), 1e-12)
+        vals = []
+        for feat in artifact["semanticFeatures"]:
+            pos = np.array(feat["positivePrototype"], dtype=np.float64)
+            neg = np.array(feat["negativePrototype"], dtype=np.float64)
+            vals.append(float(e @ (pos / np.linalg.norm(pos))
+                              - e @ (neg / np.linalg.norm(neg))))
+        mean = np.array(artifact["semanticNorm"]["mean"], dtype=np.float64)
+        std = np.maximum(np.array(artifact["semanticNorm"]["std"],
+                                  dtype=np.float64), 1e-6)
+        parts.append((np.array(vals) - mean) / std)
+    if artifact.get("useLocal"):
+        lf = local_features or {}
+        mean = artifact["localNorm"]["mean"]
+        std = artifact["localNorm"]["std"]
+        values, mask = [], []
+        for i, key in enumerate(LOCAL_FEATURE_KEYS):
+            v = lf.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                    and math.isfinite(float(v)):
+                values.append((float(v) - mean[i]) / max(std[i], 1e-6))
+                mask.append(1.0)
+            else:
+                values.append(0.0)
+                mask.append(0.0)
+        parts.append(np.array(values + mask, dtype=np.float64))
+    x = np.concatenate(parts)
+    if x.shape != (artifact["featureDim"],) or not np.all(np.isfinite(x)):
+        raise WorkerError("inference_failed", "feature vector invalid")
+    return x
 
 
 # --------------------------------------------------------------------------
@@ -475,6 +575,8 @@ class Worker:
         self.reasons: list[str] = []      # why scoring is unavailable
         self.warnings: list[str] = []
         self.requests_served = 0
+        self.contract = ENCODERS["clip-vit-b-32"]
+        self.output_name: str | None = None
         self._load()
 
     # -- startup loading (once; file changes need a process restart) --
@@ -491,15 +593,26 @@ class Worker:
             self.encoder_id = manifest.get("modelId")
             self.encoder_revision = manifest.get("revision")
             self.deployment_restriction = manifest.get("deploymentRestriction")
+            contract = ENCODERS.get(manifest.get("encoderId") or "") or \
+                encoder_for_model_id(manifest.get("modelId"))
+            if contract is None:
+                self.reasons.append("model_manifest_encoder_unknown")
+            else:
+                self.contract = contract
             pre = manifest.get("preprocessing") or {}
             if pre:
-                mean_ok = tuple(pre.get("mean") or ()) == CLIP_MEAN
-                std_ok = tuple(pre.get("std") or ()) == CLIP_STD
-                if pre.get("size") != INPUT_SIZE or not mean_ok or not std_ok \
-                        or pre.get("resample") != "bicubic":
+                exp = self.contract["preprocessing"]
+                mean_ok = list(pre.get("mean") or ()) == list(exp["mean"])
+                std_ok = list(pre.get("std") or ()) == list(exp["std"])
+                if pre.get("size") != exp["size"] or not mean_ok or not std_ok \
+                        or pre.get("resample") != exp["resample"]:
                     self.reasons.append("model_manifest_preprocessing_mismatch")
-            if manifest.get("preprocessingVersion") not in (None, PREPROCESSING_VERSION):
+            if manifest.get("preprocessingVersion") not in (
+                    None, self.contract["preprocessingVersion"]):
                 self.reasons.append("model_manifest_preprocessing_version_mismatch")
+            if manifest.get("embeddingDim") not in (
+                    None, self.contract["embeddingDim"]):
+                self.reasons.append("model_manifest_embedding_dim_mismatch")
 
         if not self.model_path.exists():
             self.reasons.append(f"encoder_model_missing:{self.model_path.name}")
@@ -510,7 +623,8 @@ class Worker:
                 self.reasons.append("encoder_model_unreadable")
             expected = self.args.expected_model_sha256
             if not expected and manifest:
-                expected = (manifest.get("files") or {}).get(self.model_path.name)
+                entry = (manifest.get("files") or {}).get(self.model_path.name)
+                expected = entry.get("sha256") if isinstance(entry, dict) else entry
             if expected and self.model_sha256 and expected != self.model_sha256:
                 self.reasons.append("encoder_model_checksum_mismatch")
             if not expected:
@@ -530,13 +644,30 @@ class Worker:
                     providers=["CPUExecutionProvider"])
                 inputs = self.session.get_inputs()
                 outputs = self.session.get_outputs()
-                if len(inputs) != 1 or len(outputs) != 1:
-                    raise ValueError("expected single-input single-output vision graph")
+                if len(inputs) != 1 or not outputs:
+                    raise ValueError("expected single-input vision graph")
                 self.input_name = inputs[0].name
-                out_shape = outputs[0].shape
-                dim = out_shape[-1] if out_shape else None
+                # SigLIP2 graph는 last_hidden_state+pooler_output 2출력이다.
+                # pooler/image_embeds처럼 2D [B, dim] 출력을 고른다.
+                chosen = None
+                for out in outputs:
+                    shape = out.shape or []
+                    if len(shape) == 2 and isinstance(shape[-1], int) \
+                            and shape[-1] == self.contract["embeddingDim"]:
+                        chosen = out
+                        if out.name in ("pooler_output", "image_embeds"):
+                            break
+                if chosen is None and len(outputs) == 1:
+                    chosen = outputs[0]
+                if chosen is None:
+                    raise ValueError("cannot find embedding output in graph")
+                self.output_name = chosen.name
+                dim = chosen.shape[-1] if chosen.shape else None
                 if not isinstance(dim, int) or dim <= 0:
                     raise ValueError("cannot determine embedding dim from graph")
+                if dim != self.contract["embeddingDim"]:
+                    raise ValueError(
+                        f"graph dim {dim} != contract {self.contract['embeddingDim']}")
                 self.embedding_dim = dim
             except Exception as exc:
                 self.session = None
@@ -560,7 +691,7 @@ class Worker:
                             "model_unavailable",
                             "artifact checksum differs from pinned snapshot")
                     raw = json.loads(artifact_path.read_text())
-                    self.artifact = normalize_artifact(raw, self.embedding_dim)
+                    self.artifact = normalize_artifact(raw, self.embedding_dim, self.contract)
                     self.warnings.extend(self.artifact["warnings"])
                     restriction = self.artifact.get("deploymentRestriction") \
                         or self.deployment_restriction
@@ -592,7 +723,7 @@ class Worker:
     def _run_encoder(self, pixel_values: np.ndarray) -> tuple[np.ndarray, float, float]:
         """Returns (L2-normalized embedding, norm_before, inference_ms)."""
         t0 = time.perf_counter()
-        outputs = self.session.run(None, {self.input_name: pixel_values})
+        outputs = self.session.run([self.output_name], {self.input_name: pixel_values})
         inference_ms = (time.perf_counter() - t0) * 1000.0
         y = np.asarray(outputs[0], dtype=np.float64)
         if y.shape == (1, self.embedding_dim):
@@ -648,7 +779,7 @@ class Worker:
             "artifactSha256": self.artifact_sha256,
             "headKind": (self.artifact or {}).get("head", {}).get("kind"),
             "embeddingDim": self.embedding_dim,
-            "preprocessingVersion": PREPROCESSING_VERSION,
+            "preprocessingVersion": self.contract["preprocessingVersion"],
             "cropVersion": CROP_VERSION,
             "deploymentRestriction": self.deployment_restriction,
             "allowResearchOnly": bool(self.args.allow_research_only),
@@ -667,7 +798,7 @@ class Worker:
             "modelSha256": self.model_sha256,
             "artifactSha256": self.artifact_sha256,
             "headKind": art.get("head", {}).get("kind"),
-            "preprocessingVersion": PREPROCESSING_VERSION,
+            "preprocessingVersion": self.contract["preprocessingVersion"],
             "cropVersion": CROP_VERSION,
             "deploymentRestriction": art.get("deploymentRestriction")
                 or self.deployment_restriction,
@@ -719,9 +850,13 @@ class Worker:
         width, height = img.size
         box = head_crop_box(payload.get("headBbox"), width, height)
         cropped = img.crop(box)
-        pixel_values = preprocess(cropped)
+        pixel_values = preprocess(cropped, self.contract)
         embedding, norm_before, inference_ms = self._run_encoder(pixel_values)
-        z = head_z(self.artifact["head"], embedding, gender)
+        feature_vec = build_feature_vector(
+            self.artifact, embedding, payload.get("localFeatures"))
+        z = head_z(self.artifact["head"],
+                   embedding if self.artifact["head"]["kind"] == "prototype"
+                   else feature_vec, gender)
         if not math.isfinite(z):
             raise WorkerError("inference_failed", "head output non-finite")
         raw_score = calibrate(self.artifact["calibration"], z)

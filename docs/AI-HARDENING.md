@@ -1,7 +1,8 @@
 # AI Hardening — 서버 canonical inference 경로
 
-상태 (2026-12-26): **구현 완료, 미배선(NOT_WIRED), production 사용 불가.**
-이 문서와 함께 추가된 파일은 셋뿐이다. 기존 파일은 수정하지 않았다.
+상태 (2026-12-26): **배선 완료** — 프론트·Docker·canonical 저장·
+활성화/rollback까지 연결됐다. 상세는 [AI-INTEGRATION.md](AI-INTEGRATION.md).
+production 활성화는 여전히 불가하다(실데이터·품질 검증 없음).
 
 | 파일 | 역할 |
 |---|---|
@@ -9,8 +10,7 @@
 | `training/inference_worker.py` | Python worker: ONNX vision session 1회 로딩, head crop, canonical 전처리, head/calibration 적용 |
 | `docs/AI-HARDENING.md` | 이 문서 |
 
-`app.ts`/`server.ts`/클라이언트/Dockerfile은 아직 이 경로를 호출하지
-않는다. 사용자-facing 점수는 여전히 legacy(neujoh-4.0.0)이며, 학습형
+사용자-facing 점수는 여전히 legacy(neujoh-4.0.0)이며, 학습형
 엔진 활성화 게이트 G3([RELEASE-CHECKLIST.md](RELEASE-CHECKLIST.md))는
 통과하지 않았다. 실데이터 학습 artifact도 아직 없다
 (`TRAINING_DATA_REQUIRED`). 아래 smoke의 점수는 fixture head로 배관만
