@@ -126,13 +126,13 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).not.toContain("display:contents");
     expect(viral).toContain('className="hr-viral-panel"');
     expect(css).toContain(
-      ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}",
+      ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0;isolation:isolate}",
     );
     // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회.
     // 유리 효과(backdrop-filter+반투명 배경)는 Owner 지시로 복원 유지.
     expect(css).toContain("--hr-glass:rgba(255,255,255,.62)");
     expect(css).toContain(
-      ".hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5)",
+      ".hr-num-card{isolation:isolate;transform:translateZ(0);-webkit-transform:translateZ(0);background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5)",
     );
     // 박스 1 상세 가시성 계약
     expect(css).toContain(
