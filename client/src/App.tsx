@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { memeMirrorUrl } from "./assets/memes";
 import {
   analyzeInference,
+  canvasToJpegBase64,
   inferenceEnabled,
   inferenceScoringReady,
-  type InferenceResult,
 } from "./inferenceClient";
 import { LongTermSection } from "./LongTerm";
-import { ChallengeCard, ViralPanel, WrappedCard } from "./Viral";
+import { ChallengeCard, ViralPanel, WrappedCard, type SharedAdvice } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -18,7 +18,6 @@ import {
   type ApiResponse,
   type MakeupPreference,
   type RecommendationFeedbackKind,
-  type StylingContext,
   type StylingProfile,
 } from "./api";
 import {
@@ -46,14 +45,6 @@ import {
   type VisualKey,
 } from "./face/scoring";
 import {
-  classifyVisionFailure,
-  initialVisionJobState,
-  visionJobReducer,
-  type VisionJobEvent,
-  type VisionJobState,
-  type VisionRubric,
-} from "../../server/src/shared/vision";
-import {
   extractFeatures,
   lightFrameConditions,
   poseFromLandmarks,
@@ -74,21 +65,20 @@ import {
   type ImageInputInfo,
 } from "./face/imageFile";
 import {
-  faceRoiDataUrl,
   sampleStyleContext,
   styleRoiDataUrl,
 } from "./face/styleContext";
 import {
   buildLocalAdvice,
-  validateAppearanceAdvice,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
-import { AdvisorPanel, type VisionState } from "./Advisor";
+import { AdvisorPanel } from "./Advisor";
 import {
   verdictTextFor,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
+import { CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY, type VNextAggregateResult } from "../../server/src/shared/scoringVNext";
 import {
   GUEST_USAGE_STORAGE_KEY,
   evaluateGuestAccess,
@@ -138,6 +128,7 @@ type CheckRecord = ApiResponse<typeof api, "listChecks">["checks"][number];
 type AlarmSlot = "morning" | "day" | "night";
 
 interface DisplayResult {
+  evaluation: CheckRecord["evaluation"];
   status: "valid" | "provisional" | "retake";
   score: number | null;
   visualScore: number | null;
@@ -163,7 +154,6 @@ interface DisplayResult {
   enhancedScore: number | null;
   categoryScores: Record<NeujohCategoryKey, number | null> | null;
   skinSubScores: SkinSubScores | null;
-  visionStatus: string;
   /** 문구 고정 키. 구 기록은 null (점수·구간으로 고정) */
   measurementId: string | null;
   /** 셀카 예상 근거. 기록 재조회에서는 당시 값이 없어 null */
@@ -171,12 +161,9 @@ interface DisplayResult {
   poseQuality: number | null;
 }
 
-/** 클라이언트 자동 재시도 없음: 총 1회만 시도하고, 재시도는 사용자가
- * 버튼으로 명시적으로 요청할 때만 한다 (서버 내부 재시도와 별개). */
-const VISION_MAX_ATTEMPTS = 1;
-
 function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string): DisplayResult {
   return {
+    evaluation: null,
     status: r.status,
     score: r.score,
     visualScore: r.visualImpressionScore,
@@ -207,15 +194,15 @@ function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string)
       vibe: null,
     },
     skinSubScores: r.skinSubScores,
-    visionStatus: "pending",
     measurementId,
     lightingQuality: r.qualitySummary.lightingQuality,
     poseQuality: r.qualitySummary.poseQuality,
   };
 }
 
-function fromRecord(c: CheckRecord): DisplayResult {
+function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): DisplayResult {
   return {
+    evaluation: c.evaluation,
     status: c.status,
     score: c.score,
     visualScore: c.visualScore,
@@ -242,7 +229,6 @@ function fromRecord(c: CheckRecord): DisplayResult {
     enhancedScore: c.enhancedScore,
     categoryScores: c.categoryScores,
     skinSubScores: c.skinSubScores,
-    visionStatus: c.visionStatus,
     measurementId: c.measurementId ?? null,
     lightingQuality: null,
     poseQuality: null,
@@ -279,7 +265,16 @@ function forecastFor(r: DisplayResult) {
   });
 }
 
+function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResult) {
+  return a.scoreKind === b.scoreKind && a.algorithmVersion === b.algorithmVersion &&
+    a.evaluation?.modelVersion === b.evaluation?.modelVersion &&
+    a.evaluation?.calibrationVersion === b.evaluation?.calibrationVersion &&
+    a.evaluation?.engine === b.evaluation?.engine &&
+    (a.evaluation?.engine !== "vnext" || a.evaluation.calibrationChecksum === b.evaluation?.calibrationChecksum);
+}
+
 function punchlineFor(r: DisplayResult): string {
+  if (r.evaluation) return r.evaluation.explanation[0] ?? r.evaluation.limitations[0] ?? "";
   if (r.scoreKind === "basic")
     return "기본 분석은 얼굴 조화·피부 표현만 본 점수예요. 헤어·스타일·분위기까지 보면 달라질 수 있어요.";
   const cats = r.categoryScores;
@@ -392,6 +387,29 @@ function ScoreBar({ score }: { score: number }) {
       <i style={{ width: `${width}%` }} />
     </div>
   );
+}
+
+function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
+  return <div style={{ marginTop: 10 }}>
+    <p className="evidence">평가 범위 {Math.round(value.coverage * 100)}% · {value.partial
+      ? "종합 평가 어려움" : `종합 ${Math.round(value.calibratedScore!)}점`}</p>
+    {(Object.keys(CATEGORY_WEIGHTS) as (keyof typeof CATEGORY_WEIGHTS)[]).map(cat => {
+      const catScore = value.categories[cat].score;
+      return <div key={cat} style={{ borderTop: "1px solid var(--line, #ddd)", paddingTop: 8, marginTop: 8 }}>
+        <b>{CATEGORY_LABELS[cat]} · {Math.round(CATEGORY_WEIGHTS[cat] * 100)}%</b>
+        <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
+        {catScore != null && <ScoreBar score={catScore} />}
+        {value.evaluations.filter(e => e.categoryId === cat).map((e, i) => {
+          const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label;
+          const evidence = [...e.observations, ...e.limitations].join(" · ");
+          return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움 · {evidence}</p>
+            : <CauseBar key={e.metricId} name={label ?? e.metricId}
+              pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
+              evidence={`${e.provenance === "worker" ? "학습형 추정" : "기기 측정"} · 신뢰도 ${Math.round(e.reliability * 100)}% · ${evidence}`} />;
+        })}
+      </div>;
+    })}
+  </div>;
 }
 
 function CauseBar({
@@ -567,12 +585,11 @@ export function App() {
     imgUrl: string;
     saved: boolean;
     saveError: string | null;
-    pendingSave: Parameters<typeof api.saveCheck>[0] | null;
+    pendingSave: Parameters<typeof api.evaluateCheck>[0] | null;
     latencyMs: number | null;
     ablation: Record<string, number | null> | null;
     advice: AppearanceAdvice | null;
-    styleRoiUrl: string | null;
-    faceRoiUrl: string | null;
+    imageBase64: string | null;
     stylingOnly: boolean;
     featureValues: Record<string, number>;
     measurementId: string;
@@ -586,12 +603,6 @@ export function App() {
   const visionConfigured =
     (globalThis as { __OEMO_CONFIG__?: { visionConfigured?: boolean } })
       .__OEMO_CONFIG__?.visionConfigured !== false;
-  // 경량 VLM 엔진은 서버 feature flag(VISION_ENGINE=vlm-lite) 시에만 켜진다.
-  const visionEngine =
-    (globalThis as { __OEMO_CONFIG__?: { visionEngine?: string } })
-      .__OEMO_CONFIG__?.visionEngine === "vlm-lite"
-      ? "vlm-lite"
-      : "legacy";
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -600,8 +611,6 @@ export function App() {
       return false;
     }
   });
-  const visionConsentRef = useRef(visionConsent);
-  visionConsentRef.current = visionConsent;
   // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
   const [scoringConsent, setScoringConsent] = useState<boolean>(() => {
     try {
@@ -620,14 +629,7 @@ export function App() {
       /* 세션 내 설정으로만 유지 */
     }
   }, []);
-  const [inference, setInference] = useState<{
-    measurementId: string;
-    phase: "running" | "done" | "error";
-    result: InferenceResult | null;
-    error: string | null;
-    /** canonical 점수가 대표 점수로 적용됐는지 (실험 카드 중복 표시 방지) */
-    applied: boolean;
-  } | null>(null);
+  const [inferenceError, setInferenceError] = useState<string | null>(null);
   const inferenceSeqRef = useRef(0);
   const toggleVisionConsent = useCallback((next: boolean) => {
     setVisionConsent(next);
@@ -639,29 +641,16 @@ export function App() {
   }, []);
   // 스타일링 세션: 수정 전 결과 (기기 메모리에서만, 기준선 미반영)
   const [stylingBefore, setStylingBefore] = useState<{
+    result: DisplayResult;
     imgUrl: string;
     score: number | null;
     featureValues: Record<string, number>;
     adviceSummary: string | null;
   } | null>(null);
-  const [vision, setVision] = useState<VisionState>({
-    phase: "LOCAL_ANALYZING",
-    advice: null,
-    rubric: null,
-    categoryScores: null,
-    enhancedScore: null,
-    complete: false,
-    persisted: false,
-    error: null,
-  });
-  const [visionJob, setVisionJob] = useState<VisionJobState>(initialVisionJobState);
-  const visionJobRef = useRef(visionJob);
-  const dispatchVisionJob = useCallback((event: VisionJobEvent) => {
-    const next = visionJobReducer(visionJobRef.current, event);
-    visionJobRef.current = next;
-    setVisionJob(next);
-    return next;
-  }, []);
+  const [content, setContent] = useState<{
+    measurementId: string; analysis: SharedAdvice["analysis"]; busy: boolean; error: string | null;
+  } | null>(null);
+  const adviceRequest = useRef(0);
   const [satisfaction, setSatisfaction] = useState<string | null>(null);
   // 공유 미리보기: 얼굴 사진 포함 여부를 사용자가 고른 뒤에만 공유한다
   const [shareOpen, setShareOpen] = useState(false);
@@ -695,6 +684,11 @@ export function App() {
     enabled: !guestSession,
   });
   const profile = profileQuery.data?.profile ?? null;
+  const advicePreferences = JSON.stringify(profile);
+  useEffect(() => {
+    adviceRequest.current++;
+    setContent(null);
+  }, [advicePreferences, desiredStyle]);
   const profileRef = useRef<StylingProfile | null>(null);
   profileRef.current = profile;
   /* 성별 필수 게이트: 남성/여성만, 첫 체크 전 1회 선택.
@@ -894,7 +888,7 @@ export function App() {
   );
 
   const saveMutation = useMutation({
-    mutationFn: (args: Parameters<typeof api.saveCheck>[0]) => api.saveCheck(args),
+    mutationFn: (args: Parameters<typeof api.evaluateCheck>[0]) => api.evaluateCheck(args),
     onSuccess: () => {
       void invalidate();
     },
@@ -902,8 +896,14 @@ export function App() {
   });
   const deleteMutation = useMutation({
     mutationFn: (id: number) => api.deleteCheck({ id }),
-    onSuccess: () => {
+    onSuccess: (_, id) => {
       void invalidate();
+      if (checks.find(c => c.id === id)?.measurementId === sessionRef.current?.measurementId) {
+        inferenceSeqRef.current++;
+        adviceRequest.current++;
+        setSession(null);
+        setContent(null);
+      }
       toast("기록을 삭제했어요");
     },
     onError: () => toast("삭제에 실패했어요. 다시 시도해주세요"),
@@ -912,6 +912,9 @@ export function App() {
     mutationFn: () => api.resetChecks({}),
     onSuccess: () => {
       void invalidate();
+      inferenceSeqRef.current++;
+      adviceRequest.current++;
+      setContent(null);
       setSession(null);
       setViewingId(null);
       toast("기록과 기준선을 초기화했어요");
@@ -926,315 +929,6 @@ export function App() {
     },
     onError: () => toast("알림 설정 저장에 실패했어요"),
   });
-
-  /* ---------- Vision 비동기 파이프라인 ----------
-   * 촬영 전 동의가 있으면 로컬 기본 결과가 나오는 즉시(저장 완료를
-   * 기다리지 않고) Vision 분석을 백그라운드로 시작한다. 기본 점수
-   * 화면은 Vision 응답에 차단되지 않는다. 동일 measurementId 중복
-   * 요청 방지, 이전 촬영 결과 폐기, 자동 재시도 없음(수동만), timeout, 동의
-   * 철회를 상태 머신(shared/vision.ts)으로 관리한다. */
-  const visionPayloadRef = useRef<{
-    measurementId: string;
-    styleRoiUrl: string;
-    faceRoiUrl: string | null;
-    localCategories: { harmony: number | null; skin: number | null };
-    scoreSummary: string;
-  } | null>(null);
-
-  const dispatchVision = useCallback(
-    async (attempt: number): Promise<void> => {
-      if (!visionConfigured || guestSession) return;
-      const payload = visionPayloadRef.current;
-      if (!payload) return;
-      // 발사 직전 동의 재확인: 분석 중 철회했으면 전송하지 않는다
-      if (!visionConsentRef.current) return;
-      const { measurementId } = payload;
-      const job = dispatchVisionJob({ type: "vision_dispatched", measurementId });
-      if (job.phase !== "VISION_RUNNING" || job.measurementId !== measurementId) {
-        return; // 중복 요청 또는 이미 취소/완료
-      }
-      setVision((prev) => ({ ...prev, phase: "VISION_RUNNING", error: null }));
-      const toImage = (dataUrl: string) => {
-        const [head, dataBase64] = dataUrl.split(",");
-        return {
-          dataBase64: dataBase64 ?? "",
-          mimeType: head?.includes("image/png") ? "image/png" : "image/jpeg",
-        };
-      };
-      try {
-        const stylingContext: StylingContext | undefined =
-          profileRef.current ||
-          contextRef.current.occasion ||
-          contextRef.current.desiredStyle
-            ? ({
-                ...(profileRef.current ?? {}),
-                // 유효 성별(남성/여성)만 전달 — 점수 가감점 아님
-                ...(genderRef.current
-                  ? { genderPreference: genderRef.current }
-                  : {}),
-                occasion: contextRef.current.occasion,
-                desiredVibe: contextRef.current.desiredStyle,
-              } as StylingContext)
-            : undefined;
-        if (visionEngine === "vlm-lite" && genderRef.current) {
-          // 경량 VLM 단일 호출: 이미지 1장만 전송한다.
-          const lite = await Promise.race([
-            api.analyzeStyleVisionLite({
-              consent: true,
-              measurementId,
-              image: toImage(payload.styleRoiUrl),
-              gender: genderRef.current,
-              occasion: contextRef.current.occasion,
-              desiredStyle: contextRef.current.desiredStyle,
-              ...(stylingContext ? { stylingContext } : {}),
-            } as Parameters<typeof api.analyzeStyleVisionLite>[0]),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("VISION_TIMEOUT")), 60_000),
-            ),
-          ]);
-          if (visionJobRef.current.measurementId !== measurementId) return;
-          if (visionJobRef.current.phase === "VISION_CANCELLED") return;
-          dispatchVisionJob({
-            type: "vision_ready",
-            measurementId,
-            complete: lite.complete,
-          });
-          const liteAdvice = validateAppearanceAdvice({
-            summary: lite.strongestPoint || "AI 스타일 분석이 완료됐어요.",
-            context: {
-              makeupDetected: null,
-              hairVisible: true,
-              outfitVisible: lite.categoryScores.styling != null,
-              referenceAvailable: false,
-            },
-            observations: [
-              ...(lite.strongestPoint
-                ? [{
-                    region: "전체 인상",
-                    observation: lite.strongestPoint,
-                    baselineDifference: null,
-                    visualEffect: "현재 사진에서 가장 괜찮은 부분이에요.",
-                    evidence: ["AI 스타일 분석"],
-                    confidence: 0.7,
-                  }]
-                : []),
-              ...(lite.improvementPoint
-                ? [{
-                    region: "개선 포인트",
-                    observation: lite.improvementPoint,
-                    baselineDifference: null,
-                    visualEffect: "조금만 손보면 인상이 더 살아날 수 있어요.",
-                    evidence: ["AI 스타일 분석"],
-                    confidence: 0.7,
-                  }]
-                : []),
-            ],
-            recommendations: lite.recommendations.map((rec, i) => ({
-              category: (["hair","skin","brow","makeup","lip","grooming","fashion"].includes(rec.category)
-                ? rec.category
-                : "fashion") as "hair",
-              title: rec.action.slice(0, 120),
-              targetRegion: rec.category,
-              reason: rec.reason,
-              instructions: [rec.action],
-              expectedVisualEffect: rec.reason,
-              estimatedTimeSeconds:
-                rec.estimatedSeconds == null
-                  ? null
-                  : Math.max(5, Math.min(1800, rec.estimatedSeconds)),
-              confidence: 0.7,
-              priority: Math.max(0.1, 1 - i * 0.2),
-              ...(rec.colorHex
-                ? { colorSwatches: [{ name: "추천 컬러", hex: rec.colorHex }] }
-                : {}),
-              observation: rec.observation,
-              recommendation: rec.action,
-            })),
-            limitations: lite.complete
-              ? lite.limitations
-              : [
-                  "일부 영역만 평가된 부분 분석이에요. 완전한 느좋력과 구분해 표시해요.",
-                  ...lite.limitations,
-                ],
-          });
-          setVision((prev) => ({
-            ...prev,
-            phase: lite.complete ? "VISION_READY" : "VISION_PARTIAL",
-            advice: liteAdvice ?? prev.advice,
-            enhancedScore: lite.score,
-            complete: lite.complete,
-            persisted: lite.persisted,
-            error: null,
-          }));
-          // VLM은 조언(TOP 3)만 반영한다. 대표 점수(score/scoreKind)는
-          // 기본 분석 그대로 두고, VLM 점수는 enhancedScore 별도 참고값으로만 둔다.
-          setSession((prev) =>
-            !prev || prev.measurementId !== measurementId
-              ? prev
-              : {
-                  ...prev,
-                  result: {
-                    ...prev.result,
-                    enhancedScore: lite.score,
-                    visionStatus: lite.complete ? "ready" : "partial",
-                  },
-                },
-          );
-          if (liteAdvice) toast("AI 스타일 분석이 완료됐어요");
-          return;
-        }
-        const out = await Promise.race([
-          api.analyzeStyleVision({
-            consent: true,
-            measurementId,
-            image: toImage(payload.styleRoiUrl),
-            faceImage: payload.faceRoiUrl ? toImage(payload.faceRoiUrl) : null,
-            referenceImage: contextRef.current.referenceUrl
-              ? toImage(contextRef.current.referenceUrl)
-              : null,
-            occasion: contextRef.current.occasion,
-            desiredStyle: contextRef.current.desiredStyle,
-            makeup: contextRef.current.makeupState,
-            scoreSummary: payload.scoreSummary,
-            localCategories: payload.localCategories,
-            // 백엔드 계약: 선택 전달. 서버 타입 연결 전에도 런타임으로 보낸다.
-            ...(stylingContext ? { stylingContext } : {}),
-          } as Parameters<typeof api.analyzeStyleVision>[0]),
-          new Promise<never>((_, reject) =>
-            setTimeout(
-              () => reject(new Error("VISION_TIMEOUT")),
-              100_000,
-            ),
-          ),
-        ]);
-        // 이전 촬영의 늦은 결과·철회된 분석은 적용하지 않는다
-        if (visionJobRef.current.measurementId !== measurementId) return;
-        if (visionJobRef.current.phase === "VISION_CANCELLED") return;
-        const advice = validateAppearanceAdvice(out.advice);
-        if (!advice) throw new Error("invalid advice schema");
-        dispatchVisionJob({
-          type: "vision_ready",
-          measurementId,
-          complete: out.complete,
-        });
-        setVision({
-          phase: out.complete ? "VISION_READY" : "VISION_PARTIAL",
-          advice,
-          rubric: out.rubric as VisionRubric,
-          categoryScores: out.categoryScores,
-          enhancedScore: out.enhancedScore,
-          complete: out.complete,
-          persisted: out.persisted,
-          error: null,
-        });
-        // Vision은 조언(TOP 3)과 카테고리 참고값만 반영한다. 대표
-        // 점수(score/scoreKind)는 기본 분석 그대로이며, enhancedScore는
-        // 별도 참고값으로만 보관한다 (서버 기록도 대표 점수를 덮지 않음).
-        setSession((prev) => {
-          if (!prev || prev.measurementId !== measurementId) return prev;
-          if (out.record && out.persisted) {
-            return {
-              ...prev,
-              result: {
-                ...fromRecord(out.record),
-                // 구 기록/서버 응답이 enhanced를 대표로 실어 보내도
-                // 현재 세션의 기본 대표 점수를 유지한다.
-                score: prev.result.score,
-                scoreKind: prev.result.scoreKind,
-                enhancedScore: out.enhancedScore,
-                categoryScores: out.categoryScores,
-              },
-              saved: true,
-              pendingSave: null,
-              saveError: null,
-            };
-          }
-          return {
-            ...prev,
-            result: {
-              ...prev.result,
-              enhancedScore: out.enhancedScore,
-              categoryScores: out.categoryScores,
-              visionStatus: out.complete ? "ready" : "partial",
-            },
-          };
-        });
-        if (out.complete) {
-          toast("헤어·스타일·분위기 분석이 완료됐어요");
-        }
-      } catch (e) {
-        if (visionJobRef.current.measurementId !== measurementId) return;
-        if (visionJobRef.current.phase === "VISION_CANCELLED") return;
-        const message = e instanceof Error ? e.message : "";
-        const failure = classifyVisionFailure(message);
-        // 자동 재시도 없음(VISION_MAX_ATTEMPTS=1): 실패하면 기본 결과와
-        // 로컬 추천을 그대로 두고, 사용자가 버튼으로만 다시 시도한다.
-        if (attempt < VISION_MAX_ATTEMPTS && failure.retryable) {
-          dispatchVisionJob({ type: "vision_failed", measurementId });
-          dispatchVisionJob({ type: "vision_retry", measurementId });
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          if (visionJobRef.current.measurementId !== measurementId) return;
-          if (!visionConsentRef.current) return;
-          return dispatchVision(attempt + 1);
-        }
-        dispatchVisionJob({ type: "vision_failed", measurementId });
-        setVision((prev) => ({
-          ...prev,
-          phase: "VISION_FAILED",
-          error: failure.userMessage,
-          retryable: failure.retryable,
-        }));
-      }
-    },
-    [dispatchVisionJob, guestSession, toast, visionConfigured, visionEngine],
-  );
-
-  const retryVision = useCallback(() => {
-    if (!visionConfigured) return;
-    const payload = visionPayloadRef.current;
-    if (!payload) return;
-    dispatchVisionJob({
-      type: "vision_retry",
-      measurementId: payload.measurementId,
-      manual: true,
-    });
-    void dispatchVision(1);
-  }, [dispatchVision, dispatchVisionJob, visionConfigured]);
-
-  const optInVision = useCallback(() => {
-    if (!visionConfigured) return;
-    // 촬영 후 동의한 경우에도 같은 사진으로 Vision을 시작할 수 있다
-    toggleVisionConsent(true);
-    const payload = visionPayloadRef.current;
-    if (!payload) return;
-    if (visionJobRef.current.phase === "VISION_SKIPPED") {
-      visionJobRef.current = {
-        ...visionJobRef.current,
-        phase: "VISION_PENDING",
-      };
-      setVisionJob(visionJobRef.current);
-    }
-    void dispatchVision(1);
-  }, [dispatchVision, toggleVisionConsent, visionConfigured]);
-
-  const cancelVision = useCallback(() => {
-    const payload = visionPayloadRef.current;
-    toggleVisionConsent(false);
-    if (!payload) return;
-    dispatchVisionJob({
-      type: "vision_cancelled",
-      measurementId: payload.measurementId,
-    });
-    setVision((prev) => ({ ...prev, phase: "VISION_CANCELLED", error: null }));
-    // 서버에도 철회를 알려 완료된 결과가 기록에 적용되지 않게 한다
-    // (게스트는 서버에 보낸 적이 없으므로 호출하지 않는다)
-    if (!guestSession) {
-      void api
-        .cancelVisionAnalysis({ measurementId: payload.measurementId })
-        .catch(() => undefined);
-    }
-    toast("Vision 동의를 철회했어요. 다음 촬영부터 전송되지 않아요");
-  }, [dispatchVisionJob, guestSession, toast, toggleVisionConsent]);
 
   type CheckSource = "camera" | "native-capture" | "photo-library";
   const [multiFace, setMultiFace] = useState<{
@@ -1274,16 +968,12 @@ export function App() {
         typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const consentAtCapture =
-        visionConfigured && visionConsentRef.current && !guestSession;
-      // 검증된 학습형 모델이 채점 가능하면 일반 채점에서 VLM을 자동
-      // 호출하지 않는다 (유료 VLM 자동 호출 0회). Vision payload는
-      // 명시적 스타일링 요청용으로만 보관하고 phase는 skipped다.
       const scoringReadyAtCapture = inferenceScoringReady();
-      const autoVisionConsent = consentAtCapture && !scoringReadyAtCapture;
-      visionPayloadRef.current = null; // 이전 촬영 payload 잔류 방지
+      const seq = ++inferenceSeqRef.current;
+      adviceRequest.current++;
+      setContent(null);
+      setInferenceError(null);
       const contextAtCapture = { ...contextRef.current };
-      dispatchVisionJob({ type: "local_started", measurementId });
       const imgUrl = canvas.toDataURL("image/jpeg", 0.85);
       setScanning(true);
       setScanHint(
@@ -1317,7 +1007,7 @@ export function App() {
           enhancedScore: null,
           categoryScores: null,
           skinSubScores: null,
-          visionStatus: "pending",
+          evaluation: null,
           measurementId,
           lightingQuality: null,
           poseQuality: null,
@@ -1330,23 +1020,12 @@ export function App() {
         latencyMs: null,
         ablation: null,
         advice: null,
-        styleRoiUrl: null,
-        faceRoiUrl: null,
+        imageBase64: null,
         stylingOnly,
         featureValues: {},
         measurementId,
         keptExisting: false,
         awaitingSaveConfirm: false,
-      });
-      setVision({
-        phase: "LOCAL_ANALYZING",
-        advice: null,
-        rubric: null,
-        categoryScores: null,
-        enhancedScore: null,
-        complete: false,
-        persisted: false,
-        error: null,
       });
       setSatisfaction(null);
       requestAnimationFrame(() =>
@@ -1505,10 +1184,12 @@ export function App() {
                       : null,
                 },
               );
-        const styleRoiUrl =
-          result.status === "retake" ? null : styleRoiDataUrl(canvas, extraction.box);
-        const faceRoiUrl =
-          result.status === "retake" ? null : faceRoiDataUrl(canvas, extraction.box);
+        const image = result.status === "retake" || guestSession ? null : canvasToJpegBase64(canvas);
+        const bytes = image && Uint8Array.from(atob(image.dataBase64), c => c.charCodeAt(0));
+        const imageSha256 = bytes && crypto.subtle
+          ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("")
+          : undefined;
+        if (seq !== inferenceSeqRef.current) return;
         const featureValues = Object.fromEntries(
           Object.entries(extraction.measured)
             .filter(([, m]) => m.valid && isNum(m.value))
@@ -1517,8 +1198,6 @@ export function App() {
         if (result.status !== "retake") {
           setPrefPhotos((prev) => [...prev.slice(-1), { imgUrl, features: featureValues }]);
         }
-        // 기본 결과를 즉시 표시한다. 저장과 Vision은 병렬로 진행되며
-        // 결과 화면을 차단하지 않는다.
         setSession({
           result: display,
           extraction,
@@ -1528,8 +1207,7 @@ export function App() {
           pendingSave: null,
           latencyMs,
           advice,
-          styleRoiUrl,
-          faceRoiUrl,
+          imageBase64: image?.dataBase64 ?? null,
           stylingOnly,
           featureValues,
           measurementId,
@@ -1548,13 +1226,7 @@ export function App() {
                 )
               : null,
         });
-        setScanning(false);
-        // 학습형 채점 (동의·활성화 시에만 전송). stale 응답은 seq로 버린다.
-        // - scoringReady(검증된 모델)면 analyzeInference를 await한 뒤
-        //   저장으로 진행한다. ok면 canonical 점수가 대표 점수가 되어
-        //   세션 결과·기록·평가 문구·공유 카드가 모두 같은 점수를 쓴다.
-        //   ok가 아니면 legacy 경로를 그대로 유지한다.
-        // - scoringReady가 아니면 기존처럼 실험 카드로만 표시한다.
+        if (guestSession || result.status === "retake") setScanning(false);
         let canonicalScore: number | null = null;
         const inferenceEligible =
           inferenceEnabled() &&
@@ -1564,14 +1236,6 @@ export function App() {
           extraction.box;
         const headBox = extraction.box;
         if (inferenceEligible && headBox) {
-          const seq = ++inferenceSeqRef.current;
-          setInference({
-            measurementId,
-            phase: "running",
-            result: null,
-            error: null,
-            applied: false,
-          });
           const localFeatures: Record<string, number | null> = {};
           for (const key of [
             "cheekWidthRatio",
@@ -1587,148 +1251,17 @@ export function App() {
             localFeatures[key] =
               m && m.valid && isNum(m.value) ? m.value : null;
           }
-          const inferencePromise = analyzeInference({
-            measurementId,
-            canvas,
-            box: headBox,
-            gender: genderRef.current,
-            localFeatures,
-          });
-          if (scoringReadyAtCapture) {
-            try {
-              const r = await inferencePromise;
-              if (inferenceSeqRef.current === seq) {
-                if (r.status === "ok" && r.score != null) {
-                  canonicalScore = Math.round(r.score);
-                  setInference({
-                    measurementId,
-                    phase: "done",
-                    result: r,
-                    error: null,
-                    applied: true,
-                  });
-                  // 대표 점수 교체: verdict·forecast·공유 카드는 모두
-                  // session result.score를 쓰므로 자동으로 일치한다.
-                  // localScore(기본 분석)는 비교용으로 그대로 둔다.
-                  const appliedScore = canonicalScore;
-                  setSession((prev) =>
-                    !prev || prev.measurementId !== measurementId
-                      ? prev
-                      : {
-                          ...prev,
-                          result: {
-                            ...prev.result,
-                            score: appliedScore,
-                            scoreKind: "learned",
-                            visionStatus: "skipped",
-                          },
-                        },
-                  );
-                } else {
-                  setInference({
-                    measurementId,
-                    phase: "done",
-                    result: r,
-                    error: null,
-                    applied: false,
-                  });
-                }
-              }
-            } catch (e: unknown) {
-              if (inferenceSeqRef.current === seq) {
-                setInference({
-                  measurementId,
-                  phase: "error",
-                  result: null,
-                  error:
-                    e instanceof Error
-                      ? e.message
-                      : "학습형 분석에 실패했어요.",
-                  applied: false,
-                });
-              }
-              // canonical 실패 시 legacy 점수로 저장한다 (가짜 점수 금지).
-              canonicalScore = null;
+          try {
+            const r = await analyzeInference({ measurementId, canvas, image, box: headBox, gender: genderRef.current, localFeatures });
+            if (seq !== inferenceSeqRef.current) return;
+            if (r.status === "ok" && r.imageSha256 && r.imageSha256 !== imageSha256) {
+              throw new Error("사진과 분석 결과가 일치하지 않아요.");
             }
-          } else {
-            void inferencePromise
-              .then((r) => {
-                if (inferenceSeqRef.current !== seq) return; // stale
-                setInference({
-                  measurementId,
-                  phase: "done",
-                  result: r,
-                  error: null,
-                  applied: false,
-                });
-              })
-              .catch((e: unknown) => {
-                if (inferenceSeqRef.current !== seq) return; // stale
-                setInference({
-                  measurementId,
-                  phase: "error",
-                  result: null,
-                  error:
-                    e instanceof Error
-                      ? e.message
-                      : "학습형 분석에 실패했어요.",
-                  applied: false,
-                });
-              });
+            canonicalScore = scoringReadyAtCapture && r.status === "ok" ? r.score : null;
+          } catch (e) {
+            if (seq !== inferenceSeqRef.current) return;
+            setInferenceError(e instanceof Error ? e.message : "서버 모델 분석에 실패했어요.");
           }
-        } else {
-          inferenceSeqRef.current += 1;
-          setInference(null);
-        }
-        if (scoringReadyAtCapture && canonicalScore == null) {
-          // canonical 미적용이어도 scoringReady 일반 채점에서는 Vision
-          // 자동 호출이 없음을 세션 상태에 반영한다.
-          setSession((prev) =>
-            !prev || prev.measurementId !== measurementId
-              ? prev
-              : {
-                  ...prev,
-                  result: { ...prev.result, visionStatus: "skipped" },
-                },
-          );
-        }
-        dispatchVisionJob({ type: "local_ready", consent: autoVisionConsent });
-        setVision((prev) => ({
-          ...prev,
-          phase: autoVisionConsent && result.status !== "retake"
-            ? "VISION_PENDING"
-            : "VISION_SKIPPED",
-        }));
-
-        if (result.status === "retake") {
-          toast("재촬영이 필요해요. 사유를 확인해주세요");
-          return;
-        }
-
-        // Vision 병렬 시작 (자동 동의한 경우에만 이미지 전송).
-        // scoringReady면 자동 dispatch하지 않고 payload만 보관한다.
-        const representativeScore = canonicalScore ?? result.score;
-        if (styleRoiUrl) {
-          const sub = result.skinSubScores;
-          visionPayloadRef.current = {
-            measurementId,
-            styleRoiUrl,
-            faceRoiUrl,
-            localCategories: result.localCategories,
-            scoreSummary:
-              `${canonicalScore != null ? "학습형 점수" : "기본 분석 점수"} ${representativeScore ?? "-"}점, 얼굴 조화 ${Math.round(result.localCategories.harmony ?? 0)}, ` +
-              `피부 표현 ${Math.round(result.localCategories.skin ?? 0)} ` +
-              `(전역 균일도 ${sub.uniformity != null ? Math.round(sub.uniformity) : "-"}, ` +
-              `국소 붉은기 ${sub.redness != null ? Math.round(sub.redness) : "-"}, ` +
-              `국소 잡티 ${sub.blemish != null ? Math.round(sub.blemish) : "-"}), ` +
-              `개인 컨디션 ${result.dailyConditionScore != null ? Math.round(result.dailyConditionScore) : "수집 중"}`,
-          };
-          if (autoVisionConsent) void dispatchVision(1);
-        }
-
-        if (stylingOnly) {
-          toast("수정 후 재촬영 완료 · 일일 기록에는 반영되지 않았어요");
-          return;
         }
         if (result.score == null) return;
         if (guestSession) {
@@ -1756,7 +1289,7 @@ export function App() {
           toast(`기본 분석 ${display.score}점 · 게스트 체험 결과예요`);
           return;
         }
-        const pendingSave: Parameters<typeof api.saveCheck>[0] = {
+        const pendingSave: Parameters<typeof api.evaluateCheck>[0] = {
           dateKey: todayKey,
           slot: slotOf(now),
           capturedAt: now.getTime(),
@@ -1772,7 +1305,7 @@ export function App() {
           quality: extraction.quality,
           captureConditions: extraction.conditions,
           clientScore: canonicalScore ?? result.score,
-          visionConsent: autoVisionConsent,
+          imageSha256,
           // 서버가 canonical 행을 조회해 대표 점수를 확정한다.
           // pendingSave에 포함되므로 명시 저장/재시도에서도 유지된다.
           applyCanonicalScore: canonicalScore != null,
@@ -1784,43 +1317,45 @@ export function App() {
         // 저품질 측정이 정상 기록을 덮는 것은 서버 교체 정책이 막는다.
         const autoSave =
           !isPhoto || opts?.capturedDateKey === todayKey;
-        if (!autoSave) {
-          setSession((prev) =>
-            prev && prev.measurementId === measurementId
-              ? { ...prev, pendingSave, awaitingSaveConfirm: true }
-              : prev,
-          );
-          toast("사진 결과예요. 오늘 기록에는 자동 저장되지 않아요");
-          return;
-        }
         try {
-          const canonical = await saveMutation.mutateAsync(pendingSave);
+          const preview = stylingOnly || !autoSave;
+          const canonical = preview ? await api.evaluateCheck({ ...pendingSave, preview: true })
+            : await saveMutation.mutateAsync(pendingSave);
+          if (seq !== inferenceSeqRef.current) return;
+          const check = canonical.preview ?? canonical.check;
+          if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
             // 서버 확정 기록(canonical 적용 시 학습형 대표 점수)을 그대로 적용한다.
             return {
               ...prev,
-              result: fromRecord(canonical.check),
-              saved: !canonical.keptExisting,
+              result: fromRecord(check),
+              saved: !preview && !canonical.keptExisting && check.score != null,
+              awaitingSaveConfirm: !stylingOnly && !autoSave && check.score != null,
               keptExisting: canonical.keptExisting,
-              pendingSave: null,
+              pendingSave: !stylingOnly && !autoSave && check.score != null ? pendingSave : null,
               saveError: null,
             };
           });
-          if (canonical.keptExisting) {
+          if (check.score == null) {
+            toast("사진에서 평가할 수 있는 항목이 부족해요.");
+          } else if (preview) {
+            toast(stylingOnly ? "수정 후 재촬영 완료 · 일일 기록에는 반영되지 않았어요" : "사진 결과예요. 오늘 기록에는 자동 저장되지 않아요");
+          } else if (canonical.keptExisting) {
             toast("이번 측정은 품질이 낮아 오늘의 기존 기록을 유지했어요");
           } else {
             toast(
-              `${canonicalScore != null ? "학습형 점수" : "기본 분석"} ${canonical.check.score}점 · 저장 완료`,
+              `${check.scoreKind === "learned" ? "학습형 점수" : "기본 분석"} ${canonical.check.score}점 · 저장 완료`,
             );
           }
         } catch (e) {
+          if (seq !== inferenceSeqRef.current) return;
           const saveError = describeSaveFailure(
             e instanceof Error ? e.message : "",
           );
           setSession((prev) =>
             prev && prev.measurementId === measurementId
-              ? { ...prev, saveError, pendingSave }
+              ? { ...prev, saveError, pendingSave: stylingOnly ? null : pendingSave }
               : prev,
           );
           toast("분석은 완료됐어요. 기록 저장만 실패해 결과 카드에서 다시 저장할 수 있어요");
@@ -1855,7 +1390,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, dispatchVision, dispatchVisionJob, guestSession, saveMutation, toast],
+    [checks, data.data, guestSession, saveMutation, toast],
   );
 
   const retryingSaveRef = useRef(false);
@@ -1869,15 +1404,16 @@ export function App() {
         prev && prev.measurementId === targetId
           ? {
               ...prev,
-              result: fromRecord(canonical.check),
-              saved: !canonical.keptExisting,
+              result: fromRecord(canonical.preview ?? canonical.check),
+              saved: !canonical.keptExisting && canonical.check.score != null,
+              keptExisting: canonical.keptExisting,
               saveError: null,
               pendingSave: null,
               awaitingSaveConfirm: false,
             }
           : prev,
       );
-      toast("기록을 저장했어요");
+      toast(canonical.check.score == null ? "평가 범위가 부족해요" : canonical.keptExisting ? "오늘의 기존 기록을 유지했어요" : "기록을 저장했어요");
     } catch (e) {
       toast(describeSaveFailure(e instanceof Error ? e.message : ""));
     } finally {
@@ -2495,7 +2031,7 @@ export function App() {
     const same = checks.filter(
       (c) =>
         c.calibrationVersion === latest.calibrationVersion &&
-        c.scoreKind === latest.scoreKind &&
+        sameEngine(c, latest) &&
         !c.corrupt,
     );
     const mean = (rows: CheckRecord[]) =>
@@ -2613,15 +2149,16 @@ export function App() {
   const recaptureAfterFix = useCallback(() => {
     if (session) {
       setStylingBefore({
+        result: session.result,
         imgUrl: session.imgUrl,
         score: session.result.score,
         featureValues: session.featureValues,
-        adviceSummary: (vision.advice ?? session.advice)?.summary ?? null,
+        adviceSummary: content?.analysis?.topFixes[0]?.title ?? session.advice?.summary ?? null,
       });
     }
     pendingStylingRef.current = true;
     void openCamera();
-  }, [session, vision.advice, openCamera]);
+  }, [session, content, openCamera]);
 
   const exportingRef = useRef(false);
   const exportRecords = async (format: "json" | "csv") => {
@@ -2764,25 +2301,39 @@ export function App() {
       toast("AI 맞춤 분석은 로그인 후 이용할 수 있어요. 기본 분석은 지금 바로 가능해요");
       return;
     }
-    if (!visionConfigured) {
+    if (!visionConfigured && next) {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
       return;
     }
+    toggleVisionConsent(next);
     if (!next) {
-      // 철회는 즉시: 진행 중 분석 중단 + 서버 취소 + 다음 촬영부터 미전송
-      if (visionPayloadRef.current) cancelVision();
-      else {
-        toggleVisionConsent(false);
-        toast("AI 맞춤 스타일링을 껐어요");
-      }
-      return;
+      adviceRequest.current++;
+      setContent(null);
+      if (!guestSession) void api.cancelVisionAnalysis({ withdrawAll: true })
+        .then(() => void invalidate())
+        .catch(() => toast("서버의 분석 기록 삭제를 다시 시도해주세요."));
     }
-    if (visionPayloadRef.current && vision.phase === "VISION_SKIPPED") {
-      optInVision();
-    } else {
-      toggleVisionConsent(true);
-      toast("AI 맞춤 스타일링을 켰어요. 다음 촬영부터 적용돼요");
-    }
+  };
+  const sharedAdvice: SharedAdvice = {
+    analysis: content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
+    busy: content?.busy ?? false, error: content?.error ?? null, consent: visionConsent,
+    available: !!(!viewingRecord && visionConfigured && session?.imageBase64 && session.result.evaluation?.imageSha256),
+    onConsent: handleAiToggle,
+    request: () => {
+      if (!session?.imageBase64 || !visionConsent || content?.busy || content?.analysis || !sharedAdvice.available) return;
+      const measurementId = session.measurementId;
+      const seq = ++adviceRequest.current;
+      setContent({ measurementId, busy: true, error: null, analysis: null });
+      trackAnalytics("content_analysis_requested");
+      void api.analyzeContent({
+        consent: true, image: { dataBase64: session.imageBase64, mimeType: "image/jpeg" },
+        measurementId, desiredStyleId: desiredStyle,
+      }).then(({ analysis }) => {
+        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: null, analysis });
+      }).catch(() => {
+        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
+      });
+    },
   };
   // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
   // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
@@ -2792,9 +2343,7 @@ export function App() {
     : guestSession && !aiOn
       ? "AI 맞춤은 로그인 후 이용할 수 있어요. 기본 분석은 바로 가능해요"
       : aiOn
-        ? inferenceScoringReady()
-          ? "AI 맞춤을 켜면 결과 화면에서 직접 요청할 때만 분석해요"
-          : "AI 맞춤을 켜면 고칠 것 TOP 3까지 받아요"
+        ? "결과 화면에서 직접 요청하면 숨은 느좋력과 TOP 3를 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
   const aiToggle = (
     <button
@@ -2802,7 +2351,7 @@ export function App() {
       role="switch"
       aria-checked={aiOn}
       aria-label="AI 맞춤 스타일링"
-      disabled={!visionConfigured}
+      disabled={!visionConfigured && !visionConsent}
       className="hr-ai-toggle"
       onClick={() => handleAiToggle(!visionConsent)}
     >
@@ -2818,7 +2367,7 @@ export function App() {
           {scoringConsent
             ? inferenceScoringReady()
               ? "켜짐 · 사진을 서버 모델로 보내 학습형 점수를 대표 점수로 받아요"
-              : "켜짐 · 사진을 서버 모델로 보내 학습형 점수를 따로 받아요"
+              : "켜짐 · 사진을 서버로 보내 실험 평가를 확인해요. 승인된 모델은 대표 점수에 반영돼요."
             : "꺼짐 · 사진이 채점 서버로 전송되지 않아요"}
         </span>
       </div>
@@ -2849,9 +2398,8 @@ export function App() {
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        기본 분석은 기기 안에서만 해요. AI 맞춤을 켜면 얼굴·스타일 영역
-        이미지가 분석 목적으로 전송되고, 끄면 즉시 철회돼요. 원본 사진은
-        우리 서버에 저장하지 않아요.
+        AI 맞춤에 동의하고 결과 화면에서 직접 요청하면 사진 한 장을 외부 AI에 보내요.
+        끄면 동의를 철회하고 서버의 심화 분석 기록을 삭제해요. 서버 채점은 별도로 선택할 수 있어요.
       </p>
     </details>
   );
@@ -2886,7 +2434,7 @@ export function App() {
     ? (checks.find(
         (c) =>
           c.dateKey !== display.dateKey &&
-          c.scoreKind === display.scoreKind &&
+          sameEngine(c, display) &&
           !c.corrupt,
       ) ?? null)
     : null;
@@ -2894,18 +2442,14 @@ export function App() {
     display?.score != null && prevRecord
       ? display.score - prevRecord.score
       : null;
-  const impressionSummary = !viewingRecord
-    ? ((vision.advice ?? session?.advice)?.summary ??
-      (display ? punchlineFor(display) : null))
-    : display
-      ? punchlineFor(display)
-      : null;
+  const impressionSummary = sharedAdvice.analysis?.topFixes[0]?.title ??
+    (display ? punchlineFor(display) : null);
 
   /* 평소/최고/최근 7일: 같은 산정 방식(scoreKind) 기록만 비교한다.
    * 가짜 데이터 없음 — 기록이 없으면 평소 값은 null로 비워둔다. */
   const comparableRecords = display
     ? checks.filter(
-        (c) => c.scoreKind === display.scoreKind && !c.corrupt,
+        (c) => sameEngine(c, display) && !c.corrupt,
       )
     : [];
   const priorRecords = display
@@ -3026,6 +2570,7 @@ export function App() {
                 type="button"
                 className="hr-photo-share"
                 aria-label="공유 카드 만들기"
+                disabled={display.score == null}
                 aria-expanded={shareOpen}
                 onClick={() => setShareOpen(true)}
               >
@@ -3033,7 +2578,7 @@ export function App() {
               </button>
             </div>
           )}
-          {shareOpen && (
+          {shareOpen && display.score != null && (
             <div className="share-sheet hr-share-sheet" role="dialog" aria-label="공유 미리보기">
               <b>이렇게 공유돼요</b>
               <p className="evidence">
@@ -3105,12 +2650,6 @@ export function App() {
               </button>
             </div>
           )}
-          {!viewingRecord && vision.phase === "VISION_PARTIAL" && (
-            <div className="notice" role="status">
-              일부 항목은 사진에서 확인이 어려워 전체 점수로 바꾸지
-              않았어요. 확인된 추천은 아래에 있어요.
-            </div>
-          )}
           {!viewingRecord && session?.keptExisting && (
             <div className="notice" role="status">
               이번 측정은 품질이 낮아 오늘의 기존 기록을 유지했어요.
@@ -3132,7 +2671,7 @@ export function App() {
             </div>
           )}
 
-          <section
+          {display.score != null && <section
             className="hr-glass hr-score score-card"
             aria-label="느좋력 점수"
           >
@@ -3175,19 +2714,26 @@ export function App() {
             </div>
             {display.scoreKind !== "basic" && (
               <p className="verdict-sub hr-verdict-sub">
-                {display.scoreKind === "learned"
+                {display.evaluation?.engine === "vnext"
+                  ? "VNext · 얼굴, 피부, 헤어, 스타일링, 분위기를 함께 평가했어요."
+                  : display.scoreKind === "learned"
                   ? "검증된 학습형 모델이 산정한 느좋력이에요."
                   : display.scoreKind === "enhanced"
                     ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-          </section>
+            {display.evaluation?.explanation.map(t => <p key={t} className="evidence">{t}</p>)}
+            {display.evaluation?.limitations.map(t => <p key={t} className="evidence">{t}</p>)}
+          </section>}
+          {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
+          {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 
           {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
           <details className="hr-num-card result-details">
             <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
-            {display.categoryScores && (
+            {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
+            {display.scoreKind !== "learned" && display.categoryScores && (
               <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
                 {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
                   (k, i) => {
@@ -3197,19 +2743,13 @@ export function App() {
                         <CauseBar
                           key={k}
                           name={NEUJOH_CATEGORY_LABELS[k]}
-                          pctText={
-                            !viewingRecord &&
-                            (vision.phase === "VISION_PENDING" ||
-                              vision.phase === "VISION_RUNNING")
-                              ? "분석 중"
-                              : "미포함"
-                          }
+                          pctText="미포함"
                           widthPct={0}
                           evidence={
                             k === "hairFraming" ||
                             k === "colorStyling" ||
                             k === "vibe"
-                              ? "AI 맞춤 분석을 켜면 이 항목이 더해져요."
+                              ? "기본 분석의 반영 항목에서 제외돼요."
                               : "측정 정보가 부족해요."
                           }
                           tone={i % 3}
@@ -3236,7 +2776,7 @@ export function App() {
                 )}
               </div>
             )}
-            {display.skinSubScores && (
+            {display.scoreKind !== "learned" && display.skinSubScores && (
               <div style={{ marginTop: 6 }}>
                 {(
                   [
@@ -3262,6 +2802,8 @@ export function App() {
                 })}
               </div>
             )}
+            {display.scoreKind === "learned" && !display.evaluation?.canonical &&
+              <p className="evidence">학습형 총점의 항목별 기여도는 확인하기 어려워요.</p>}
             <p className="evidence" style={{ marginTop: 8 }}>
               {statusLabel(display)}
               {!viewingRecord && session?.saved
@@ -3276,112 +2818,32 @@ export function App() {
             </p>
           </details>
 
-          {display.score != null && (
-            <ViralPanel measurementId={display.measurementId}
+          {display.evaluation?.shadow && <details className="hr-num-card result-details">
+            <summary className="hr-num-head">실험 평가 · VNext</summary>
+            <EvaluationDetails value={display.evaluation.shadow} />
+          </details>}
+          {(display.evaluation || display.score != null) && (
+            <ViralPanel key={display.measurementId} advice={sharedAdvice} measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
               forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
-          {!viewingRecord && session?.advice && (
+          {(display.evaluation || (!viewingRecord && session?.advice)) && (
             <AdvisorPanel
-              localAdvice={session.advice}
-              vision={vision}
-              consent={visionConsent}
-              onRetryVision={retryVision}
-              onCancelVision={cancelVision}
-              stylingOnly={session.stylingOnly}
+              localAdvice={viewingRecord ? null : session?.advice ?? null}
+              shared={sharedAdvice}
+              rules={display.evaluation?.rules ?? null}
+              stylingOnly={!viewingRecord && !!session?.stylingOnly}
               onFeedback={submitFeedback}
-              visionConfigured={visionConfigured}
-              imgUrl={displayImg}
-              score={display.score}
               recaptureBusy={busy || cameraOpening}
-              onRecapture={() => requireGender(() => recaptureAfterFix())}
+              onRecapture={viewingRecord ? undefined : () => requireGender(() => recaptureAfterFix())}
             />
           )}
-          {!viewingRecord && inference?.applied ? (
-            <section
-              className="hr-glass inference-card"
-              aria-label="학습형 점수 적용 안내"
-            >
-              <h4 className="advisor-h4">학습형 점수</h4>
-              <p className="evidence">
-                검증된 학습형 모델 점수가 위 대표 점수에 적용됐어요.
-                저장하면 기록에도 같은 점수가 남아요.
-                {inference.result?.model?.modelVersion
-                  ? ` (${inference.result.model.modelVersion})`
-                  : ""}
-              </p>
-            </section>
-          ) : !viewingRecord && inference ? (
-            <section
-              className="hr-glass inference-card"
-              aria-label="학습형 점수 (실험)"
-            >
-              <h4 className="advisor-h4">학습형 점수 (실험)</h4>
-              {inference.phase === "running" ? (
-                <p className="evidence" role="status">
-                  서버 모델이 분석 중이에요…
-                </p>
-              ) : inference.phase === "error" ? (
-                <p className="evidence">{inference.error}</p>
-              ) : inference.result?.status === "ok" &&
-                inference.result.score != null ? (
-                <>
-                  <p className="inference-score">
-                    {Math.round(inference.result.score)}
-                    <span className="score-unit">점</span>
-                  </p>
-                  <p className="evidence">
-                    실험용 학습형 모델 점수예요. 대표 점수를 대체하지 않으니
-                    위 기본 점수와는 별도로 봐주세요.
-                    {inference.result.model?.modelVersion
-                      ? ` (${inference.result.model.modelVersion})`
-                      : ""}
-                  </p>
-                </>
-              ) : (
-                <p className="evidence">
-                  지금은 학습형 모델을 사용할 수 없어요
-                  {inference.result?.reason
-                    ? ` (${inference.result.reason})`
-                    : ""}
-                  . 기본 점수는 그대로예요.
-                </p>
-              )}
-            </section>
-          ) : null}
-          {/* scoringReady 일반 채점에서는 VLM을 자동 호출하지 않는다.
-              스타일링 조언은 이 명시적 요청으로만 시작한다. */}
-          {!viewingRecord &&
-            inferenceScoringReady() &&
-            vision.phase === "VISION_SKIPPED" &&
-            visionConfigured &&
-            !guestSession && (
-              <section
-                className="hr-glass"
-                aria-label="AI 맞춤 스타일링 명시 요청"
-              >
-                <p className="evidence">
-                  일반 채점에서는 AI 맞춤 분석을 자동으로 호출하지
-                  않아요. 헤어·메이크업·분위기 조언이 필요하면 직접
-                  요청해주세요.
-                </p>
-                <div className="row">
-                  <button
-                    className="btn btn-ghost btn-small"
-                    type="button"
-                    onClick={optInVision}
-                  >
-                    AI 맞춤 스타일링 요청
-                  </button>
-                </div>
-              </section>
-            )}
+          {!viewingRecord && inferenceError && <p role="alert">{inferenceError}</p>}
           {viewingRecord && (
             <p className="evidence" style={{ marginTop: 12 }}>
-              저장된 기록에는 사진이 없어 스타일링 추천은 만들 수 없어요.
-              새로 check하면 오늘 모습 기준 추천을 받을 수 있어요.
+              저장된 기록에서 새 심화 분석을 요청하려면 사진을 다시 찍어주세요.
             </p>
           )}
 
@@ -3400,7 +2862,7 @@ export function App() {
                   <img src={session.imgUrl} alt="수정 후 사진" />
                   <figcaption>
                     후 {display.score != null ? `${display.score}점` : ""}
-                    {stylingBefore.score != null && display.score != null
+                    {sameEngine(stylingBefore.result, display) && stylingBefore.score != null && display.score != null
                       ? ` (${display.score - stylingBefore.score >= 0 ? "+" : ""}${display.score - stylingBefore.score}점)`
                       : ""}
                   </figcaption>
@@ -3594,6 +3056,7 @@ export function App() {
           {/* 공유 / 저장 / 기록 (핵심 순서 뒤 보조 액션) */}
           <div className="result-actions hr-result-actions">
             <button
+              disabled={display.score == null}
               className="btn btn-ghost btn-small"
               type="button"
               onClick={() => {
@@ -3606,6 +3069,7 @@ export function App() {
             <button
               className="btn btn-ghost btn-small"
               type="button"
+              disabled={display.score == null}
               onClick={() => void downloadResult()}
             >
               이미지 저장
@@ -3625,13 +3089,14 @@ export function App() {
           <button
             type="button"
             className="link-btn hr-copy-btn"
+            disabled={display.score == null}
             onClick={() => void copyResult()}
           >
             결과 문구 복사
           </button>
           {/* 7. 친구 대결 (결과 화면 맨 아래) */}
-          {display.score != null && !guestSession && (
-            <ChallengeCard score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
+          {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
+            <ChallengeCard key={display.measurementId} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
         </>
       )}
@@ -4183,7 +3648,7 @@ export function App() {
       ? recentChart[recentChart.length - 1]!.scoreKind
       : null;
   const chartSeries = chartKind
-    ? recentChart.filter((c) => c.scoreKind === chartKind)
+    ? recentChart.filter((c) => sameEngine(c, recentChart[recentChart.length - 1]!))
     : [];
   const chartKindLabel =
     chartKind === "basic"
@@ -4424,7 +3889,7 @@ export function App() {
                 const idx = checks.indexOf(c);
                 const prev = checks
                   .slice(idx + 1)
-                  .find((p) => p.scoreKind === c.scoreKind);
+                  .find((p) => sameEngine(p, c));
                 const delta = prev ? c.score - prev.score : null;
                 return (
                   <li key={c.id} className="mock-row-wrap">
@@ -4882,16 +4347,15 @@ export function App() {
           <summary>개인정보처리방침</summary>
           <ul className="legal-list">
             <li>
-              <b>원본 사진</b> — 기본 분석은 이 기기 안에서만 실행되고,
-              원본 사진은 서버에 저장되지 않아요.
+              <b>원본 사진</b> — 기본 측정은 기기에서 진행해요. 서버 채점에 동의하면 사진을
+              채점 서버로 전송해요. 채점과 심화 분석에 사용한 원본 사진은 서버에 저장하지 않아요.
             </li>
             <li>
-              <b>저장되는 기록</b> — 점수와 얼굴 측정값, 촬영 시각만
-              기록으로 저장돼요.
+              <b>저장되는 기록</b> — 점수, 측정값, 평가 근거, 사진의 해시와 촬영 시각을 기록해요.
+              심화 분석을 요청하면 추천 결과도 저장해요.
             </li>
             <li>
-              <b>AI 맞춤 분석</b> — 동의한 경우에만 얼굴·스타일 영역
-              이미지가 분석 목적으로 전송돼요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
+              <b>AI 맞춤 분석</b> — 동의 후 직접 요청할 때만 사진 한 장을 외부 AI에 전송해요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
               즉시 철회돼요.
             </li>
             <li>

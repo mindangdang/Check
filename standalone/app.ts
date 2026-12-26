@@ -65,7 +65,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import * as schema from "../server/src/schema";
 
 export interface AppDeps {
@@ -464,7 +464,8 @@ export function createApp(deps: AppDeps): App {
           env.NODE_ENV !== "production";
         const validation = validateArtifactForActivation(parsed, allowUnvalidated, raw);
         if (!validation.ok) {
-          startupBlocked = true;
+          startupBlocked = !cfg.vnext;
+          if (cfg.vnext) cfg.artifactPath = null;
           logEvent({ event: "inference_startup_gate_blocked", code: validation.code });
         }
       }
@@ -727,7 +728,9 @@ export function createApp(deps: AppDeps): App {
       viewer: { isOwner: true, museId: userId },
       db: () => db as never,
       invalidateQueries: () => {},
-      inference: createInference(visionConfig, userId, usageStore),
+      inference: Object.assign(createInference(visionConfig, userId, usageStore), {
+        approvedVNext: inferenceService?.scoringSnapshot().approvedVNext,
+      }),
       neujohEngine,
     };
     try {
@@ -1272,6 +1275,8 @@ export function createApp(deps: AppDeps): App {
           logEvent({ event: "inference_persistence_failed", requestId, stage: "read" });
           return persistenceOutcome();
         }
+        const [initial] = await userDb.select().from(schema.baselineState).where(eq(schema.baselineState.id, 1));
+        const revision = initial?.revision ?? 0;
         let result: AnalysisResult;
         try {
           result = await service.analyze({
@@ -1294,6 +1299,10 @@ export function createApp(deps: AppDeps): App {
             },
           };
         }
+        if (result.status === "ok") {
+          result.imageSha256 = createHash("sha256")
+            .update(Buffer.from(imageRec.dataBase64 as string, "base64")).digest("hex");
+        }
         logEvent({ event: "inference_analyze", requestId, status: result.status, durationMs: result.timing.totalMs });
         // ok만 영속한다. transient 상태는 캐시하지 않아 같은
         // measurementId로 재시도할 수 있다.
@@ -1309,13 +1318,15 @@ export function createApp(deps: AppDeps): App {
         for (let attempt = 0; attempt < 2; attempt++) {
           let inserted = false;
           try {
-            const rows = await userDb.insert(table).values({
-              measurementId, payloadHash, status: result.status,
-              score: result.score, result: JSON.stringify(result),
-              modelSha256: result.model.modelSha256,
-              artifactSha256: result.model.artifactSha256,
-              createdAt: Date.now(),
-            }).onConflictDoNothing().returning();
+            const rows = await userDb.all(sql`
+              INSERT INTO canonical_inference_results
+                (measurement_id, payload_hash, status, score, result, model_sha256, artifact_sha256, created_at)
+              SELECT ${measurementId}, ${payloadHash}, ${result.status}, ${result.score}, ${JSON.stringify(result)},
+                ${result.model.modelSha256}, ${result.model.artifactSha256}, ${Date.now()}
+              WHERE COALESCE((SELECT revision FROM baseline_state WHERE id = 1), 0) = ${revision}
+              AND NOT EXISTS (SELECT 1 FROM checks WHERE measurement_id = ${measurementId})
+              ON CONFLICT(measurement_id) DO NOTHING RETURNING measurement_id
+            `);
             inserted = Array.isArray(rows) && rows.length > 0;
           } catch {
             inserted = false;

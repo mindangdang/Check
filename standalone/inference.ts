@@ -97,10 +97,14 @@ export interface AnalysisModelInfo {
  * "complete" variant; wiring needs either a learned-score variant there or
  * keeping this result separate.
  */
+import type { VNextPrediction } from "../server/src/shared/scoringVNext";
+
 export interface AnalysisResult {
+  vnext?: VNextPrediction;
+  imageSha256?: string;
   requestId: string;
   status: InferenceStatus;
-  /** Integer 0..100 when status==="ok", otherwise always null. */
+  /** Legacy preference score. VNext-only results carry null. */
   score: number | null;
   rawScore: number | null;
   z: number | null;
@@ -123,6 +127,9 @@ export interface WorkerHealth {
   ready: boolean;
   encoderReady: boolean;
   scoringReady: boolean;
+  vnextReady?: boolean;
+  vnextApproved?: boolean;
+  vnextHead?: string | null;
   warmedUp: boolean;
   warmupMs: number | null;
   reasons: string[];
@@ -172,6 +179,7 @@ export interface InferenceConfig {
   modelPath: string;
   manifestPath?: string | null;
   artifactPath?: string | null;
+  vnext?: { bank?: string; head?: string; calibration?: string; approvedSha256?: string };
   expectedModelSha256?: string | null;
   /** Internal research/smoke only. Refused in production by the env factory. */
   allowResearchOnly?: boolean;
@@ -221,6 +229,7 @@ interface ResolvedConfig {
   modelPath: string;
   manifestPath: string | null;
   artifactPath: string | null;
+  vnext?: InferenceConfig["vnext"];
   expectedModelSha256: string | null;
   allowResearchOnly: boolean;
   allowUnvalidatedArtifact: boolean;
@@ -271,6 +280,7 @@ function resolveConfig(config: InferenceConfig): ResolvedConfig {
     modelPath: config.modelPath,
     manifestPath: config.manifestPath ?? null,
     artifactPath: config.artifactPath ?? null,
+    vnext: config.vnext,
     expectedModelSha256: config.expectedModelSha256 ?? null,
     allowResearchOnly: config.allowResearchOnly ?? false,
     allowUnvalidatedArtifact: config.allowUnvalidatedArtifact ?? false,
@@ -343,6 +353,12 @@ export function inferenceConfigFromEnv(
     artifactPath:
       env.INFERENCE_ARTIFACT_PATH ??
       join(dataDir, "model-artifact", "active.json"),
+    vnext: isSiglip2 ? {
+      bank: env.VNEXT_BANK_PATH,
+      head: env.VNEXT_HEAD_PATH,
+      calibration: env.VNEXT_CALIBRATION_PATH,
+      approvedSha256: env.VNEXT_APPROVED_SHA256,
+    } : undefined,
     expectedModelSha256: env.INFERENCE_MODEL_SHA256 ?? null,
     allowResearchOnly,
     allowUnvalidatedArtifact,
@@ -591,6 +607,7 @@ interface Job {
  * config.js 노출용이라 worker를 새로 깨우지 않는다. scoringReady는
  * 검증된 artifact gate를 통과한 worker가 확인된 경우에만 true다. */
 export interface InferenceScoringSnapshot {
+  approvedVNext?: string;
   scoringReady: boolean;
   modelVersion: string | null;
   artifactSha256: string | null;
@@ -763,6 +780,10 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
       "--max-dimension", String(cfg.maxDimension),
       "--intra-op-threads", String(cfg.intraOpThreads),
     ];
+    if (cfg.vnext?.bank) args.push("--vnext-bank", cfg.vnext.bank);
+    if (cfg.vnext?.head) args.push("--vnext-head", cfg.vnext.head);
+    if (cfg.vnext?.calibration) args.push("--vnext-calibration", cfg.vnext.calibration);
+    if (cfg.vnext?.approvedSha256) args.push("--vnext-approved-sha256", cfg.vnext.approvedSha256);
     if (cfg.manifestPath) args.push("--manifest", cfg.manifestPath);
     if (cfg.artifactPath) args.push("--artifact", cfg.artifactPath);
     if (cfg.expectedModelSha256) args.push("--expected-model-sha256", cfg.expectedModelSha256);
@@ -1054,8 +1075,15 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     if (!statuses.includes(result.status)) bad("unknown status");
     if (result.requestId !== job.id) bad("requestId mismatch");
     if (result.status === "ok") {
-      if (typeof result.score !== "number" || !Number.isFinite(result.score)
+      if (result.score === null) {
+        if (!result.vnext || !result.vnext.headChecksum || !lastHealth?.vnextReady || !lastHealth?.vnextHead) bad("missing prediction");
+      } else if (!lastHealth?.scoringReady || !Number.isFinite(result.score)
           || result.score < 0 || result.score > 100) bad("score out of range");
+      if (result.vnext && (!lastHealth?.vnextReady ||
+          result.vnext.headChecksum !== lastHealth.vnextHead ||
+          result.vnext.approved !== lastHealth.vnextApproved ||
+          Object.values(result.vnext.scores).some(v => v !== null &&
+            (!Number.isFinite(v) || v < 0 || v > 100)))) bad("invalid VNext prediction");
       if (!isRecord(result.embedding) || typeof result.embedding.dim !== "number"
           || result.embedding.dim <= 0) bad("embedding info missing");
       if (snapshot.sha256 && result.model?.artifactSha256 !== snapshot.sha256) {
@@ -1085,7 +1113,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
         return;
       }
       lastHealth = health;
-      if (!health.scoringReady) {
+      if (!health.scoringReady && !(health.vnextReady && health.vnextHead)) {
         // Do not send the photo to a worker that cannot score it.
         settleJob(job, syntheticResult(job, "model_unavailable", "model_unavailable",
           health.reasons.join("; ") || "scoring model unavailable"));
@@ -1328,6 +1356,8 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
 
   function scoringSnapshot(): InferenceScoringSnapshot {
     return {
+      approvedVNext: cfg.enabled && !closed && !blockedReason && lastHealth?.vnextApproved
+        ? cfg.vnext?.approvedSha256 : undefined,
       scoringReady:
         cfg.enabled &&
         !closed &&

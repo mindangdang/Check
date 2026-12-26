@@ -28,10 +28,6 @@ import {
   visualFromLegacy,
 } from "../server/src/shared/scoring";
 import { verdictBandFor, verdictTextFor } from "../server/src/shared/verdict";
-import {
-  initialVisionJobState,
-  visionJobReducer,
-} from "../server/src/shared/vision";
 
 const root = join(import.meta.dir, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -443,10 +439,9 @@ describe("클라이언트 canonical/VLM 계약", () => {
   });
 
   test("scoringReady면 analyzeInference를 await한 뒤 저장하고 대표 점수를 교체한다", () => {
-    expect(app).toContain("const r = await inferencePromise;");
-    expect(app).toContain("canonicalScore = Math.round(r.score);");
-    expect(app).toContain("score: appliedScore,");
-    expect(app).toContain('scoreKind: "learned",');
+    expect(app).toContain("const r = await analyzeInference({");
+    expect(app).toContain('canonicalScore = scoringReadyAtCapture && r.status === "ok" ? r.score : null;');
+    expect(app).toContain("applyCanonicalScore: canonicalScore != null,");
     expect(app).toContain("applyCanonicalScore: canonicalScore != null,");
     // pendingSave에 플래그가 들어가 명시 저장/재시도에서도 유지된다.
     expect(app).toContain("clientScore: canonicalScore ?? result.score,");
@@ -459,35 +454,16 @@ describe("클라이언트 canonical/VLM 계약", () => {
   });
 
   test("canonical 적용 시 실험 카드는 중복 점수 대신 적용 안내만 보여준다", () => {
-    expect(app).toContain("inference?.applied");
-    expect(app).toContain("검증된 학습형 모델 점수가 위 대표 점수에 적용됐어요.");
-    // 미적용(실험) 경로는 기존 라벨을 유지한다.
-    expect(app).toContain("학습형 점수 (실험)");
+    expect(app).toContain("학습형 모델 점수 · 검증된 모델이 산정한 대표 점수");
+    // 미승인 경로는 실험 평가로 분리 표시한다.
+    expect(app).toContain("실험 평가 · VNext");
   });
 
-  test("scoringReady 일반 채점에서는 Vision을 자동 dispatch하지 않는다", () => {
-    expect(app).toContain(
-      "const autoVisionConsent = consentAtCapture && !scoringReadyAtCapture;",
-    );
-    expect(app).toContain(
-      'dispatchVisionJob({ type: "local_ready", consent: autoVisionConsent });',
-    );
-    expect(app).toContain("if (autoVisionConsent) void dispatchVision(1);");
-    // 자동 dispatch가 consentAtCapture만으로 발사되는 경로는 없다.
-    expect(app).not.toContain("if (consentAtCapture && styleRoiUrl)");
-    expect(app).not.toMatch(/consentAtCapture\) void dispatchVision/);
-    // payload는 명시 요청용으로 보관되고 phase는 skipped가 된다.
-    const skipped = visionJobReducer(
-      { ...initialVisionJobState, phase: "LOCAL_ANALYZING" },
-      { type: "local_ready", consent: false },
-    );
-    expect(skipped.phase).toBe("VISION_SKIPPED");
-  });
-
-  test("명시적 스타일링 요청 경로(optIn/retry)는 유지된다", () => {
-    expect(app).toContain("AI 맞춤 스타일링 요청");
-    expect(app).toContain("onClick={optInVision}");
-    expect(app).toContain("onRetryVision={retryVision}");
-    expect(app).toContain("manual: true");
+  test("일반 채점에서는 VLM을 자동 dispatch하지 않는다", () => {
+    expect(app).not.toContain("dispatchVision");
+    expect(app).not.toContain("autoVisionConsent");
+    // 심화 분석은 명시 요청 시 analyzeContent 1회만 호출한다.
+    expect(app).toContain("void api.analyzeContent({");
+    expect(app).toContain("결과 화면에서 직접 요청하면 숨은 느좋력과 TOP 3를 함께 분석해요");
   });
 });

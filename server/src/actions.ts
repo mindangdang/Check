@@ -131,9 +131,11 @@ import {
   type LongTermQuestionId,
 } from "./shared/longTerm";
 import {
-  buildContentPrompt, challengeComparable, contentAnalysisSchema,
+  adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis,
+  adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, type ContentAnalysis,
 } from "./shared/viral";
+import { buildEvaluation, SNAPSHOT_VERSION, VNEXT_VERSION, type EvaluationSnapshot, type VNextPrediction } from "./shared/scoringVNext";
 import { CONSENT_VERSIONS } from "./shared/encoderContract";
 
 
@@ -243,6 +245,7 @@ const weightsSchema = z
   .nullable();
 
 const checkRecord = z.object({
+  evaluation: z.custom<EvaluationSnapshot>(value => (value as EvaluationSnapshot | null)?.version === SNAPSHOT_VERSION).nullable(),
   id: z.number(),
   dateKey: z.string(),
   slot: z.enum(["morning", "evening"]),
@@ -572,6 +575,21 @@ function personalizeAdvice(
   };
 }
 
+// 동일한 소유자·평가·설정으로 요청한 심화 분석은 진행 중인 결과를 공유한다.
+const contentFlights = new Map<string, Promise<ContentAnalysis>>();
+
+// 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
+const previews = new Map<string, {
+  evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentAnalysis>;
+}>();
+function previewKey(ctx: Ctx, measurementId: string) {
+  return JSON.stringify([ctx.viewer?.museId, measurementId]);
+}
+function clearPreviews(ctx: Ctx) {
+  for (const key of previews.keys()) {
+    if (JSON.parse(key)[0] === ctx.viewer?.museId) previews.delete(key);
+  }
+}
 /**
  * Vision 동시 중복 호출 claim (SEC-05). 같은 measurementId의 분석이
  * 진행 중이면 두 번째 호출은 제공자를 다시 부르지 않고 거부한다.
@@ -738,6 +756,8 @@ function parseRow(row: CheckRow): ParsedRow {
     components,
     weights,
     legacyScore: scoringSnap ? numOrNull(scoringSnap.legacyScore) : null,
+    evaluation: (snap?.evaluation as EvaluationSnapshot | undefined)?.version === SNAPSHOT_VERSION
+      ? snap!.evaluation as EvaluationSnapshot : null,
     measurementId: row.measurementId,
     modelVersion: row.modelVersion,
     configVersion: row.configVersion,
@@ -869,6 +889,14 @@ async function ensureBaselineState(ctx: Ctx): Promise<number> {
     .where(eq(schema.baselineState.id, 1));
   return row?.revision ?? 0;
 }
+function removeAnalysisData(ctx: Ctx, measurementId: string, guard = sql`1`): BatchItem<"sqlite">[] {
+  const db = ctx.db<typeof schema>();
+  return [
+    db.delete(schema.canonicalInferenceResults).where(and(guard, eq(schema.canonicalInferenceResults.measurementId, measurementId))),
+    db.delete(schema.contentAnalyses).where(and(guard, sql`substr(cache_key, 1, ${measurementId.length + 1}) = ${measurementId + ":"}`)),
+  ] as unknown as BatchItem<"sqlite">[];
+}
+
 function bumpRevisionStatement(ctx: Ctx, expected: number | null) {
   const db = ctx.db<typeof schema>();
   return expected == null
@@ -1556,86 +1584,7 @@ async function validateLongtermPhotoInput(
   return { date: v.date, sha256 };
 }
 
-export const Actions = {
-  listChecks: defineAction({
-    description:
-      "저장된 일별 얼굴 체크 기록을 dateKey 커서 페이지네이션으로 조회하고, 알림 설정과 anchor 기준선 정보를 함께 반환한다.",
-    request: z
-      .object({
-        limit: z.number().int().positive().max(100).default(60),
-        cursor: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-        to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-      })
-      .strict(),
-    response: z.object({
-      checks: z.array(checkRecord),
-      nextCursor: z.string().nullable(),
-      totalCount: z.number(),
-      settings: settingsShape,
-      anchor: anchorInfo,
-      baselineRevision: z.number(),
-      // 비소유자 호출은 데이터 없이 forbidden 상태만 반환한다 (fail-closed
-      // 유지, 예상 가능한 상태를 서버 오류로 만들지 않음).
-      forbidden: z.boolean(),
-    }),
-    async handler(ctx, args) {
-      if (!isOwner(ctx)) {
-        return {
-          checks: [],
-          nextCursor: null,
-          totalCount: 0,
-          settings: { alarmEnabled: false, alarmSlot: "morning" as const },
-          anchor: null,
-          baselineRevision: 0,
-          forbidden: true,
-        };
-      }
-      const db = ctx.db<typeof schema>();
-      const conds = [];
-      if (args.cursor) conds.push(lt(schema.checks.dateKey, args.cursor));
-      if (args.from) conds.push(gte(schema.checks.dateKey, args.from));
-      if (args.to) conds.push(lte(schema.checks.dateKey, args.to));
-      const rows = await db
-        .select()
-        .from(schema.checks)
-        .where(conds.length ? and(...conds) : undefined)
-        .orderBy(desc(schema.checks.dateKey))
-        .limit(args.limit + 1);
-      const page = rows.slice(0, args.limit);
-      const [countRow] = await db
-        .select({ n: sql<number>`count(*)` })
-        .from(schema.checks)
-        .where(conds.length ? and(...conds) : undefined);
-      const [setting] = await db
-        .select()
-        .from(schema.settings)
-        .where(eq(schema.settings.id, 1));
-      const anchor = await loadAnchor(ctx);
-      const baselineRevision = await ensureBaselineState(ctx);
-      return {
-        baselineRevision,
-        checks: page.map((r) => parseRow(r).record),
-        nextCursor:
-          rows.length > args.limit ? (page[page.length - 1]?.dateKey ?? null) : null,
-        totalCount: countRow?.n ?? 0,
-        settings: {
-          alarmEnabled: setting?.alarmEnabled ?? false,
-          alarmSlot: setting?.alarmSlot ?? "morning",
-        },
-        anchor: anchor
-          ? {
-              days: anchor.days,
-              windowStart: anchor.window.start,
-              windowEnd: anchor.window.end,
-            }
-          : null,
-        forbidden: false,
-      };
-    },
-  }),
-
-  saveCheck: defineAction({
+const evaluateCheck = defineAction({
     description:
       "오늘의 얼굴 체크 feature를 검증하고 서버에서 기준선·점수를 재계산한 canonical 결과를 하루 대표 기록으로 저장한다. 사진은 받지 않는다.",
     request: z
@@ -1672,10 +1621,13 @@ export const Actions = {
          * canonical_inference_results의 ok 행을 조회해 그 점수만 적용하고,
          * 행이 없거나 불일치하면 fail-closed로 거부한다. */
         applyCanonicalScore: z.boolean().optional(),
+        imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        preview: z.boolean().optional(),
       })
       .strict(),
     response: z.object({
-      check: checkRecord,
+      check: checkRecord.extend({ score: z.number().nullable() }),
+      preview: checkRecord.optional(),
       replaced: z.boolean(),
       keptExisting: z.boolean(),
       clientScoreMismatch: z.boolean(),
@@ -1765,10 +1717,15 @@ export const Actions = {
         visual: args.visual,
         quality: args.quality,
         captureConditions: args.captureConditions ?? null,
+        imageSha256: args.imageSha256,
         applyCanonicalScore: args.applyCanonicalScore ? true : undefined,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
       if (args.measurementId) {
+        const pending = previews.get(previewKey(ctx, args.measurementId));
+        if (pending && pending.payloadHash !== payloadHash) {
+          fail("IDEMPOTENCY_CONFLICT", "같은 measurementId로 다른 측정 payload가 전송됐어요.");
+        }
         const [prior] = await db
           .select()
           .from(schema.checks)
@@ -1802,43 +1759,31 @@ export const Actions = {
         );
       }
 
-      // ---- 학습형 canonical 점수 적용 (fail-closed) ----
-      // 클라이언트가 보낸 점수는 쓰지 않는다. 같은 measurementId로
-      // 서버가 영속한 canonical_inference_results ok 행의 점수만
-      // 대표 점수가 되며, 행이 없거나 status/score/artifact가 서로
-      // 불일치하면 저장 자체를 거부한다 (legacy로 조용히 대체하지
-      // 않는다 — 클라이언트는 ok 응답을 받은 경우에만 플래그를 보낸다).
       let canonical: {
-        score: number;
-        modelVersion: string | null;
-        artifactSha256: string | null;
+        score: number; modelVersion: string | null; artifactSha256: string | null;
       } | null = null;
+      const unavailable = (): never => fail("CANONICAL_SCORE_UNAVAILABLE", "사진과 분석 결과를 확인할 수 없어요. 다시 check해주세요.");
+      const [rowInference] = args.measurementId ? await db.select().from(schema.canonicalInferenceResults)
+        .where(eq(schema.canonicalInferenceResults.measurementId, args.measurementId)) : [];
+      const persistedRaw = rowInference?.status === "ok" ? parseJsonField<{
+        requestId?: string; status: string; score: number | null; imageSha256?: string;
+        model: Record<string, unknown>; vnext?: VNextPrediction; embedding?: { sha256: string };
+        crop?: { bboxNormalized: {x0: number; x1: number; y0: number; y1: number};
+          cropBoxPixels: {x0: number; x1: number; y0: number}; imageSize: {width: number; height: number} };
+      } | null>(rowInference.result, null).value : null;
+      // 행 자체가 measurementId로 조회되므로 requestId가 없는 구 행도
+      // 같은 측정에 묶인다. requestId가 있으면 반드시 일치해야 한다.
+      // 무결성이 깨진 행은 canonical 적용 시에만 차단하고, 플래그가
+      // 없으면 legacy 저장을 막지 않되 파생 정보(crop/vnext)는 쓰지 않는다.
+      const persistedValid = !!persistedRaw && persistedRaw.status === "ok" &&
+        (persistedRaw.requestId == null || persistedRaw.requestId === args.measurementId) &&
+        persistedRaw.score === rowInference?.score &&
+        (!persistedRaw.imageSha256 || persistedRaw.imageSha256 === args.imageSha256);
+      if (args.applyCanonicalScore && rowInference?.status === "ok" && !persistedValid) unavailable();
+      const persisted = persistedValid ? persistedRaw : null;
       if (args.applyCanonicalScore) {
-        const unavailable = (): never =>
-          fail(
-            "CANONICAL_SCORE_UNAVAILABLE",
-            "학습형 canonical 점수를 확인할 수 없어 저장하지 않았어요. 다시 check해주세요.",
-          );
-        if (!args.measurementId) unavailable();
-        const [row] = await db
-          .select()
-          .from(schema.canonicalInferenceResults)
-          .where(
-            eq(schema.canonicalInferenceResults.measurementId, args.measurementId!),
-          );
-        if (!row || row.status !== "ok" || !isNum(row.score)) unavailable();
-        if (row!.score! < 0 || row!.score! > 100) unavailable();
-        const persisted = parseJsonField<Record<string, unknown> | null>(
-          row!.result,
-          null,
-        ).value;
-        if (
-          !persisted ||
-          persisted.status !== "ok" ||
-          persisted.score !== row!.score
-        ) {
-          unavailable();
-        }
+        if (!persisted || !rowInference || !isNum(rowInference.score) ||
+            rowInference.score < 0 || rowInference.score > 100) unavailable();
         const model =
           persisted!.model && typeof persisted!.model === "object"
             ? (persisted!.model as Record<string, unknown>)
@@ -1848,20 +1793,20 @@ export const Actions = {
             ? model.artifactSha256
             : null;
         if (
-          row!.artifactSha256 &&
+          rowInference!.artifactSha256 &&
           resultArtifactSha &&
-          row!.artifactSha256 !== resultArtifactSha
+          rowInference!.artifactSha256 !== resultArtifactSha
         ) {
           unavailable();
         }
         canonical = {
           // 대표 점수는 정수 계약이다 (기록·문구·공유 카드 공통).
-          score: Math.round(row!.score!),
+          score: Math.round(rowInference!.score!),
           modelVersion:
             model && typeof model.modelVersion === "string"
               ? model.modelVersion
               : null,
-          artifactSha256: row!.artifactSha256 ?? resultArtifactSha,
+          artifactSha256: rowInference!.artifactSha256 ?? resultArtifactSha,
         };
       }
 
@@ -1905,13 +1850,34 @@ export const Actions = {
         visualRaw[k] = args.visual[k]?.value ?? null;
         visualReliability[k] = args.visual[k]?.reliability ?? 0;
       }
+      const crop = persisted?.crop;
+      const face = crop?.bboxNormalized;
+      const hairInFrame = !!crop && !!face &&
+        crop.cropBoxPixels.y0 <= (face.y0 - (face.y1 - face.y0) * 0.25) * crop.imageSize.height &&
+        crop.cropBoxPixels.x0 < face.x0 * crop.imageSize.width &&
+        crop.cropBoxPixels.x1 > face.x1 * crop.imageSize.width;
+      const evaluation = buildEvaluation({
+        measurementId: args.measurementId, imageSha256: args.imageSha256,
+        prediction: persisted?.vnext ? {
+          ...persisted.vnext, approved: persisted.vnext.approved &&
+            persisted.vnext.calibrationChecksum === (ctx.inference as { approvedVNext?: string }).approvedVNext,
+        } : undefined, embeddingSha256: persisted?.embedding?.sha256,
+        hairInFrame, result, measured: args.measured, visual: args.visual, quality: args.quality, legacy: canonical,
+      });
+      if (evaluation.engine === "vnext") {
+        canonical = evaluation.score == null ? null : {
+          score: evaluation.score, modelVersion: evaluation.modelVersion, artifactSha256: evaluation.headChecksum,
+        };
+      }
+      evaluation.rules = ruleFixes(evaluation, await loadStylingProfile(ctx), args.quality.lighting);
+      const finalScore = evaluation.score;
       const snapshot = {
         measurementId: args.measurementId ?? null,
         dateKey: args.dateKey,
         featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-        algorithmVersion: ALGORITHM_VERSION,
-        calibrationVersion: CALIBRATION_VERSION,
-        modelVersion: MODEL_VERSION,
+        algorithmVersion: evaluation.engine === "vnext" ? VNEXT_VERSION : ALGORITHM_VERSION,
+        calibrationVersion: evaluation.calibrationVersion,
+        modelVersion: evaluation.modelVersion,
         configVersion: CONFIG_VERSION,
         configHash: configHash(),
         capturedAt: args.capturedAt,
@@ -1933,7 +1899,7 @@ export const Actions = {
         v3: {
           // canonical 적용 시 대표 점수는 학습형 점수다. localScore는
           // 기존 로컬 기본 점수를 그대로 보존해 비교·rollback 근거로 둔다.
-          scoreKind: canonical ? ("learned" as const) : ("basic" as const),
+          scoreKind: canonical || evaluation.engine === "vnext" ? ("learned" as const) : ("basic" as const),
           localScore: result.localScore,
           canonicalScore: canonical?.score ?? null,
           canonicalModelVersion: canonical?.modelVersion ?? null,
@@ -1947,7 +1913,7 @@ export const Actions = {
             vibe: null as number | null,
           },
           skinSubScores: result.skinSubScores,
-          visionAnalysisStatus: args.visionConsent ? "pending" : "skipped",
+          visionAnalysisStatus: "skipped",
           rubricVersion: RUBRIC_VERSION,
           visionModelVersion: null as string | null,
           promptVersion: VISION_PROMPT_VERSION,
@@ -1957,6 +1923,7 @@ export const Actions = {
             baselineDays: result.baselineDays,
           },
         },
+        evaluation,
         alpha: result.alpha,
         categoryCoverage: result.categoryCoverage,
         baselineSnapshot: result.baseline
@@ -1978,14 +1945,14 @@ export const Actions = {
           fusionParameter: result.fusionParameter,
           rawScore: result.rawScore,
           bonus: result.bonus,
-          finalScore: result.score,
+          finalScore,
           legacyScore: result.legacyScore,
           shapley: result.shapley,
           conditionUnavailableReason: result.conditionUnavailableReason,
         },
       };
       // 대표 점수: canonical 적용 시 학습형 점수, 아니면 로컬 재계산 점수.
-      const finalScore = canonical?.score ?? result.score;
+
       const values = {
         dateKey: args.dateKey,
         slot: args.slot,
@@ -2003,19 +1970,35 @@ export const Actions = {
         visualIndicators: JSON.stringify(result.visualIndicators),
         features: JSON.stringify(featureValues),
         qualityOk,
-        algorithmVersion: ALGORITHM_VERSION,
+        algorithmVersion: evaluation.engine === "vnext" ? VNEXT_VERSION : ALGORITHM_VERSION,
         featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-        calibrationVersion: CALIBRATION_VERSION,
+        calibrationVersion: evaluation.calibrationVersion,
         capturedAt: args.capturedAt,
         timezone: args.timezone,
         snapshot: JSON.stringify(snapshot),
         measurementId: args.measurementId ?? null,
         payloadHash,
-        modelVersion: MODEL_VERSION,
+        modelVersion: evaluation.modelVersion,
         configVersion: CONFIG_VERSION,
         updatedAt: new Date(),
       };
 
+      const preview = () => {
+        if (args.measurementId && evaluation.imageSha256 && ctx.viewer?.museId) {
+          const key = previewKey(ctx, args.measurementId);
+          const entry = { evaluation, payloadHash, analyses: new Map<string, ContentAnalysis>() };
+          if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
+          previews.set(key, entry);
+          setTimeout(() => {
+            if (previews.get(key) === entry) previews.delete(key);
+          }, 15 * 60_000);
+        }
+        return parseRow({ ...values, score: finalScore!, id: 0, revision: 0, createdAt: new Date() }).record;
+      };
+      if (args.preview || finalScore == null) return {
+        check: { ...preview(), score: finalScore }, replaced: false, keptExisting: false, clientScoreMismatch: false,
+        anchorFormed: false, idempotentReplay: false, baselineRevision: currentBaselineRevision,
+      };
       // ---- 교체 정책 / revision 충돌 ----
       const [existing] = await db
         .select()
@@ -2038,6 +2021,7 @@ export const Actions = {
         ) {
           return {
             check: existingParsed.record,
+            preview: preview(),
             replaced: false,
             keptExisting: true,
             clientScoreMismatch:
@@ -2132,6 +2116,9 @@ export const Actions = {
       const statements: BatchItem<"sqlite">[] = [
         upsert as unknown as BatchItem<"sqlite">,
       ];
+      if (existing?.measurementId && existing.measurementId !== args.measurementId) {
+        statements.push(...removeAnalysisData(ctx, existing.measurementId, guard));
+      }
       if (anchorInsert) {
         statements.push(
           db.run(sql`
@@ -2174,6 +2161,7 @@ export const Actions = {
         throw e;
       }
       const rawRows = results[0] as Record<string, unknown>[];
+      if (rawRows?.length && args.measurementId) previews.delete(previewKey(ctx, args.measurementId));
       if (!rawRows?.length) {
         // 동시 재전송 경합: 같은 measurementId+payload가 먼저 저장됐다면
         // 충돌이 아니라 idempotent replay로 수렴시킨다.
@@ -2207,6 +2195,9 @@ export const Actions = {
         .select()
         .from(schema.checks)
         .where(eq(schema.checks.dateKey, args.dateKey));
+      if (row && args.measurementId && row.measurementId !== args.measurementId) {
+        fail("REVISION_CONFLICT", "다른 측정이 먼저 저장됐어요.");
+      }
       if (!row) fail("SAVE_FAILED", "기록을 저장하지 못했어요. 다시 시도해주세요.");
       ctx.invalidateQueries();
       return {
@@ -2219,6 +2210,96 @@ export const Actions = {
         idempotentReplay: false,
         baselineRevision: currentBaselineRevision + 1,
       };
+    },
+  });
+
+export const Actions = {
+  listChecks: defineAction({
+    description:
+      "저장된 일별 얼굴 체크 기록을 dateKey 커서 페이지네이션으로 조회하고, 알림 설정과 anchor 기준선 정보를 함께 반환한다.",
+    request: z
+      .object({
+        limit: z.number().int().positive().max(100).default(60),
+        cursor: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .strict(),
+    response: z.object({
+      checks: z.array(checkRecord),
+      nextCursor: z.string().nullable(),
+      totalCount: z.number(),
+      settings: settingsShape,
+      anchor: anchorInfo,
+      baselineRevision: z.number(),
+      // 비소유자 호출은 데이터 없이 forbidden 상태만 반환한다 (fail-closed
+      // 유지, 예상 가능한 상태를 서버 오류로 만들지 않음).
+      forbidden: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwner(ctx)) {
+        return {
+          checks: [],
+          nextCursor: null,
+          totalCount: 0,
+          settings: { alarmEnabled: false, alarmSlot: "morning" as const },
+          anchor: null,
+          baselineRevision: 0,
+          forbidden: true,
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const conds = [];
+      if (args.cursor) conds.push(lt(schema.checks.dateKey, args.cursor));
+      if (args.from) conds.push(gte(schema.checks.dateKey, args.from));
+      if (args.to) conds.push(lte(schema.checks.dateKey, args.to));
+      const rows = await db
+        .select()
+        .from(schema.checks)
+        .where(conds.length ? and(...conds) : undefined)
+        .orderBy(desc(schema.checks.dateKey))
+        .limit(args.limit + 1);
+      const page = rows.slice(0, args.limit);
+      const [countRow] = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.checks)
+        .where(conds.length ? and(...conds) : undefined);
+      const [setting] = await db
+        .select()
+        .from(schema.settings)
+        .where(eq(schema.settings.id, 1));
+      const anchor = await loadAnchor(ctx);
+      const baselineRevision = await ensureBaselineState(ctx);
+      return {
+        baselineRevision,
+        checks: page.map((r) => parseRow(r).record),
+        nextCursor:
+          rows.length > args.limit ? (page[page.length - 1]?.dateKey ?? null) : null,
+        totalCount: countRow?.n ?? 0,
+        settings: {
+          alarmEnabled: setting?.alarmEnabled ?? false,
+          alarmSlot: setting?.alarmSlot ?? "morning",
+        },
+        anchor: anchor
+          ? {
+              days: anchor.days,
+              windowStart: anchor.window.start,
+              windowEnd: anchor.window.end,
+            }
+          : null,
+        forbidden: false,
+      };
+    },
+  }),
+
+  evaluateCheck,
+  saveCheck: defineAction({
+    ...evaluateCheck,
+    response: evaluateCheck.response.extend({ check: checkRecord }),
+    async handler(ctx, args) {
+      const result = await evaluateCheck.handler(ctx, args);
+      if (result.check.score == null) return fail("INSUFFICIENT_COVERAGE", "평가 범위가 부족해 기록할 수 없어요.");
+      return { ...result, check: { ...result.check, score: result.check.score } };
     },
   }),
 
@@ -2241,6 +2322,10 @@ export const Actions = {
         const statements: BatchItem<"sqlite">[] = [
           db.delete(schema.checks).where(eq(schema.checks.id, args.id)) as unknown as BatchItem<"sqlite">,
         ];
+        if (row.measurementId) {
+          previews.delete(previewKey(ctx, row.measurementId));
+          statements.push(...removeAnalysisData(ctx, row.measurementId));
+        }
         if (inAnchorWindow) {
           statements.push(
             db.delete(schema.anchorBaseline).where(eq(schema.anchorBaseline.id, 1)) as unknown as BatchItem<"sqlite">,
@@ -2264,6 +2349,7 @@ export const Actions = {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
       await ensureBaselineState(ctx);
+      clearPreviews(ctx);
       await db.batch([
         db.delete(schema.checks),
         db.delete(schema.anchorBaseline),
@@ -2354,6 +2440,9 @@ export const Actions = {
             {
               exportedAt: new Date().toISOString(),
               checks: all,
+              contentAnalyses: (await db.select().from(schema.contentAnalyses)).map(r => ({
+                cacheKey: r.cacheKey, analysis: parseJsonField(r.result, null).value, createdAt: r.createdAt,
+              })),
               canonicalInferenceResults: canonicalRows.map((r) => ({
                 measurementId: r.measurementId,
                 status: r.status,
@@ -3798,12 +3887,23 @@ export const Actions = {
     description:
       "Vision 분석 동의를 철회한다. 아직 완료되지 않은 분석은 기록에 적용되지 않도록 cancelled 상태로 표시한다.",
     request: z
-      .object({ measurementId: z.string().min(8).max(80) })
+      .object({ measurementId: z.string().min(8).max(80).optional(), withdrawAll: z.literal(true).optional() })
       .strict(),
     response: z.object({ ok: z.boolean(), applied: z.boolean() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
+      if (args.withdrawAll) {
+        clearPreviews(ctx);
+        await db.batch([
+          db.update(schema.checks).set({ revision: sql`${schema.checks.revision} + 1` }),
+          db.delete(schema.contentAnalyses),
+        ]);
+        ctx.invalidateQueries();
+        return { ok: true, applied: true };
+      }
+      if (!args.measurementId) return fail("INVALID_INPUT", "측정 기록을 선택해주세요.");
+      previews.delete(previewKey(ctx, args.measurementId));
       const [row] = await db
         .select()
         .from(schema.checks)
@@ -3817,7 +3917,7 @@ export const Actions = {
         snap && typeof snap.v3 === "object" && snap.v3
           ? (snap.v3 as Record<string, unknown>)
           : null;
-      if (!snap || !v3 || v3.visionAnalysisStatus === "ready") {
+      if (!snap || !v3) {
         return { ok: true, applied: false };
       }
       const nextSnap = {
@@ -3835,7 +3935,10 @@ export const Actions = {
           and(eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision)),
         )
         .returning();
-      if (updated.length) ctx.invalidateQueries();
+      if (updated.length) {
+        await db.delete(schema.contentAnalyses).where(sql`substr(cache_key, 1, ${args.measurementId.length + 1}) = ${args.measurementId + ":"}`);
+        ctx.invalidateQueries();
+      }
       return { ok: true, applied: updated.length > 0 };
     },
   }),
@@ -4950,33 +5053,110 @@ export const Actions = {
       consent: z.literal(true),
       image: z.object({ dataBase64: z.string().min(100).max(2_000_000), mimeType: z.string() }).strict(),
       desiredStyleId: z.string().max(40).nullable().optional(),
+      measurementId: z.string().min(8).max(80),
     }).strict(),
     response: z.object({ analysis: contentAnalysisSchema, cached: z.boolean() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
+      const owner = ctx.viewer?.museId;
+      const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity;
+      if (!owner || !modelIdentity) fail("VISION_UNAVAILABLE", "분석 모델을 확인할 수 없어요.");
+      const [check] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
+      const key = previewKey(ctx, args.measurementId);
+      const pending = check ? undefined : previews.get(key);
+      const snapshot = check ? parseRow(check).record.evaluation : pending?.evaluation;
       const photoHash = await sha256OfBase64(args.image.dataBase64);
-      const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity ?? "unknown";
-      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null });
-      const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
-      if (hit) {
-        const cached = validateContentAnalysis(parseJsonField(hit.result, null).value);
-        if (cached) return { analysis: cached, cached: true };
+      if (!snapshot || snapshot.measurementId !== args.measurementId ||
+          snapshot.imageSha256 !== photoHash || (check && snapshot.score !== check.score) ||
+          args.image.mimeType !== "image/jpeg" || !args.image.dataBase64.startsWith("/9j/")) {
+        fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
       }
-      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null), {
-        schema: contentAnalysisSchema,
-        system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 점수 상승은 topFixes의 보수적 예상 범위만 허용하며 보장으로 표현하지 않는다.",
-        images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType === 'image/png' ? 'image/png' as const : 'image/jpeg' as const }],
-        timeout_secs: 50,
+      const trusted = adviceContext(snapshot!);
+      const profile = await loadStylingProfile(ctx);
+      const desiredStyleId = args.desiredStyleId ?? null;
+      const material = contentCacheKeyMaterial({
+        photoHash, modelIdentity: modelIdentity!, desiredStyleId, metricContextHash: adviceMetricContextHash(trusted),
       });
-      const analysis = validateContentAnalysis(raw);
-      if (!analysis) fail("VISION_INVALID_OUTPUT", "분석 결과를 검증하지 못했어요.");
-      if (analysis!.status !== "unassessable") {
-        await db.insert(schema.contentAnalyses)
-          .values({ cacheKey, result: JSON.stringify(analysis), createdAt: Date.now() })
-          .onConflictDoNothing();
+      const cacheKey = args.measurementId + ":" + await payloadHashOf({
+        owner, material, profile, evaluation: snapshot, revision: check?.revision ?? null,
+      });
+      const assertCurrent = async () => {
+        const [current] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
+        if ((check ? !current || current.revision !== check.revision || current.snapshot !== check.snapshot
+            : current || previews.get(key) !== pending) ||
+            await payloadHashOf(await loadStylingProfile(ctx)) !== await payloadHashOf(profile)) {
+          fail("SNAPSHOT_CHANGED", "평가 기록이나 설정이 변경됐어요.");
+        }
+      };
+      const readCached = async () => {
+        if (pending) return pending.analyses.get(cacheKey) ?? null;
+        const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
+        return hit ? validateContentAnalysis(parseJsonField(hit.result, null).value, trusted) : null;
+      };
+      const cached = await readCached();
+      if (cached) {
+        await assertCurrent();
+        return { analysis: cached, cached: true };
       }
-      return { analysis: analysis!, cached: false };
+      const existing = contentFlights.get(cacheKey);
+      if (existing) {
+        const analysis = await existing;
+        await assertCurrent();
+        return { analysis, cached: true };
+      }
+      const run = (async (): Promise<ContentAnalysis> => {
+        await assertCurrent();
+        const cached = await readCached();
+        if (cached) return cached;
+        const preferences = {
+          preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
+          preferredVibes: profile?.preferredVibes, makeupPreference: profile?.makeupPreference,
+          availableTimeSeconds: profile?.availableTimeSeconds,
+        };
+        const raw = await ctx.inference.complete(buildContentPrompt(desiredStyleId, trusted) +
+          "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences), {
+          schema: contentAnalysisSchema,
+          system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
+          images: [{ dataBase64: args.image.dataBase64, mimeType: "image/jpeg" as const }],
+          timeout_secs: 50, maxAttempts: 1,
+        });
+        const analysis = validateContentAnalysis(raw, trusted);
+        if (!analysis) return fail("VISION_INVALID_OUTPUT", "분석 결과를 검증하지 못했어요.");
+        if (analysis.status !== "unassessable") {
+          const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
+          analysis.cameraAnalysis.recommendations = [...new Set([
+            ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
+          ])].slice(0, 6);
+          analysis.topFixes = rankFixes([...snapshot!.rules, ...analysis.topFixes], trusted, profile);
+          analysis.topFixesStatus = deriveTopFixesStatus(analysis.topFixes);
+          if (analysis.topFixesStatus !== "complete") analysis.status = "partial";
+          analysis.potentialUnlocks = analysis.potentialUnlocks.filter(u => u.region && u.region !== "capture" &&
+            u.limitingFactor && u.hiddenPotential && !profile?.excludedCategories.includes(u.region));
+        }
+        const validated = validateContentAnalysis(analysis, trusted);
+        if (!validated) return fail("VISION_INVALID_OUTPUT", "추천 내용을 확인할 수 없어요.");
+        await assertCurrent();
+        if (pending) {
+          pending.analyses.set(cacheKey, validated);
+          return validated;
+        }
+        await db.run(sql`
+          INSERT INTO content_analyses (cache_key, result, created_at)
+          SELECT ${cacheKey}, ${JSON.stringify(validated)}, ${Date.now()}
+          WHERE EXISTS (SELECT 1 FROM checks WHERE measurement_id = ${args.measurementId}
+            AND revision = ${check!.revision} AND snapshot = ${check!.snapshot})
+          ON CONFLICT(cache_key) DO NOTHING
+        `);
+        await assertCurrent();
+        return validated;
+      })();
+      contentFlights.set(cacheKey, run);
+      try {
+        return { analysis: await run, cached: false };
+      } finally {
+        contentFlights.delete(cacheKey);
+      }
     },
   }),
 
@@ -4986,20 +5166,26 @@ export const Actions = {
       score: z.number().int().min(0).max(100), tags: z.array(z.string().max(30)).max(4),
       styleId: z.string().max(40).nullable().optional(), selfEstimate: z.number().int().min(0).max(100).nullable().optional(),
       modelVersion: z.string().max(80).nullable().optional(), calibrationVersion: z.string().max(40).nullable().optional(),
+      measurementId: z.string().min(8).max(80).optional(),
       shareConsent: z.literal(true),
     }).strict(),
     response: z.object({ token: z.string(), expiresAt: z.number() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
+      const [row] = args.measurementId ? await db.select().from(schema.checks)
+        .where(eq(schema.checks.measurementId, args.measurementId)) : [];
+      if (!row || row.score !== args.score || parseRow(row).record.evaluation?.canonical?.partial) {
+        fail("SNAPSHOT_MISMATCH", "저장된 대표 점수로 대결을 시작해주세요.");
+      }
       const token = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
       const tokenHash = await sha256OfBase64(btoa(token));
       const expiresAt = Date.now() + 7 * 86400_000;
       await db.insert(schema.viralChallenges).values({
         id: crypto.randomUUID(), tokenHash, ownerScore: args.score,
         ownerTags: JSON.stringify(args.tags), ownerStyleId: args.styleId ?? null,
-        ownerSelfEstimate: args.selfEstimate ?? null, modelVersion: args.modelVersion ?? null,
-        calibrationVersion: args.calibrationVersion ?? null, shareConsent: true,
+        ownerSelfEstimate: args.selfEstimate ?? null, modelVersion: row!.modelVersion,
+        calibrationVersion: row!.calibrationVersion, shareConsent: true,
         expiresAt, createdAt: Date.now(),
       });
       return { token, expiresAt };
@@ -5035,20 +5221,27 @@ export const Actions = {
       tags: z.array(z.string().max(30)).max(4), styleId: z.string().max(40).nullable().optional(),
       selfEstimate: z.number().int().min(0).max(100).nullable().optional(),
       modelVersion: z.string().max(80).nullable().optional(), calibrationVersion: z.string().max(40).nullable().optional(),
+      measurementId: z.string().min(8).max(80).optional(),
       shareConsent: z.literal(true),
     }).strict(),
     response: z.object({ ok: z.boolean(), alreadyJoined: z.boolean() }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const tokenHash = await sha256OfBase64(btoa(args.token));
+      requireOwner(ctx);
+      const [challenger] = args.measurementId ? await db.select().from(schema.checks)
+        .where(eq(schema.checks.measurementId, args.measurementId)) : [];
+      if (!challenger || challenger.score !== args.score || parseRow(challenger).record.evaluation?.canonical?.partial) {
+        fail("SNAPSHOT_MISMATCH", "저장된 대표 점수로 대결에 참여해주세요.");
+      }
       const [row] = await db.select().from(schema.viralChallenges).where(eq(schema.viralChallenges.tokenHash, tokenHash));
       if (!row || row.revokedAt || row.expiresAt < Date.now()) fail("CHALLENGE_NOT_FOUND", "대결 링크가 만료됐거나 철회됐어요.");
       if (row!.challengerScore != null) return { ok: true, alreadyJoined: true };
       await db.update(schema.viralChallenges).set({
         challengerScore: args.score, challengerTags: JSON.stringify(args.tags),
         challengerStyleId: args.styleId ?? null, challengerSelfEstimate: args.selfEstimate ?? null,
-        challengerModelVersion: args.modelVersion ?? null,
-        challengerCalibrationVersion: args.calibrationVersion ?? null, challengerConsent: true,
+        challengerModelVersion: challenger!.modelVersion,
+        challengerCalibrationVersion: challenger!.calibrationVersion, challengerConsent: true,
       }).where(eq(schema.viralChallenges.id, row!.id));
       return { ok: true, alreadyJoined: false };
     },

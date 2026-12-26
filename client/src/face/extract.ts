@@ -112,11 +112,8 @@ const LM = {
   balancePairs: [
     [33, 263],
     [133, 362],
-    [61, 291],
     [234, 454],
     [172, 397],
-    [58, 288],
-    [70, 300],
     [129, 358],
   ] as [number, number][],
 };
@@ -220,13 +217,9 @@ export function poseFromLandmarks(
   const dist = (a: { x: number; y: number }, b: { x: number; y: number }) =>
     Math.hypot(a.x - b.x, a.y - b.y);
   let eyeR =
-    lm.length > LM.leftIris
-      ? px(LM.rightIris)
-      : { x: (px(33).x + px(133).x) / 2, y: (px(33).y + px(133).y) / 2 };
+    { x: (px(33).x + px(133).x) / 2, y: (px(33).y + px(133).y) / 2 };
   let eyeL =
-    lm.length > LM.leftIris
-      ? px(LM.leftIris)
-      : { x: (px(362).x + px(263).x) / 2, y: (px(362).y + px(263).y) / 2 };
+    { x: (px(362).x + px(263).x) / 2, y: (px(362).y + px(263).y) / 2 };
   if (eyeR.x > eyeL.x) [eyeR, eyeL] = [eyeL, eyeR];
   const M = { x: (eyeR.x + eyeL.x) / 2, y: (eyeR.y + eyeL.y) / 2 };
   const interEye = Math.max(1, dist(eyeR, eyeL));
@@ -473,13 +466,9 @@ export function extractFeatures(
   // 양안 중심 similarity transform (이동·회전·스케일). 좌우 반전 입력에서도
   // 눈 순서가 정렬되므로 대칭 feature는 반전 불변이다.
   let eyeR =
-    lm.length > LM.leftIris
-      ? px(LM.rightIris)
-      : { x: (px(33).x + px(133).x) / 2, y: (px(33).y + px(133).y) / 2 };
+    { x: (px(33).x + px(133).x) / 2, y: (px(33).y + px(133).y) / 2 };
   let eyeL =
-    lm.length > LM.leftIris
-      ? px(LM.leftIris)
-      : { x: (px(362).x + px(263).x) / 2, y: (px(362).y + px(263).y) / 2 };
+    { x: (px(362).x + px(263).x) / 2, y: (px(362).y + px(263).y) / 2 };
   if (eyeR.x > eyeL.x) [eyeR, eyeL] = [eyeL, eyeR];
   const M = { x: (eyeR.x + eyeL.x) / 2, y: (eyeR.y + eyeL.y) / 2 };
   const interEye = Math.max(1, dist(eyeR, eyeL));
@@ -606,12 +595,24 @@ export function extractFeatures(
   const overFrac = lumCount ? overCount / lumCount : 0;
   const blurRatio = lumCount && meanFaceL > 1 ? gradSum / lumCount / meanFaceL : 0;
 
-  let contourSum = 0;
-  LM.jaw.forEach((idx) => {
-    const p = px(idx);
-    contourSum += clamp(gradAt(p.x, p.y) / (meanFaceL + 15), 0, 1.5);
-  });
-  const contourRaw = contourSum / LM.jaw.length;
+  // 양안 거리 기준으로 턱선 법선의 양쪽을 샘플링한다.
+  const edges: number[] = [];
+  for (let i = 1; i < LM.jaw.length - 1; i++) {
+    const a = normIdx(LM.jaw[i - 1]!);
+    const b = normIdx(LM.jaw[i + 1]!);
+    const q = normIdx(LM.jaw[i]!);
+    const length = dist(a, b);
+    if (length < 0.001) continue;
+    const dx = (a.y - b.y) * 0.035 / length;
+    const dy = (b.x - a.x) * 0.035 / length;
+    const inside = unnorm({ x: q.x + dx, y: q.y + dy });
+    const outside = unnorm({ x: q.x - dx, y: q.y - dy });
+    if ([inside, outside].some(p => p.x < 0 || p.x >= w || p.y < 0 || p.y >= h)) continue;
+    const l = lum[Math.floor(inside.y) * w + Math.floor(inside.x)]!;
+    const r = lum[Math.floor(outside.y) * w + Math.floor(outside.x)]!;
+    edges.push(Math.abs(l - r) / ((l + r) / 2 + 15));
+  }
+  const contourRaw = edges.length >= (LM.jaw.length - 2) / 2 ? median(edges) : NaN;
   let eyeContourSum = 0;
   let eyeContourN = 0;
   [-0.5, 0.5].forEach((ex) => {
@@ -633,8 +634,7 @@ export function extractFeatures(
       : NaN;
   const uniformityRaw =
     cheekA && cheekB
-      ? -(0.55 * ((cheekA.dispL + cheekB.dispL) / 2) +
-          0.9 * ((cheekA.dispA + cheekB.dispA) / 2) +
+      ? -(0.9 * ((cheekA.dispA + cheekB.dispA) / 2) +
           0.9 * ((cheekA.dispB + cheekB.dispB) / 2))
       : NaN;
   // 이마 ROI가 없으면 상대값 정의가 성립하지 않는다. 절대 a*로
@@ -672,10 +672,10 @@ export function extractFeatures(
           lumAtNorm({ x: center.x + dx, y: center.y + dy - d }) +
           lumAtNorm({ x: center.x + dx, y: center.y + dy + d }) -
           4 * c;
-        responses.push(Math.abs(lap));
+        responses.push(Math.abs(lap) / (c + 15));
       }
     }
-    return median(responses) / (meanFaceL + 15);
+    return median(responses);
   };
   const skinTextureRaw =
     cheekA && cheekB
@@ -744,11 +744,12 @@ export function extractFeatures(
   }
   const skinMetrics = analyzeSkinSamples(skinSamples);
   const skinClippedFrac = skinTotal ? skinClipped / skinTotal : 1;
-  const balanceRaw = -reflectionError(
-    LM.balancePairs.map(
-      (pr) => [normIdx(pr[0]), normIdx(pr[1])] as [{ x: number; y: number }, { x: number; y: number }],
-    ),
-  );
+  const pairs = LM.balancePairs.map(([a, b]) => [normIdx(a), normIdx(b)] as const);
+  // 공통 수평 이동을 제거하고 잔여 원근 왜곡은 poseQ로 감쇠한다.
+  const axis = median(pairs.map(([a, b]) => (a.x + b.x) / 2));
+  const balanceRaw = -reflectionError(pairs.map(([a, b]) => [
+    { x: a.x - axis, y: a.y }, { x: b.x - axis, y: b.y },
+  ]));
   /* ---------- Hard / Soft Gate (capture-1.0.0) ----------
    * Hard gate만 차단한다. 허용 범위 안의 자세·크기·조명 차이는
    * 아래 feature별 reliability 감쇠로 처리하며, 권장 영역을
@@ -808,7 +809,9 @@ export function extractFeatures(
   // 기하 기본값: landmark confidence가 제공되지 않으므로 상수 base에
   // 촬영 조건 factor만 곱한다 (임의 confidence 생성 금지)
   const geomBase = 0.95;
-  const contourBase = clamp(0.5 + 0.5 * lightingQ, 0, 1);
+  const contourBase = lightingQ * shadowFactor * sharpScore * poseQ * edges.length / (LM.jaw.length - 2);
+  // 업로드 원본의 보정·압축 이력은 알 수 없다.
+  const skinRel = Math.min(colorRel * sharpScore, opts?.inputSource === "photo" ? 0.7 : 0.85);
   const cf = (key: string) => captureReliabilityFactor(key, conditions);
   const shadowReasons =
     shadowDiff > 12 ? ["한쪽 그림자로 해당 볼 ROI 신뢰도 하향"] : [];
@@ -851,19 +854,19 @@ export function extractFeatures(
         ...(smileLift > 0.05 ? ["미소로 인한 눈 좁아짐 가능"] : []),
       ],
     ),
-    redness: mf(rednessRaw, colorRel * cheekRoiF * cf("redness"), "redness", [
+    redness: mf(rednessRaw, skinRel * cheekRoiF * cf("redness"), "redness", [
       ...(forehead ? [] : ["이마 ROI 없음: 상대 붉은기 측정 불가"]),
       ...shadowReasons,
     ]),
     skinUniformity: mf(
       uniformityRaw,
-      colorRel * cheekRoiF * cf("skinUniformity"),
+      skinRel * cheekRoiF * cf("skinUniformity"),
       "skinUniformity",
       shadowReasons,
     ),
     glossDeviation: mf(
       glossDeviation,
-      colorRel * cheekRoiF * exposureFactor * cf("glossDeviation"),
+      skinRel * cheekRoiF * exposureFactor * cf("glossDeviation"),
       "glossDeviation",
       shadowReasons,
     ),
@@ -876,7 +879,7 @@ export function extractFeatures(
     eyeContour: mf(eyeContourRaw, contourBase * cf("eyeContour"), "eyeContour"),
     skinTexture: mf(
       skinTextureRaw,
-      clamp(colorRel * cheekRoiF * cf("skinTexture"), 0, 0.85),
+      clamp(skinRel * cheekRoiF * cf("skinTexture"), 0, 0.85),
       "skinTexture",
       [
         ...(sharpScore < 0.5 ? ["카메라 선명도가 텍스처 측정에 영향"] : []),
@@ -896,7 +899,7 @@ export function extractFeatures(
     rednessAreaRatio: mf(
       skinMetrics ? skinMetrics.rednessAreaRatio : NaN,
       clamp(
-        colorRel * cf("rednessAreaRatio") * (1 - skinClippedFrac * 0.5),
+        skinRel * cf("rednessAreaRatio") * (1 - skinClippedFrac * 0.5),
         0,
         0.8,
       ),
@@ -908,14 +911,14 @@ export function extractFeatures(
     ),
     rednessIntensity: mf(
       skinMetrics ? skinMetrics.rednessIntensityP95 : NaN,
-      clamp(colorRel * cf("rednessIntensity") * (1 - skinClippedFrac * 0.5), 0, 0.8),
+      clamp(skinRel * cf("rednessIntensity") * (1 - skinClippedFrac * 0.5), 0, 0.8),
       "rednessIntensity",
       skinMetrics ? [] : ["피부 샘플 부족으로 국소 붉은기 측정 불가"],
     ),
     blemishAreaRatio: mf(
       skinMetrics ? skinMetrics.blemishAreaRatio : NaN,
       clamp(
-        colorRel * cf("blemishAreaRatio") * (1 - skinClippedFrac * 0.5) *
+        skinRel * cf("blemishAreaRatio") * (1 - skinClippedFrac * 0.5) *
           (0.5 + 0.5 * sharpScore),
         0,
         0.8,
@@ -929,23 +932,27 @@ export function extractFeatures(
   };
 
   const visual: Partial<Record<VisualKey, MeasuredFeature>> = {
-    skinUniformity: mf(uniformityRaw, colorRel * cheekRoiF * cf("skinUniformity"), undefined, [], "skinUniformity"),
+    skinUniformity: mf(uniformityRaw, skinRel * cheekRoiF * cf("skinUniformity"), undefined, [], "skinUniformity"),
     eyeVitality: mf(
       earMean - 0.006 * Math.max(0, isNum(underEyeDiff) ? underEyeDiff : 0),
       clamp(geomBase * cf("eyeVitality") * expressionFactor * (0.5 + 0.5 * colorRel), 0, 1),
       undefined, [], "eyeVitality",
     ),
-    facialBalance: mf(balanceRaw, geomBase * cf("facialBalance"), undefined, poseReasons, "facialBalance"),
+    facialBalance: mf(balanceRaw, geomBase * poseQ * cf("facialBalance"), undefined, poseReasons, "facialBalance"),
     contour: mf(contourRaw, contourBase * cf("contour"), undefined, [], "contour"),
     skinTexture: mf(
       -skinTextureRaw,
-      clamp(colorRel * cheekRoiF * cf("skinTexture"), 0, 0.85),
+      clamp(skinRel * cheekRoiF * cf("skinTexture"), 0, 0.85),
       undefined, [], "skinTexture",
     ),
-    localVariation: mf(localVariationRaw, colorRel * cheekRoiF * cf("localVariation"), undefined, [], "localVariation"),
+    localVariation: mf(localVariationRaw, skinRel * cheekRoiF * cf("localVariation"), undefined, [], "localVariation"),
+    reflectionEvenness: mf(
+      cheekA && cheekB ? -Math.abs((cheekA.p95L - cheekA.medianL) - (cheekB.p95L - cheekB.medianL)) : NaN,
+      skinRel * cheekRoiF, undefined, shadowReasons, "reflectionEvenness",
+    ),
     glossOptimal: mf(
       -glossDeviation,
-      colorRel * cheekRoiF * exposureFactor * cf("glossOptimal"),
+      skinRel * cheekRoiF * exposureFactor * cf("glossOptimal"),
       undefined, [], "glossOptimal",
     ),
   };

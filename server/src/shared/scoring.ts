@@ -44,7 +44,8 @@ export type VisualKey =
   | "contour"
   | "skinTexture"
   | "localVariation"
-  | "glossOptimal";
+  | "glossOptimal"
+  | "reflectionEvenness";
 /** V3 다섯 평가 영역 */
 export type NeujohCategoryKey =
   | "harmony"
@@ -168,6 +169,7 @@ export interface FaceScoreResult {
   featureSchemaVersion: string;
   calibrationVersion: string;
   experimental: boolean;
+  metricParts?: LocalCategoryResult["metricParts"];
   visualIndicators: Partial<Record<VisualKey, number | null>>;
   featureDetails: Record<
     string,
@@ -500,6 +502,7 @@ export const VISUAL_RANGES: Record<VisualKey, [number, number]> = {
   skinTexture: [-1.5, 0],
   localVariation: [-40, 0],
   glossOptimal: [-60, 0],
+  reflectionEvenness: [-100, 0],
 };
 
 /** 실험 파라미터를 안전한 범위로 정규화한다. 미지정 값은 현재 CONFIG. */
@@ -1042,6 +1045,7 @@ export function blemishPresentationScore(areaRatio: number | null): number | nul
 }
 
 export interface LocalCategoryResult {
+  metricParts: Record<string, { score: number | null; reliability: number; weight: number }>;
   harmony: number | null;
   skin: number | null;
   skinSubScores: SkinSubScores;
@@ -1061,12 +1065,10 @@ export function computeLocalCategories(
   // H·S 가중치와 coverage 게이트에 반영한다 (SCORE-10). 기본값에서는
   // 기존 가중치·0.6/0.3 게이트와 동일하다.
   const mult = (key: string) => featureWeightMultiplier(resolved, key);
-  // H_local: 좌우 균형(대칭 과대평가 금지)·윤곽·눈가 인상.
-  // 특징적인 이목구비의 효과는 로컬 proxy로 측정할 수 없어 Vision H가 보완한다.
+  // H_local: 눈 개방도와 표정은 일일 컨디션에서만 사용한다.
   const harmonyParts: { score: number | null; weight: number; reliability: number }[] = [
     { score: indicatorScore(visual.facialBalance, -0.04, 0.025, resolved, "facialBalance"), weight: 0.3 * mult("facialBalance"), reliability: visual.facialBalance?.reliability ?? 0 },
     { score: indicatorScore(visual.contour, 0.45, 0.25, resolved, "contour"), weight: 0.35 * mult("contour"), reliability: visual.contour?.reliability ?? 0 },
-    { score: indicatorScore(visual.eyeVitality, 0.255, 0.045, resolved, "eyeVitality"), weight: 0.35 * mult("eyeVitality"), reliability: visual.eyeVitality?.reliability ?? 0 },
   ];
   let hSum = 0;
   let hWeight = 0;
@@ -1174,7 +1176,20 @@ export function computeLocalCategories(
           ),
         )
       : null;
-  return { harmony, skin, skinSubScores: sub, localScore, harmonyCoverage: hCoverage };
+  const metricParts: LocalCategoryResult["metricParts"] = {
+    facialBalance: harmonyParts[0]!,
+    contour: harmonyParts[1]!,
+    reflectionEvenness: {
+      score: indicatorScore(visual.reflectionEvenness, -4, 5, resolved, "reflectionEvenness"),
+      reliability: relOf(visual.reflectionEvenness), weight: SKIN_SUBSCORE_WEIGHTS.shine,
+    },
+  };
+  for (const key of Object.keys(SKIN_SUBSCORE_WEIGHTS) as (keyof typeof SKIN_SUBSCORE_WEIGHTS)[]) {
+    metricParts[subMultiplierKey[key]] = {
+      score: sub[key], reliability: subReliability[key], weight: SKIN_SUBSCORE_WEIGHTS[key] * mult(subMultiplierKey[key]),
+    };
+  }
+  return { harmony, skin, skinSubScores: sub, localScore, harmonyCoverage: hCoverage, metricParts };
 }
 
 /** V3 최종 점수: 다섯 영역 weighted arithmetic mean + identity calibration.
@@ -1817,6 +1832,7 @@ export function buildFaceScoreResult(
   const local = computeLocalCategories(input.visual, input.measured, resolved);
   result.localCategories = { harmony: local.harmony, skin: local.skin };
   result.skinSubScores = local.skinSubScores;
+  result.metricParts = local.metricParts;
   result.localScore = local.localScore;
   if (local.localScore == null) {
     result.retakeReasons = [

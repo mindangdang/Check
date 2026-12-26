@@ -573,6 +573,7 @@ class Worker:
         self.encoder_id: str | None = None
         self.encoder_revision: str | None = None
         self.deployment_restriction: str | None = None
+        self.vnext = None
         self.artifact: dict | None = None
         self.artifact_sha256: str | None = None
         self.warmed_up = False
@@ -678,6 +679,17 @@ class Worker:
                 self.session = None
                 self.reasons.append(f"encoder_load_failed:{type(exc).__name__}")
 
+        if self.session is not None and self.contract["encoderId"] == "siglip2-base-patch16-224":
+            try:
+                from vnext_training import VNextRuntime
+                if "encoder_model_checksum_unpinned" in self.warnings:
+                    raise ValueError("unpinned encoder")
+                self.vnext = VNextRuntime(self.args, self.contract, manifest, self.model_sha256)
+                if self.vnext.warning:
+                    self.warnings.append(self.vnext.warning)
+            except Exception:
+                self.warnings.append("vnext_artifact_invalid")
+
         # Artifact snapshot.
         if not self.args.artifact:
             self.reasons.append("artifact_not_configured")
@@ -767,12 +779,23 @@ class Worker:
     def scoring_ready(self) -> bool:
         return self.encoder_ready and self.artifact is not None and not self.reasons
 
+    @property
+    def vnext_ready(self) -> bool:
+        # A VNextRuntime shell without a validated head (no --vnext-head)
+        # cannot predict anything; it must not make analyze() return an
+        # empty "ok". Artifact absence stays fail-closed model_unavailable.
+        return self.encoder_ready and self.vnext is not None \
+            and self.vnext.head is not None
+
     def health(self) -> dict:
         return {
             "alive": True,
             "ready": self.scoring_ready,
             "encoderReady": self.encoder_ready,
             "scoringReady": self.scoring_ready,
+            "vnextReady": self.vnext_ready,
+            "vnextApproved": self.encoder_ready and bool(self.vnext and self.vnext.approved),
+            "vnextHead": self.vnext.head["checksum"]["value"] if self.vnext and self.vnext.head else None,
             "warmedUp": self.warmed_up,
             "warmupMs": self.warmup_ms,
             "reasons": list(self.reasons),
@@ -838,7 +861,7 @@ class Worker:
                              "message": "explicit server-inference consent required"}
             return finish(base)
 
-        if not self.scoring_ready:
+        if not self.scoring_ready and not self.vnext_ready:
             # Do not decode/process a photo we cannot score.
             base["error"] = {
                 "code": "model_unavailable",
@@ -858,24 +881,30 @@ class Worker:
         cropped = img.crop(box)
         pixel_values = preprocess(cropped, self.contract)
         embedding, norm_before, inference_ms = self._run_encoder(pixel_values)
-        feature_vec = build_feature_vector(
-            self.artifact, embedding, payload.get("localFeatures"))
-        z = head_z(self.artifact["head"],
-                   embedding if self.artifact["head"]["kind"] == "prototype"
-                   else feature_vec, gender)
-        if not math.isfinite(z):
-            raise WorkerError("inference_failed", "head output non-finite")
-        raw_score = calibrate(self.artifact["calibration"], z)
-        if not math.isfinite(raw_score):
-            raise WorkerError("inference_failed", "calibrated score non-finite")
-        raw_score = min(100.0, max(0.0, raw_score))
+        if self.vnext_ready:
+            try:
+                base["vnext"] = self.vnext.predict(embedding)
+            except Exception:
+                base["warnings"].append("vnext_prediction_failed")
+                if not self.scoring_ready:
+                    raise WorkerError("inference_failed", "VNext prediction failed")
+        if self.scoring_ready:
+            feature_vec = build_feature_vector(
+                self.artifact, embedding, payload.get("localFeatures"))
+            z = head_z(self.artifact["head"],
+                       embedding if self.artifact["head"]["kind"] == "prototype"
+                       else feature_vec, gender)
+            if not math.isfinite(z):
+                raise WorkerError("inference_failed", "head output non-finite")
+            raw_score = calibrate(self.artifact["calibration"], z)
+            if not math.isfinite(raw_score):
+                raise WorkerError("inference_failed", "calibrated score non-finite")
+            raw_score = min(100.0, max(0.0, raw_score))
+            base.update({"score": int(math.floor(raw_score + 0.5)),
+                         "rawScore": round(raw_score, 4), "z": round(z, 6)})
         self.requests_served += 1
         base.update({
             "status": "ok",
-            # JS Math.round semantics (half up), matching learnedEngine.
-            "score": int(math.floor(raw_score + 0.5)),
-            "rawScore": round(raw_score, 4),
-            "z": round(z, 6),
             "embedding": {
                 "dim": int(self.embedding_dim),
                 "normBeforeNormalization": round(norm_before, 6),
@@ -906,6 +935,10 @@ def main() -> int:
     parser.add_argument("--model", default=str(DEFAULT_MODEL))
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     parser.add_argument("--artifact", default=None)
+    parser.add_argument("--vnext-bank")
+    parser.add_argument("--vnext-head")
+    parser.add_argument("--vnext-calibration")
+    parser.add_argument("--vnext-approved-sha256")
     parser.add_argument("--expected-model-sha256", default=None)
     parser.add_argument("--expected-artifact-sha256", default=None)
     parser.add_argument("--allow-research-only", action="store_true",

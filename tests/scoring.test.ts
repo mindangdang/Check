@@ -171,13 +171,17 @@ describe("release readiness: 결측 상한·reliability·NaN (SCORE-01/02/09)", 
     }, rel);
   const missing = { value: null, reliability: 0, valid: false, reasons: ["결측"] };
 
-  test("나쁜 contour 결측 시 H가 오르지 않고 coverage 상한(65)에 걸린다", () => {
+  test("나쁜 contour 결측 시 H가 오르지 않고 coverage 게이트로 null이다", () => {
+    // eyeVitality(표정·눈 개방도)를 H에서 제외한 뒤 H는 facialBalance·
+    // contour 2개 항목이라 한 항목 결측 시 coverage=0.3/0.65<0.6 게이트에
+    // 걸린다. 상한 점수를 만들지 않고 unavailable(null)이 계약이다.
     const full = computeLocalCategories(vis({ contour: 0 }), meas).harmony ?? 0;
     const v = vis({ contour: 0 });
     v.contour = missing;
-    const dropped = computeLocalCategories(v, meas).harmony ?? 100;
-    expect(dropped).toBeLessThanOrEqual(65);
-    expect(dropped).toBeLessThanOrEqual(full);
+    const dropped = computeLocalCategories(v, meas);
+    expect(dropped.harmonyCoverage).toBeCloseTo(0.3 / 0.65, 9);
+    expect(dropped.harmony).toBeNull();
+    expect(full).toBeGreaterThanOrEqual(0);
   });
 
   test("나쁜 텍스처·광택 결측 시 S 상승폭이 상한으로 제한된다", () => {
@@ -243,8 +247,8 @@ describe("release readiness: 결측 상한·reliability·NaN (SCORE-01/02/09)", 
     const v = vis({ contour: 99 });
     expect(v.contour?.valid).toBe(false);
     const r = computeLocalCategories(v, meas);
-    expect(r.harmonyCoverage).toBeCloseTo(0.65, 9);
-    expect(r.harmony ?? 100).toBeLessThanOrEqual(65);
+    expect(r.harmonyCoverage).toBeCloseTo(0.3 / 0.65, 9);
+    expect(r.harmony).toBeNull();
   });
 
   test("블러셔 모사 면적에서도 붉은기 하위점수가 붕괴하지 않는다 (하한)", () => {

@@ -237,8 +237,12 @@ export function analyzeSkinSamples(
       const isRed = redResidual > config.rednessThreshold;
       // 잡티 후보: 색상 잔차가 크고, 붉어지거나 어두워지는 방향일 때.
       // 밝아지는 방향(광택·하이라이트)은 shine 지표가 따로 담당한다.
+      // 어두워지며 붉어지는 국소 패치는 잡티 후보다. isRed라는 이유만으로
+      // 제외하면 붉은기 지표에만 잡히고 잡티 면적이 0이 된다. 반대로
+      // 명도 변화 없는 순수 붉은 패치는 붉은기 지표가 담당한다.
       const isBlemish =
-        colorResidual > config.blemishThreshold && (da > 2.5 || dL < -5);
+        colorResidual > config.blemishThreshold &&
+        (dL < -5 || (!isRed && da > 2.5));
       total++;
       if (isRed) {
         redCount++;

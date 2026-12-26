@@ -856,7 +856,7 @@ export function createInference(
 ) {
   return {
     // cache key·기록에 실제 provider/model을 반영하기 위한 식별자.
-    modelIdentity: `${config.provider ?? inferVisionProvider(config.baseUrl)}:${config.model}`,
+    modelIdentity: `${config.provider ?? inferVisionProvider(config.baseUrl)}:${config.baseUrl}:${config.model}`,
     async complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T> {
       if (!config.apiKey) {
         throw new AnalysisError(
@@ -995,7 +995,11 @@ async function completeWithinBudget<T>(
   let lastError: AnalysisError | null = null;
   // bounded retry: 분류상 재시도 가치가 있는 실패만 총 2회까지 시도하되
   // (재시도 최대 1회), 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
-  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS; attempt++) {
+  const maxAttempts = Math.max(
+    1,
+    Math.min(options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS, VISION_SERVER_MAX_ATTEMPTS),
+  );
+  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS && attempt < maxAttempts; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
       lastError ??= new AnalysisError(
@@ -1188,7 +1192,7 @@ async function completeWithinBudget<T>(
                 "Vision 분석 연결에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
                 { cause: e },
               );
-      if (!isInternallyRetryable(lastError.code) || attempt >= VISION_SERVER_MAX_ATTEMPTS - 1) break;
+      if (!isInternallyRetryable(lastError.code) || attempt >= maxAttempts - 1) break;
       const backoff = 500 * (attempt + 1);
       if (deadline - Date.now() <= backoff + 5_000) break;
       await new Promise((r) => setTimeout(r, backoff));
