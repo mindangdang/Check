@@ -280,37 +280,127 @@ export function LongTermSection({
     }
   };
 
-  if (guest) {
-    return (
-      <section className="section" aria-labelledby="longtermTitle">
-        <div className="section-head">
-          <h2 id="longtermTitle">예전 사진과 비교하기</h2>
-        </div>
-        <p className="evidence">예전 사진을 첨부하고 지금 사진과 비교해, 왜 달라 보이는지 질문별로 설명해요.</p>
-        <div className="chips lt-questions" role="group" aria-label="비교 질문">
-          {LONGTERM_QUESTIONS.map((q) => (
-            <button key={q.id} type="button" className="chip" aria-pressed={questionId === q.id} onClick={() => setQuestionId(q.id)}>{q.text}</button>
-          ))}
-        </div>
-        <div className="empty">사진 첨부와 비교는 로그인 후 이용할 수 있어요. 예전 사진 1장과 지금 사진 1장이 필요해요.</div>
-      </section>
-    );
-  }
-
   const pastPhotos = photos.filter((p) => p.kind === "past");
   const currentPhotos = photos.filter((p) => p.kind === "current");
+  const selectedPast = pastPhotos.find((p) => p.id === pastId) ?? null;
+  const selectedCurrent =
+    currentPhotos.find((p) => p.id === currentId) ?? null;
   const resultData = result?.comparison.result as
     | Partial<LongTermResult>
     | undefined;
 
+  const questions = (
+    <>
+      <div className="mock-sec-head">
+        <h2 id="longtermTitle" className="mock-sec-title">
+          예전 사진과 비교하기
+        </h2>
+        <span className="mock-sec-note">질문 하나만 골라주세요</span>
+      </div>
+      <p className="mock-ask">요즘 뭐가 신경 쓰여?</p>
+      <div
+        className="mock-questions"
+        role="radiogroup"
+        aria-label="비교 질문 선택"
+      >
+        {LONGTERM_QUESTIONS.map((q) => (
+          <button
+            key={q.id}
+            type="button"
+            role="radio"
+            aria-checked={questionId === q.id}
+            className="mock-q"
+            onClick={() => setQuestionId(q.id)}
+          >
+            <span className="mock-dot" aria-hidden="true" />
+            {q.text}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+
+  const stepRow = (opts: {
+    num: number;
+    done: boolean;
+    title: string;
+    sub: string;
+    onClick?: () => void;
+    disabled?: boolean;
+    label: string;
+  }) => (
+    <button
+      type="button"
+      className={"mock-step" + (opts.done ? " done" : "")}
+      aria-label={opts.label}
+      aria-pressed={opts.done}
+      disabled={opts.disabled}
+      onClick={opts.onClick}
+    >
+      <span className="mock-step-num" aria-hidden="true">
+        {opts.num}
+      </span>
+      <span className="mock-step-txt">
+        <span className="mock-step-t1">{opts.title}</span>
+        <span className="mock-step-t2">{opts.sub}</span>
+      </span>
+      {opts.done ? (
+        <span className="mock-swap" aria-hidden="true">
+          바꾸기
+        </span>
+      ) : (
+        <span className="mock-plus" aria-hidden="true">
+          +
+        </span>
+      )}
+    </button>
+  );
+
+  if (guest) {
+    return (
+      <section
+        className="section mock-glass"
+        aria-labelledby="longtermTitle"
+      >
+        {questions}
+        <div className="mock-steps">
+          {stepRow({
+            num: 1,
+            done: false,
+            title: "예전 사진 첨부",
+            sub: "갤러리에서 예전 사진 고르기",
+            disabled: true,
+            label: "예전 사진 첨부 (로그인 후 가능)",
+          })}
+          {stepRow({
+            num: 2,
+            done: false,
+            title: "지금 사진 첨부",
+            sub: "지금 찍거나, 갤러리에서 고르기",
+            disabled: true,
+            label: "지금 사진 첨부 (로그인 후 가능)",
+          })}
+        </div>
+        <button type="button" className="mock-cta" disabled>
+          비교해보기
+        </button>
+        <p className="mock-cta-hint">
+          사진 첨부와 비교는 로그인 후 이용할 수 있어요
+        </p>
+      </section>
+    );
+  }
+
   const photoCard = (photo: Photo, selected: boolean, onSelect: () => void) => (
     <li key={photo.id} className={"lt-photo" + (selected ? " selected" : "")}>
-      <button type="button" className="lt-photo-main" onClick={onSelect}>
-        <img
-          src={`data:image/jpeg;base64,${photo.thumbBase64}`}
-          alt={`${photo.kind === "past" ? "과거" : "현재"} 사진`}
-        />
+      <button
+        type="button"
+        className="lt-photo-main mock-photo-row"
+        aria-pressed={selected}
+        onClick={onSelect}
+      >
         <span>
+          {photo.kind === "past" ? "예전 사진" : "지금 사진"} ·{" "}
           {photoDateLabel({
             precision: photo.datePrecision,
             dateKey: photo.dateKey,
@@ -318,131 +408,117 @@ export function LongTermSection({
         </span>
         {selected && <b>선택됨</b>}
       </button>
-      <div className="lt-photo-actions">
-        <label>
-          날짜
-          <select
-            value={photo.datePrecision}
-            disabled={busy}
-            onChange={(e) => {
-              const precision = e.target.value as DatePrecision;
-              void updateMeta(photo, {
-                datePrecision: precision,
-                dateKey:
-                  precision === "unknown"
-                    ? null
-                    : precision === "month"
-                      ? (photo.dateKey ?? "").slice(0, 7) ||
-                        new Date().toISOString().slice(0, 7)
-                      : photo.dateKey && photo.dateKey.length === 10
-                        ? photo.dateKey
-                        : new Date().toISOString().slice(0, 10),
-              });
-            }}
-          >
-            <option value="exact">정확한 날짜</option>
-            <option value="month">연월만</option>
-            <option value="unknown">날짜 미상</option>
-          </select>
-        </label>
-        {photo.datePrecision !== "unknown" && (
-          <input
-            type={photo.datePrecision === "month" ? "month" : "date"}
-            value={photo.dateKey ?? ""}
-            disabled={busy}
-            onChange={(e) =>
-              void updateMeta(photo, { dateKey: e.target.value || null })
-            }
-          />
-        )}
-        <label className="eval-consent">
-          <input
-            type="checkbox"
-            checked={photo.trainingConsent}
-            disabled={busy}
-            onChange={(e) =>
-              void updateMeta(photo, { trainingConsent: e.target.checked })
-            }
-          />
-          학습 사용 동의
-        </label>
-        <div className="row">
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            disabled={busy}
-            onClick={() => {
-              replaceTarget.current = photo;
-              replaceInput.current?.click();
-            }}
-          >
-            교체
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            disabled={busy}
-            onClick={() => void removePhoto(photo)}
-          >
-            삭제
-          </button>
+      <details className="fold lt-photo-manage">
+        <summary>사진 관리</summary>
+        <div className="lt-photo-actions">
+          <label>
+            날짜
+            <select
+              value={photo.datePrecision}
+              disabled={busy}
+              onChange={(e) => {
+                const precision = e.target.value as DatePrecision;
+                void updateMeta(photo, {
+                  datePrecision: precision,
+                  dateKey:
+                    precision === "unknown"
+                      ? null
+                      : precision === "month"
+                        ? (photo.dateKey ?? "").slice(0, 7) ||
+                          new Date().toISOString().slice(0, 7)
+                        : photo.dateKey && photo.dateKey.length === 10
+                          ? photo.dateKey
+                          : new Date().toISOString().slice(0, 10),
+                });
+              }}
+            >
+              <option value="exact">정확한 날짜</option>
+              <option value="month">연월만</option>
+              <option value="unknown">날짜 미상</option>
+            </select>
+          </label>
+          {photo.datePrecision !== "unknown" && (
+            <input
+              type={photo.datePrecision === "month" ? "month" : "date"}
+              value={photo.dateKey ?? ""}
+              disabled={busy}
+              onChange={(e) =>
+                void updateMeta(photo, { dateKey: e.target.value || null })
+              }
+            />
+          )}
+          <label className="eval-consent">
+            <input
+              type="checkbox"
+              checked={photo.trainingConsent}
+              disabled={busy}
+              onChange={(e) =>
+                void updateMeta(photo, { trainingConsent: e.target.checked })
+              }
+            />
+            학습 사용 동의
+          </label>
+          <div className="row">
+            <button
+              type="button"
+              className="btn btn-ghost btn-small"
+              disabled={busy}
+              onClick={() => {
+                replaceTarget.current = photo;
+                replaceInput.current?.click();
+              }}
+            >
+              교체
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-small"
+              disabled={busy}
+              onClick={() => void removePhoto(photo)}
+            >
+              삭제
+            </button>
+          </div>
         </div>
-      </div>
+      </details>
     </li>
   );
 
+  const compareReady = Boolean(pastId && currentId && vlmConsent);
+
   return (
-    <section className="section" aria-labelledby="longtermTitle">
-      <div className="section-head">
-        <h2 id="longtermTitle">예전 사진과 비교하기</h2>
-      </div>
-      <p className="evidence">
-        과거 사진과 지금 사진을 나란히 보고, 왜 달라 보이는지 질문별로
-        설명해요. 과거 사진은 일일 기록·평소 비교(baseline)에 반영되지
-        않아요. 사진은 축소본만 내 계정 저장소에 보관되고, 삭제하면 비교
-        결과까지 함께 지워져요.
-      </p>
+    <section className="section mock-glass" aria-labelledby="longtermTitle">
+      {questions}
 
-      <h3>무엇이 궁금해요?</h3>
-      <div className="chips lt-questions" role="group" aria-label="비교 질문">
-        {LONGTERM_QUESTIONS.map((q) => (
-          <button
-            key={q.id}
-            type="button"
-            className="chip"
-            aria-pressed={questionId === q.id}
-            onClick={() => setQuestionId(q.id)}
-          >
-            {q.text}
-          </button>
-        ))}
-      </div>
-      <p className="evidence">① 예전 사진 첨부 → ② 지금 사진 첨부 → ③ 아래에서 비교하기</p>
-
-      <label className="eval-consent">
-        <input
-          type="checkbox"
-          checked={storageConsent}
-          onChange={(e) => setStorageConsent(e.target.checked)}
-        />
-        사진 저장 동의 (장기기록 비교용 축소본 보관, 언제든 삭제 가능)
-      </label>
-
-      <div className="row">
-        <button
-          type="button"
-          className="btn btn-ghost btn-small"
-          onClick={() => pastInput.current?.click()}
-        >
-          ① 예전 사진 첨부
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost btn-small"
-          onClick={() => currentInput.current?.click()}
-        >
-          ② 지금 사진 첨부·촬영
-        </button>
+      <div className="mock-steps">
+        {stepRow({
+          num: 1,
+          done: Boolean(selectedPast),
+          title: selectedPast ? "예전 사진 첨부됨" : "예전 사진 첨부",
+          sub: selectedPast
+            ? `${photoDateLabel({ precision: selectedPast.datePrecision, dateKey: selectedPast.dateKey })} 사진`
+            : pastPhotos.length > 0
+              ? `등록된 예전 사진 ${pastPhotos.length}장 · 아래에서 골라주세요`
+              : "갤러리에서 예전 사진 고르기",
+          onClick: () => pastInput.current?.click(),
+          label: selectedPast
+            ? "예전 사진 바꾸기"
+            : "예전 사진 첨부",
+        })}
+        {stepRow({
+          num: 2,
+          done: Boolean(selectedCurrent),
+          title: selectedCurrent ? "지금 사진 첨부됨" : "지금 사진 첨부",
+          sub: selectedCurrent
+            ? `${photoDateLabel({ precision: selectedCurrent.datePrecision, dateKey: selectedCurrent.dateKey })} 사진`
+            : currentPhotos.length > 0
+              ? `등록된 지금 사진 ${currentPhotos.length}장 · 아래에서 골라주세요`
+              : "지금 찍거나, 갤러리에서 고르기",
+          onClick: () => currentInput.current?.click(),
+          label: selectedCurrent
+            ? "지금 사진 바꾸기"
+            : "지금 사진 첨부",
+        })}
       </div>
       <input
         ref={pastInput}
@@ -483,11 +559,14 @@ export function LongTermSection({
           <ul className="lt-photo-list">
             {pending.map((item) => (
               <li key={item.key} className="lt-photo">
-                <div className="lt-photo-main">
-                  <img src={item.previewUrl} alt="등록 대기 사진" />
-                  <span>{item.kind === "past" ? "과거" : "현재"}</span>
+                <div className="lt-photo-main mock-photo-row">
+                  <span>
+                    {item.kind === "past" ? "예전 사진" : "지금 사진"} 첨부됨
+                  </span>
                   {item.exifDateKey && (
-                    <span>EXIF 날짜 제안: {item.exifDateKey}</span>
+                    <span className="evidence">
+                      EXIF 날짜 제안: {item.exifDateKey}
+                    </span>
                   )}
                 </div>
                 <div className="lt-photo-actions">
@@ -563,6 +642,14 @@ export function LongTermSection({
               </li>
             ))}
           </ul>
+          <label className="eval-consent">
+            <input
+              type="checkbox"
+              checked={storageConsent}
+              onChange={(e) => setStorageConsent(e.target.checked)}
+            />
+            사진 저장 동의 (장기기록 비교용 축소본 보관, 언제든 삭제 가능)
+          </label>
           <button
             type="button"
             className="btn btn-primary btn-small"
@@ -574,30 +661,45 @@ export function LongTermSection({
         </div>
       )}
 
-      <h3>예전 사진 {pastPhotos.length}장</h3>
-      {pastPhotos.length === 0 ? (
-        <div className="empty">등록된 과거 사진이 없어요.</div>
-      ) : (
-        <ul className="lt-photo-list">
-          {pastPhotos.map((p) =>
-            photoCard(p, pastId === p.id, () => setPastId(p.id)),
+      {(pastPhotos.length > 0 || currentPhotos.length > 0) && (
+        <div className="lt-registered">
+          {pastPhotos.length > 0 && (
+            <>
+              <h3>예전 사진 {pastPhotos.length}장</h3>
+              <ul className="lt-photo-list">
+                {pastPhotos.map((p) =>
+                  photoCard(p, pastId === p.id, () => setPastId(p.id)),
+                )}
+              </ul>
+            </>
           )}
-        </ul>
-      )}
-      <h3>지금 사진 {currentPhotos.length}장</h3>
-      {currentPhotos.length === 0 ? (
-        <div className="empty">
-          현재 사진을 추가하거나, 등록된 사진 중 골라주세요.
+          {currentPhotos.length > 0 && (
+            <>
+              <h3>지금 사진 {currentPhotos.length}장</h3>
+              <ul className="lt-photo-list">
+                {currentPhotos.map((p) =>
+                  photoCard(p, currentId === p.id, () => setCurrentId(p.id)),
+                )}
+              </ul>
+            </>
+          )}
+          <label className="eval-consent">
+            <input
+              type="checkbox"
+              checked={storageConsent}
+              onChange={(e) => setStorageConsent(e.target.checked)}
+            />
+            사진 저장 동의 (교체·추가 등록 시 필요, 언제든 삭제 가능)
+          </label>
+          <p className="evidence">
+            과거 사진은 일일 기록·평소 비교(baseline)에 반영되지 않아요.
+            사진은 축소본만 내 계정 저장소에 보관되고, 삭제하면 비교
+            결과까지 함께 지워져요.
+          </p>
         </div>
-      ) : (
-        <ul className="lt-photo-list">
-          {currentPhotos.map((p) =>
-            photoCard(p, currentId === p.id, () => setCurrentId(p.id)),
-          )}
-        </ul>
       )}
 
-      <label className="eval-consent">
+      <label className="eval-consent mock-consent">
         <input
           type="checkbox"
           checked={vlmConsent}
@@ -607,48 +709,64 @@ export function LongTermSection({
       </label>
       <button
         type="button"
-        className="btn btn-primary"
-        disabled={busy || !pastId || !currentId || !vlmConsent}
+        className="mock-cta"
+        disabled={busy || !compareReady}
         onClick={() => void compare()}
       >
-        {busy ? "비교 중이에요…" : "과거와 비교하기"}
+        {busy ? "비교 중이에요…" : "비교해보기"}
       </button>
+      <p className="mock-cta-hint">
+        {compareReady
+          ? "선택한 질문으로 두 사진을 비교해요"
+          : !pastId || !currentId
+            ? "사진 두 장을 첨부하면 비교할 수 있어요"
+            : "AI 비교 전송 동의가 필요해요"}
+      </p>
 
       {result && resultData && (
-        <div className="lt-result glass-card" aria-live="polite">
+        <div className="mock-result" aria-live="polite">
+          <p className="mock-result-tag">핵심 답변</p>
           {result.cached && (
             <p className="evidence">저장된 비교 결과를 다시 보여드려요.</p>
           )}
-          <h3>핵심 답변</h3>
-          <p>{resultData.coreAnswer}</p>
-          <h3>변화 TOP 3</h3>
-          <ol className="lt-changes">
+          <p className="mock-result-headline">{resultData.coreAnswer}</p>
+          <h3 className="mock-result-sub">달라진 점</h3>
+          <ul className="mock-result-list">
             {(resultData.changesTop3 ?? []).map((c, i) => (
               <li key={`${c.factor}-${i}`}>
-                <b>{c.factor}</b>
-                <span className="lt-attribution">
-                  {ATTRIBUTION_LABEL[c.attribution] ?? c.attribution}
+                <span>
+                  <b>{c.factor}</b>{" "}
+                  <span className="lt-attribution">
+                    {ATTRIBUTION_LABEL[c.attribution] ?? c.attribution}
+                  </span>
+                  <br />
+                  {c.observation}
+                  <br />
+                  <span className="evidence">{c.evidence}</span>
                 </span>
-                <p>{c.observation}</p>
-                <p className="evidence">{c.evidence}</p>
-              </li>
-            ))}
-          </ol>
-          <h3>지금 바꿔볼 수 있는 것</h3>
-          <ul>
-            {(resultData.improvements ?? []).map((im, i) => (
-              <li key={`${im.action}-${i}`}>
-                <b>{im.action}</b>
-                {im.estimatedMinutes != null &&
-                  ` (약 ${im.estimatedMinutes}분)`}
-                <p className="evidence">{im.reason}</p>
               </li>
             ))}
           </ul>
-          <h3>촬영 조건 차이</h3>
-          <ul>
+          <div className="mock-result-fix">
+            <b>지금 고칠 것</b>
+            <ul>
+              {(resultData.improvements ?? []).map((im, i) => (
+                <li key={`${im.action}-${i}`}>
+                  {im.action}
+                  {im.estimatedMinutes != null &&
+                    ` (약 ${im.estimatedMinutes}분)`}
+                  <br />
+                  <span className="evidence">{im.reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <h3 className="mock-result-sub">촬영 조건 차이</h3>
+          <ul className="mock-result-list">
             {(resultData.captureDifferences ?? []).map((d, i) => (
-              <li key={i}>{d}</li>
+              <li key={i}>
+                <span>{d}</span>
+              </li>
             ))}
           </ul>
           {(resultData.limitations ?? []).length > 0 && (

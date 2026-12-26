@@ -33,15 +33,15 @@ export interface ShareCardTheme {
 
 export const SHARE_CARD_THEMES: Record<"light" | "dark", ShareCardTheme> = {
   light: {
-    background: "#faf9f7",
-    ink: "#161414",
-    sub: "#6f6a66",
+    background: "#fafafa",
+    ink: "#171717",
+    sub: "#6b6b6b",
     accent: "#e5322d",
   },
   dark: {
-    background: "#161414",
-    ink: "#f5f2ef",
-    sub: "#a89f98",
+    background: "#171717",
+    ink: "#f5f5f5",
+    sub: "#a3a3a3",
     accent: "#e5322d",
   },
 };
