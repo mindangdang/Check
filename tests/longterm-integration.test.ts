@@ -311,13 +311,13 @@ describe("frontend wiring (static)", () => {
     expect(appTsx).toContain("analyzeInference");
   });
   test("그래프 노출(목업) + 장기기록 섹션 + 결과 순서", () => {
-    expect(appTsx).toContain("chart-wrap");
+    expect(appTsx).toContain("mock-chart");
     expect(appTsx).toContain("mock-stats");
     expect(appTsx).toContain("<LongTermSection");
-    const core = longTermTsx.indexOf("<h3>핵심 답변</h3>");
-    const top3 = longTermTsx.indexOf("<h3>변화 TOP 3</h3>");
-    const improve = longTermTsx.indexOf("<h3>지금 바꿔볼 수 있는 것</h3>");
-    const capture = longTermTsx.indexOf("<h3>촬영 조건 차이</h3>");
+    const core = longTermTsx.indexOf("핵심 답변", longTermTsx.indexOf("mock-result"));
+    const top3 = longTermTsx.indexOf("달라진 점", core);
+    const improve = longTermTsx.indexOf("지금 고칠 것", core);
+    const capture = longTermTsx.indexOf("촬영 조건 차이", core);
     expect(core).toBeGreaterThan(-1);
     expect(core).toBeLessThan(top3);
     expect(top3).toBeLessThan(improve);

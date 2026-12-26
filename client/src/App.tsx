@@ -2614,6 +2614,7 @@ export function App() {
     useState(false);
   const [confirmDev, setConfirmDev] = useState(false);
   const [historyRange, setHistoryRange] = useState<7 | 30 | 0>(7);
+  const [historyVisible, setHistoryVisible] = useState(5);
   const [legalOpen, setLegalOpen] = useState<"terms" | "privacy" | null>(null);
   // 개발자 전용 경로: #/dev 해시로만 열린다 (일반 화면·하단 네비에 없음)
   const [devRoute, setDevRoute] = useState<boolean>(
@@ -2774,7 +2775,7 @@ export function App() {
   const scoringToggle = inferenceEnabled() ? (
     <div className="ai-toggle-row">
       <div className="ai-toggle-text">
-        <b>학습형 점수 전송</b>
+        <b>학습형 채점 전송 동의</b>
         <span>
           {scoringConsent
             ? inferenceScoringReady()
@@ -2787,7 +2788,7 @@ export function App() {
         type="button"
         role="switch"
         aria-checked={scoringConsent}
-        aria-label="학습형 점수 전송"
+        aria-label="학습형 채점 전송 동의"
         className={"switch" + (scoringConsent ? " on" : "")}
         onClick={() => {
           if (!scoringConsent && guestSession) {
@@ -3453,30 +3454,6 @@ export function App() {
   const profileForm = () => (
     <div className="profile-form">
       <fieldset className="field">
-        <legend>성별</legend>
-        <div className="chips" role="group" aria-label="성별">
-          {GENDER_OPTIONS.map((o) => (
-            <button
-              key={o.value}
-              type="button"
-              className="chip"
-              aria-pressed={profileDraft.genderPreference === o.value}
-              onClick={() =>
-                updateDraft({
-                  genderPreference: o.value,
-                  // 명시 선호가 없을 때만 성별 기본 제안 적용
-                  ...(profileDraft.preferredCategories.length === 0
-                    ? { preferredCategories: suggestedCategories(o.value) }
-                    : {}),
-                })
-              }
-            >
-              {o.label}
-            </button>
-          ))}
-        </div>
-      </fieldset>
-      <fieldset className="field">
         <legend>원하는 분위기 (복수 선택)</legend>
         <div className="chips" role="group" aria-label="원하는 분위기">
           {VIBE_OPTIONS.map((v) => (
@@ -3952,8 +3929,58 @@ export function App() {
     </div>
   );
 
+  // 추이 차트: 산정 방식(scoreKind)이 다른 기록을 한 선으로 잇지 않는다.
+  // 기간 안 가장 최근 기록과 같은 방식만 이어서 보여준다 (버전 분리).
+  const chartKind =
+    recentChart.length > 0
+      ? recentChart[recentChart.length - 1]!.scoreKind
+      : null;
+  const chartSeries = chartKind
+    ? recentChart.filter((c) => c.scoreKind === chartKind)
+    : [];
+  const chartKindLabel =
+    chartKind === "basic"
+      ? "기본 분석"
+      : chartKind === "learned"
+        ? "학습형 모델"
+        : chartKind === "enhanced"
+          ? "AI 맞춤 포함"
+          : chartKind === "legacy"
+            ? "이전 방식"
+            : null;
+  const chartPoints = (() => {
+    const s = chartSeries.map((c) => c.score);
+    if (s.length === 0) return [];
+    const W = 300;
+    const H = 110;
+    const padX = 8;
+    const top = 16;
+    const bottom = 14;
+    const min = Math.min(...s) - 4;
+    const max = Math.max(...s) + 4;
+    return s.map((v, i) => ({
+      x:
+        s.length === 1
+          ? W / 2
+          : padX + (W - padX * 2) * (i / (s.length - 1)),
+      y: top + (H - top - bottom) * (1 - (v - min) / (max - min)),
+      v,
+    }));
+  })();
+  const chartLine = chartPoints
+    .map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    .join(" ");
+  const weekdayLabel = (dateKey: string) =>
+    ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"][
+      new Date(`${dateKey}T00:00:00`).getDay()
+    ];
+  const fullDateLabel = (dateKey: string) => {
+    const d = new Date(`${dateKey}T00:00:00`);
+    return `${d.getMonth() + 1}월 ${d.getDate()}일`;
+  };
+
   const historySection = (
-    <div className="screen">
+    <div className="screen mock-screen">
       <header className="screen-head">
         <h1>기록</h1>
         <p>예전의 나와 지금의 나, 뭐가 달라졌을까?</p>
@@ -3963,10 +3990,15 @@ export function App() {
 
       {viewingRecord && resultSection}
 
-      <section className="section" aria-labelledby="historyTitle">
-        <div className="section-head">
-          <h2 id="historyTitle">느좋력 추이</h2>
-          <div className="segmented" role="group" aria-label="기간 선택">
+      <section
+        className="section mock-glass"
+        aria-labelledby="historyTitle"
+      >
+        <div className="mock-sec-head">
+          <h2 id="historyTitle" className="mock-sec-title">
+            느좋력 추이
+          </h2>
+          <div className="segmented mock-seg" role="group" aria-label="기간 선택">
             {([7, 30, 0] as const).map((d) => (
               <button
                 key={d}
@@ -3980,51 +4012,150 @@ export function App() {
             ))}
           </div>
         </div>
-        {recentChart.length > 0 && (
-          <div className="mock-stats">
-            <div><span>평균</span><b>{Math.round(recentChart.reduce((a,c)=>a+c.score,0)/recentChart.length)}<small>점</small></b></div>
-            <div><span>최고</span><b>{Math.max(...recentChart.map(c=>c.score))}<small>점</small></b></div>
-            <div><span>최근</span><b>{recentChart[recentChart.length-1]!.score}<small>점</small></b></div>
+        <div className="mock-stats">
+          <div>
+            <span>평균</span>
+            <b>
+              {chartSeries.length > 0
+                ? Math.round(
+                    chartSeries.reduce((a, c) => a + c.score, 0) /
+                      chartSeries.length,
+                  )
+                : "–"}
+              {chartSeries.length > 0 && <small>점</small>}
+            </b>
           </div>
-        )}
-        {checks.length === 0 ? null : trend && trend.n30 >= 3 ? (
-          <p className="evidence">
-            최근 7일 평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점
-            ({trend.n7}일) · 최근 30일 평균{" "}
-            {trend.avg30 != null ? trend.avg30.toFixed(1) : "-"}점 ({trend.n30}
-            일)
-            {trend.prev7 != null && trend.avg7 != null
-              ? ` · 이전 7일 대비 ${trend.avg7 - trend.prev7 >= 0 ? "+" : ""}${(trend.avg7 - trend.prev7).toFixed(1)}점`
-              : ""}
-          </p>
-        ) : (
-          <p className="evidence">기록이 3일분 쌓이면 추세를 보여드려요.</p>
-        )}
-        {checks.length > 0 && (
-        <div className="baseline-progress">
-          <div className="cause-head">
-            <span className="cause-name">평소 기록 모으기</span>
-            <span className="cause-pct">
-              {Math.min(qualityDays, CONFIG.baseline.requiredDays)} /{" "}
-              {CONFIG.baseline.requiredDays}일
-            </span>
+          <div>
+            <span>최고</span>
+            <b>
+              {chartSeries.length > 0
+                ? Math.max(...chartSeries.map((c) => c.score))
+                : "–"}
+              {chartSeries.length > 0 && <small>점</small>}
+            </b>
           </div>
-          <div className="bar">
-            <div
-              className="bar-fill"
-              style={{
-                width: `${clamp((qualityDays / CONFIG.baseline.requiredDays) * 100, 0, 100)}%`,
-              }}
-            />
+          <div>
+            <span>최근</span>
+            <b>
+              {chartSeries.length > 0
+                ? chartSeries[chartSeries.length - 1]!.score
+                : "–"}
+              {chartSeries.length > 0 && <small>점</small>}
+            </b>
           </div>
-          <p className="evidence">
-            {baselineDone
-              ? "평소 기록이 모였어요. 평소와 비교할 수 있어요."
-              : "서로 다른 5일의 기록부터 평소와 비교할 수 있어요. 느좋력 점수는 이와 무관해요."}
-          </p>
         </div>
-
+        {chartSeries.length > 0 ? (
+          <div className="mock-chart">
+            <svg
+              viewBox="0 0 300 110"
+              role="img"
+              aria-label={`느좋력 점수 추이 그래프 (${chartKindLabel} 기록 ${chartSeries.length}개)`}
+            >
+              {chartPoints.length > 1 && (
+                <path
+                  d={`${chartLine} L${chartPoints[chartPoints.length - 1]!.x.toFixed(1)} 110 L${chartPoints[0]!.x.toFixed(1)} 110 Z`}
+                  className="mock-chart-area"
+                />
+              )}
+              {chartPoints.length > 1 && (
+                <path d={chartLine} className="mock-chart-line" />
+              )}
+              {chartPoints.map((p, i) => (
+                <circle
+                  key={chartSeries[i]!.id}
+                  cx={p.x}
+                  cy={p.y}
+                  r={i === chartPoints.length - 1 ? 4.5 : 3}
+                  className={
+                    "mock-chart-dot" +
+                    (i === chartPoints.length - 1 ? " last" : "")
+                  }
+                />
+              ))}
+              <text
+                x={Math.min(chartPoints[chartPoints.length - 1]!.x, 286)}
+                y={chartPoints[chartPoints.length - 1]!.y - 11}
+                textAnchor="middle"
+                className="mock-chart-last"
+              >
+                {chartPoints[chartPoints.length - 1]!.v}
+              </text>
+            </svg>
+            <div className="mock-chart-axis" aria-hidden="true">
+              <span>{fullDateLabel(chartSeries[0]!.dateKey)}</span>
+              <span>
+                {chartSeries[chartSeries.length - 1]!.dateKey === todayKey
+                  ? "오늘"
+                  : fullDateLabel(
+                      chartSeries[chartSeries.length - 1]!.dateKey,
+                    )}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="empty">
+            {checks.length === 0
+              ? "아직 기록이 없어요. 첫 check를 하면 추이가 보여요."
+              : "이 기간 기록이 없어요."}
+          </div>
         )}
+        {chartKindLabel && recentChart.length !== chartSeries.length && (
+          <p className="evidence">
+            산정 방식이 다른 기록은 섞지 않아요. 지금은 {chartKindLabel}{" "}
+            기록만 이어서 보여줘요.
+          </p>
+        )}
+        {checks.length > 0 &&
+          (trend && trend.n30 >= 3 ? (
+            <p className="evidence">
+              최근 7일 평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}
+              점 ({trend.n7}일) · 최근 30일 평균{" "}
+              {trend.avg30 != null ? trend.avg30.toFixed(1) : "-"}점 (
+              {trend.n30}일)
+              {trend.prev7 != null && trend.avg7 != null
+                ? ` · 이전 7일 대비 ${trend.avg7 - trend.prev7 >= 0 ? "+" : ""}${(trend.avg7 - trend.prev7).toFixed(1)}점`
+                : ""}
+            </p>
+          ) : (
+            <p className="evidence">기록이 3일분 쌓이면 추세를 보여드려요.</p>
+          ))}
+        {checks.length > 0 && (
+          <div className="baseline-progress">
+            <div className="cause-head">
+              <span className="cause-name">평소 기록 모으기</span>
+              <span className="cause-pct">
+                {Math.min(qualityDays, CONFIG.baseline.requiredDays)} /{" "}
+                {CONFIG.baseline.requiredDays}일
+              </span>
+            </div>
+            <div className="bar">
+              <div
+                className="bar-fill"
+                style={{
+                  width: `${clamp((qualityDays / CONFIG.baseline.requiredDays) * 100, 0, 100)}%`,
+                }}
+              />
+            </div>
+            <p className="evidence">
+              {baselineDone
+                ? "평소 기록이 모였어요. 평소와 비교할 수 있어요."
+                : "서로 다른 5일의 기록부터 평소와 비교할 수 있어요. 느좋력 점수는 이와 무관해요."}
+            </p>
+          </div>
+        )}
+      </section>
+
+      <section className="section mock-glass" aria-labelledby="pastTitle">
+        <div className="mock-sec-head">
+          <h2 id="pastTitle" className="mock-sec-title">
+            지난 기록
+          </h2>
+          {checks.length > 0 && (
+            <span className="mock-sec-note">
+              총 {checks.length}개{nextCursor ? " 이상" : ""}
+            </span>
+          )}
+        </div>
         {data.isPending && !guestSession ? (
           <div className="empty">저장된 기록을 불러오는 중이에요…</div>
         ) : checks.length === 0 ? (
@@ -4040,109 +4171,108 @@ export function App() {
           </div>
         ) : (
           <>
-            {recentChart.length > 0 ? (
-              <div className="chart-wrap">
-                <div
-                  className={"chart" + (historyRange === 30 ? " chart-dense" : "")}
-                  role="img"
-                  aria-label="느좋력 그래프"
-                >
-                  {recentChart.map((c, idx) => (
-                    <div key={c.id} className="chart-col">
-                      {historyRange === 7 && (
-                        <div className="chart-val">{c.score}</div>
-                      )}
-                      <div
-                        className={
-                          "chart-bar" +
-                          (idx === recentChart.length - 1
-                            ? " latest"
-                            : c.scoreKind === "basic"
-                              ? " provisional"
-                              : "")
-                        }
-                        style={{ height: `${clamp(c.score, 8, 100)}%` }}
-                      />
-                    </div>
-                  ))}
-                </div>
-                <div className="chart-labels" aria-hidden="true">
-                  {recentChart.map((c) => (
-                    <span key={c.id}>
-                      {historyRange === 7 ? dateLabel(c.dateKey) : ""}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="empty">이 기간 기록이 없어요.</div>
-            )}
-            <ul className="history-list">
-              {checks.slice(0, 14).map((c) => (
-                <li key={c.id}>
-                  <button
-                    type="button"
-                    className="hist-main"
-                    aria-label={`${dateLabel(c.dateKey)} 기록 ${c.score}점 자세히 보기`}
-                    onClick={() => {
-                      setViewingId(c.id);
-                      requestAnimationFrame(() =>
-                        resultRef.current?.scrollIntoView({
-                          behavior: "smooth",
-                          block: "start",
-                        }),
-                      );
-                    }}
-                  >
-                    <span className="hist-date">
-                      {dateLabel(c.dateKey)} {fmtTime(new Date(c.updatedAt))}
-                      {c.scoreKind === "basic"
-                        ? " · 기본 분석"
-                        : c.scoreKind === "learned"
-                          ? " · 학습형 모델"
-                          : c.scoreKind === "enhanced"
-                            ? " · AI 맞춤 포함"
-                            : " · 이전 방식"}
-                      {!c.qualityOk ? " · 기준선 제외" : ""}
-                      <span className="hist-verdict">
-                        {verdictForRecordAt(checks.indexOf(c))}
-                      </span>
-                    </span>
-                    <span className="hist-score"><b>{c.score}</b>{(() => { const i = checks.indexOf(c); const prev = checks[i+1]; if (!prev) return <small>–</small>; const d = c.score - prev.score; return <small className={d>0?"up":""}>{d>0?`▲ ${d}`:d<0?`▼ ${-d}`:"–"}</small>; })()}</span>
-                  </button>
-                  {confirmDeleteId === c.id ? (
+            <ul className="history-list mock-rows">
+              {checks.slice(0, historyVisible).map((c) => {
+                const idx = checks.indexOf(c);
+                const prev = checks
+                  .slice(idx + 1)
+                  .find((p) => p.scoreKind === c.scoreKind);
+                const delta = prev ? c.score - prev.score : null;
+                return (
+                  <li key={c.id} className="mock-row-wrap">
                     <button
                       type="button"
-                      className="hist-del confirm"
-                      aria-label={`${dateLabel(c.dateKey)} 기록 삭제 확인`}
-                      disabled={deleteMutation.isPending}
+                      className="hist-main mock-row"
+                      aria-label={`${fullDateLabel(c.dateKey)} 기록 ${c.score}점 자세히 보기`}
                       onClick={() => {
-                        setConfirmDeleteId(null);
-                        if (viewingId === c.id) setViewingId(null);
-                        deleteMutation.mutate(c.id);
+                        setViewingId(c.id);
+                        requestAnimationFrame(() =>
+                          resultRef.current?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          }),
+                        );
                       }}
                     >
-                      삭제?
+                      <span className="mock-row-date">
+                        <span className="mock-row-d1">
+                          {fullDateLabel(c.dateKey)}
+                        </span>
+                        <span className="mock-row-d2">
+                          {weekdayLabel(c.dateKey)}
+                          {c.dateKey === todayKey ? " · 오늘" : ""}
+                          {c.scoreKind === "basic"
+                            ? " · 기본 분석"
+                            : c.scoreKind === "learned"
+                              ? " · 학습형 모델"
+                              : c.scoreKind === "enhanced"
+                                ? " · AI 맞춤 포함"
+                                : " · 이전 방식"}
+                          {!c.qualityOk ? " · 기준선 제외" : ""}
+                        </span>
+                      </span>
+                      <span className="mock-row-verdict">
+                        {verdictForRecordAt(idx)}
+                      </span>
+                      <span className="mock-row-score">
+                        <span className="mock-row-s">{c.score}</span>
+                        <span
+                          className={
+                            "mock-row-delta" +
+                            (delta != null && delta > 0 ? " up" : "")
+                          }
+                        >
+                          {delta == null
+                            ? "–"
+                            : delta > 0
+                              ? `▲ ${delta}`
+                              : delta < 0
+                                ? `▼ ${-delta}`
+                                : "–"}
+                        </span>
+                      </span>
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="hist-del"
-                      aria-label={`${dateLabel(c.dateKey)} 기록 삭제`}
-                      onClick={() => setConfirmDeleteId(c.id)}
-                    >
-                      ×
-                    </button>
-                  )}
-                </li>
-              ))}
+                    {confirmDeleteId === c.id ? (
+                      <button
+                        type="button"
+                        className="hist-del confirm"
+                        aria-label={`${fullDateLabel(c.dateKey)} 기록 삭제 확인`}
+                        disabled={deleteMutation.isPending}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          if (viewingId === c.id) setViewingId(null);
+                          deleteMutation.mutate(c.id);
+                        }}
+                      >
+                        삭제?
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="hist-del"
+                        aria-label={`${fullDateLabel(c.dateKey)} 기록 삭제`}
+                        onClick={() => setConfirmDeleteId(c.id)}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
-            {nextCursor && (
+            {(historyVisible < checks.length || nextCursor) && (
               <button
                 type="button"
-                className="link-btn"
+                className="mock-more"
                 disabled={loadingMore}
-                onClick={() => void loadMore()}
+                onClick={() => {
+                  if (historyVisible < checks.length) {
+                    setHistoryVisible((v) => v + 10);
+                  } else {
+                    setHistoryVisible((v) => v + 10);
+                    void loadMore();
+                  }
+                }}
               >
                 {loadingMore ? "불러오는 중…" : "이전 기록 더 보기"}
               </button>
@@ -4150,21 +4280,286 @@ export function App() {
           </>
         )}
       </section>
-
     </div>
   );
 
+  const profileName = guestSession ? "게스트" : "내 프로필";
+  const earliestCheck =
+    checks.length > 0 ? checks[checks.length - 1]! : null;
+  const togetherDays = earliestCheck
+    ? dayDiff(earliestCheck.dateKey, todayKey) + 1
+    : null;
+
   const mySection = (
-    <div className="screen">
+    <div className="screen mock-screen">
       <header className="screen-head">
         <h1>MY</h1>
         <p>내 정보와 설정을 관리해요</p>
       </header>
 
-      <section className="section" aria-labelledby="profileTitle">
-        <h2 id="profileTitle">스타일링 취향</h2>
+      <section className="section mock-glass" aria-label="프로필">
+        <div className="mock-profile">
+          <span className="mock-avatar" aria-hidden="true">
+            {profileName.slice(0, 1)}
+          </span>
+          <span className="mock-profile-txt">
+            <span className="mock-profile-name">{profileName}</span>
+            <span className="mock-profile-meta">
+              {checks.length > 0
+                ? `기록 ${checks.length}개${nextCursor ? " 이상" : ""} · 함께한 지 ${togetherDays}일째`
+                : guestSession
+                  ? "로그인하면 기록이 저장돼요"
+                  : "아직 기록이 없어요"}
+            </span>
+          </span>
+          <span className="mock-chev" aria-hidden="true">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="m9 5 7 7-7 7" />
+            </svg>
+          </span>
+        </div>
+      </section>
+
+      <section className="section mock-glass" aria-labelledby="genderTitle">
+        <div className="mock-sec-head">
+          <h2 id="genderTitle" className="mock-sec-title">
+            성별
+          </h2>
+          <span className="mock-sec-note">언제든 바꿀 수 있어요</span>
+        </div>
+        <div className="mock-gender" role="group" aria-label="성별 선택">
+          {GENDER_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              aria-pressed={effectiveGender === o.value}
+              onClick={() => {
+                updateDraft({
+                  genderPreference: o.value,
+                  ...(profileDraft.preferredCategories.length === 0
+                    ? { preferredCategories: suggestedCategories(o.value) }
+                    : {}),
+                });
+                chooseGender(o.value);
+              }}
+            >
+              {o.label}
+            </button>
+          ))}
+        </div>
+        <p className="mock-field-note">
+          스타일링 추천 기준에만 쓰이고, 느좋력 점수에는 영향을 주지
+          않아요.
+        </p>
+      </section>
+
+      <section className="section mock-glass mock-settings" aria-labelledby="settingsTitle">
+        <h2 id="settingsTitle" className="mock-sec-title">
+          설정
+        </h2>
+        <div className="mock-set-row">
+          <span className="mock-set-txt">
+            <span className="mock-set-t1">알림</span>
+            <span className="mock-set-t2">
+              고른 시간대 안에서 랜덤한 시각에 알려줘요. 이 페이지를
+              열어둔 동안 동작해요.
+            </span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={alarmEnabled}
+            aria-label="알림"
+            disabled={settingsMutation.isPending}
+            className={"switch" + (alarmEnabled ? " on" : "")}
+            onClick={toggleAlarm}
+          >
+            <span className="switch-knob" aria-hidden="true" />
+          </button>
+        </div>
+        {alarmEnabled && (
+          <>
+            <div className="chips" role="group" aria-label="알림 시간대">
+              {(Object.keys(ALARM_SLOTS) as AlarmSlot[]).map((slot) => (
+                <button
+                  key={slot}
+                  className="chip"
+                  type="button"
+                  aria-pressed={alarmSlot === slot}
+                  disabled={settingsMutation.isPending}
+                  onClick={() =>
+                    settingsMutation.mutate({
+                      alarmEnabled,
+                      alarmSlot: slot,
+                    })
+                  }
+                >
+                  {ALARM_LABELS[slot]}
+                </button>
+              ))}
+            </div>
+            <span className="status" role="status">
+              {alarmStatus}
+            </span>
+          </>
+        )}
+        {scoringToggle ?? (
+          <div className="mock-set-row">
+            <span className="mock-set-txt">
+              <span className="mock-set-t1">학습형 채점 전송 동의</span>
+              <span className="mock-set-t2">
+                지금은 준비 중이에요. 기기에서만 분석해요.
+              </span>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={false}
+              aria-label="학습형 채점 전송 동의"
+              disabled
+              className="switch"
+            >
+              <span className="switch-knob" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+        {aiDetails}
+      </section>
+
+      <section className="section mock-glass" aria-labelledby="dataTitle">
+        <h2 id="dataTitle" className="mock-sec-title">
+          내 데이터
+        </h2>
+        <button
+          type="button"
+          className="mock-set-row mock-link-row"
+          onClick={() => void exportRecords("json")}
+        >
+          <span className="mock-set-txt">
+            <span className="mock-set-t1">기록 내보내기</span>
+            <span className="mock-set-t2">
+              날짜·점수·평가 문구를 파일로 받아요
+            </span>
+          </span>
+          <span className="mock-chev" aria-hidden="true">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="m9 5 7 7-7 7" />
+            </svg>
+          </span>
+        </button>
+        <button
+          type="button"
+          className="link-btn"
+          onClick={() => void exportRecords("csv")}
+        >
+          CSV로 내보내기
+        </button>
+        <button
+          type="button"
+          className="mock-set-row mock-link-row"
+          aria-expanded={confirmReset}
+          onClick={() => setConfirmReset((v) => !v)}
+        >
+          <span className="mock-set-txt">
+            <span className="mock-set-t1 danger">기록 전체 삭제</span>
+            <span className="mock-set-t2">
+              모든 기록과 추이가 사라져요
+            </span>
+          </span>
+          <span className="mock-chev" aria-hidden="true">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="m9 5 7 7-7 7" />
+            </svg>
+          </span>
+        </button>
+        {confirmReset && (
+          <div className="mock-confirm" role="alert">
+            <p>
+              기록 {checks.length}개를 전부 삭제할까요?
+              <br />
+              삭제하면 되돌릴 수 없어요.
+            </p>
+            <div className="mock-confirm-btns">
+              <button
+                type="button"
+                className="mock-confirm-cancel"
+                onClick={() => setConfirmReset(false)}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                className="mock-confirm-del"
+                disabled={resetMutation.isPending}
+                onClick={() => {
+                  setConfirmReset(false);
+                  resetMutation.mutate();
+                }}
+              >
+                삭제하기
+              </button>
+            </div>
+          </div>
+        )}
+        {confirmDeletePersonalization ? (
+          <button
+            type="button"
+            className="link-btn confirm"
+            onClick={() => {
+              setConfirmDeletePersonalization(false);
+              void profileApi
+                .deletePersonalization()
+                .then(() => {
+                  profileDraftDirtyRef.current = false;
+                  setProfileDraft(emptyProfile());
+                  queryClient.setQueryData(["stylingProfile"], {
+                    profile: null,
+                  });
+                  toast("개인화 취향과 피드백을 삭제했어요");
+                })
+                .catch(() => toast("개인화 삭제에 실패했어요"));
+            }}
+          >
+            정말 취향·추천 피드백을 지울까요? 다시 누르면 삭제돼요
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setConfirmDeletePersonalization(true)}
+          >
+            개인화 데이터 삭제
+          </button>
+        )}
+      </section>
+
+      <section className="section mock-glass" aria-labelledby="profileTitle">
+        <h2 id="profileTitle" className="mock-sec-title">
+          스타일링 취향
+        </h2>
         <p className="hint">
-          추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 아래에서 개인화를
+          추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 위에서 개인화를
           삭제할 수 있어요.
         </p>
         {profileForm()}
@@ -4199,53 +4594,12 @@ export function App() {
         </div>
       </section>
 
-      <section className="section" aria-labelledby="aiTitle">
-        <h2 id="aiTitle" className="sr-only">AI 맞춤 스타일링 설정</h2>
-        {scoringToggle}
-        {aiDetails}
-      </section>
-
-      <section className="section" aria-labelledby="alarmTitle">
-        <h2 id="alarmTitle">랜덤 check 알림</h2>
-        <p className="hint">
-          고른 시간대 안에서 랜덤한 시각에 알려드려요. 알림은 이 페이지를
-          열어둔 동안 동작해요.
-        </p>
-        <div className="chips" role="group" aria-label="알림 시간대">
-          {(Object.keys(ALARM_SLOTS) as AlarmSlot[]).map((slot) => (
-            <button
-              key={slot}
-              className="chip"
-              type="button"
-              aria-pressed={alarmSlot === slot}
-              disabled={settingsMutation.isPending}
-              onClick={() =>
-                settingsMutation.mutate({ alarmEnabled, alarmSlot: slot })
-              }
-            >
-              {ALARM_LABELS[slot]}
-            </button>
-          ))}
-        </div>
-        <div className="row">
-          <button
-            className="btn btn-ghost btn-small"
-            type="button"
-            disabled={settingsMutation.isPending}
-            onClick={toggleAlarm}
-          >
-            {alarmEnabled ? "알림 끄기" : "알림 켜기"}
-          </button>
-          <span className="status" role="status">
-            {alarmStatus}
-          </span>
-        </div>
-      </section>
-
       {contextSettings}
 
-      <section className="section" aria-labelledby="legalTitle">
-        <h2 id="legalTitle">약관과 개인정보</h2>
+      <section className="section mock-glass" aria-labelledby="legalTitle">
+        <h2 id="legalTitle" className="mock-sec-title">
+          약관과 개인정보
+        </h2>
         <details
           className="fold"
           open={legalOpen === "terms"}
@@ -4344,7 +4698,7 @@ export function App() {
               </span>
             </label>
             <div className="row">
-              {(["a", "b", "tie"] as const).map((choice) => (
+              {([ "a", "b", "tie"] as const).map((choice) => (
                 <button
                   key={choice}
                   className="btn btn-ghost btn-small"
@@ -4410,77 +4764,6 @@ export function App() {
             }}
           >
             선호도 데이터 삭제
-          </button>
-        )}
-      </section>
-
-      <section className="section" aria-labelledby="dataTitle">
-        <h2 id="dataTitle">내 데이터</h2>
-        <div className="row">
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            onClick={() => void exportRecords("json")}
-          >
-            기록 JSON 내보내기
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-small"
-            onClick={() => void exportRecords("csv")}
-          >
-            기록 CSV 내보내기
-          </button>
-        </div>
-        {confirmDeletePersonalization ? (
-          <button
-            type="button"
-            className="link-btn confirm"
-            onClick={() => {
-              setConfirmDeletePersonalization(false);
-              void profileApi
-                .deletePersonalization()
-                .then(() => {
-                  profileDraftDirtyRef.current = false;
-                  setProfileDraft(emptyProfile());
-                  queryClient.setQueryData(["stylingProfile"], {
-                    profile: null,
-                  });
-                  toast("개인화 취향과 피드백을 삭제했어요");
-                })
-                .catch(() => toast("개인화 삭제에 실패했어요"));
-            }}
-          >
-            정말 취향·추천 피드백을 지울까요? 다시 누르면 삭제돼요
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => setConfirmDeletePersonalization(true)}
-          >
-            개인화 데이터 삭제
-          </button>
-        )}
-        {confirmReset ? (
-          <button
-            type="button"
-            className="link-btn confirm"
-            disabled={resetMutation.isPending}
-            onClick={() => {
-              setConfirmReset(false);
-              resetMutation.mutate();
-            }}
-          >
-            정말 모든 기록을 지울까요? 다시 누르면 초기화돼요
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => setConfirmReset(true)}
-          >
-            기록 초기화
           </button>
         )}
       </section>
@@ -4835,6 +5118,13 @@ export function App() {
                 window.scrollTo({ top: 0 });
               }}
             >
+              {value === "home" ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5" /><path d="M6 10v9h12v-9" /></svg>
+              ) : value === "history" ? (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 19V5" /><path d="M4 19h16" /><path d="m7 15 4-4 3 2.5L18.5 8" /></svg>
+              ) : (
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3.6" /><path d="M5 20c1.4-3.2 4-4.6 7-4.6s5.6 1.4 7 4.6" /></svg>
+              )}
               {label}
             </button>
           ))}
