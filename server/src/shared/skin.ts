@@ -238,7 +238,7 @@ export function analyzeSkinSamples(
       // 잡티 후보: 색상 잔차가 크고, 붉어지거나 어두워지는 방향일 때.
       // 밝아지는 방향(광택·하이라이트)은 shine 지표가 따로 담당한다.
       const isBlemish =
-        colorResidual > config.blemishThreshold && (da > 2.5 || dL < -5);
+        !isRed && colorResidual > config.blemishThreshold && (da > 2.5 || dL < -5);
       total++;
       if (isRed) {
         redCount++;

@@ -11,6 +11,7 @@ export const SCORING_CONSENT_VERSION = "scoring-transmission-v1";
 
 export interface InferenceResult {
   status: string;
+  imageSha256?: string;
   score: number | null;
   reason?: string | null;
   model?: { modelVersion?: string | null; encoderId?: string | null };
@@ -84,6 +85,7 @@ export function canvasToJpegBase64(
 export interface AnalyzeArgs {
   measurementId: string;
   canvas: HTMLCanvasElement;
+  image?: ReturnType<typeof canvasToJpegBase64>;
   /** extraction.box (캔버스 픽셀 좌표) */
   box: { x0: number; x1: number; y0: number; y1: number };
   gender: "male" | "female" | null;
@@ -93,7 +95,7 @@ export interface AnalyzeArgs {
 export async function analyzeInference(
   args: AnalyzeArgs,
 ): Promise<InferenceResult> {
-  const img = canvasToJpegBase64(args.canvas);
+  const img = args.image ?? canvasToJpegBase64(args.canvas);
   if (!img) throw new Error("이미지 인코딩에 실패했어요.");
   const sx = img.width / args.canvas.width;
   const sy = img.height / args.canvas.height;

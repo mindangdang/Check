@@ -119,7 +119,7 @@ export function limitsForAction(
   ) {
     return { bucket: "write", bodyBytes: 2 * MB, perUserPerMinute: 30, perIpPerMinute: 90 };
   }
-  if (name === "analyzeStyleVision") {
+  if (name === "analyzeStyleVision" || name === "analyzeContent") {
     return {
       bucket: "vision",
       bodyBytes: 7 * MB,
@@ -130,7 +130,7 @@ export function limitsForAction(
   if (
     name === "saveExperimentMeasurements" ||
     name === "saveExperimentPair" ||
-    name === "saveCheck"
+    name === "saveCheck" || name === "evaluateCheck"
   ) {
     return { bucket: "write", bodyBytes: 1 * MB, perUserPerMinute: 60, perIpPerMinute: 180 };
   }

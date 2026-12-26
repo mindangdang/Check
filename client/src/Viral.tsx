@@ -96,33 +96,34 @@ function NumCard({ num, title, sub, open, onToggle, children }: {
   );
 }
 
-export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
-  measurementId: string | null; imgUrl: string | null;
-  guest: boolean; forecastHeadline?: string | null;
-}) {
-  const [analysis, setAnalysis] = useState<ContentAnalysis | null>(null);
-  const [consent, setConsent] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+export interface SharedAdvice {
+  analysis: ContentAnalysis | null;
+  busy: boolean;
+  error: string | null;
+  consent: boolean;
+  available: boolean;
+  onConsent: (next: boolean) => void;
+  request: () => void;
+}
 
-  async function runAnalysis() {
-    if (!imgUrl || !consent || busy) return;
-    setBusy(true); setError(null);
-    try {
-      const blob = await (await fetch(imgUrl)).blob();
-      const buf = new Uint8Array(await blob.arrayBuffer());
-      let bin = ""; for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
-      trackAnalytics("content_analysis_requested");
-      const res = await api.analyzeContent({
-        consent: true,
-        image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" },
-        desiredStyleId: null, measurementId,
-      });
-      setAnalysis(res.analysis);
-    } catch { setError("분석에 실패했어요. 잠시 후 다시 시도해주세요."); }
-    finally { setBusy(false); }
-  }
+export function AdviceRequest({ advice, label }: { advice: SharedAdvice; label: string }) {
+  if (!advice.available) return <p className="evidence">사진과 평가 기록이 준비되면 심화 분석을 요청할 수 있어요.</p>;
+  return <div className="vision-consent">
+    <label><input type="checkbox" checked={advice.consent} onChange={e => advice.onConsent(e.target.checked)} />
+      사진을 외부 AI에 보내 숨은 느좋력과 TOP 3를 함께 분석하는 데 동의해요
+    </label>
+    {!advice.analysis && <button type="button" className="btn btn-primary" disabled={!advice.consent || advice.busy}
+      onClick={advice.request}>{advice.busy ? "분석 중…" : label}</button>}
+    {advice.error && <p role="alert">{advice.error}</p>}
+  </div>;
+}
+
+export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline, advice }: {
+  measurementId: string | null; imgUrl: string | null;
+  guest: boolean; forecastHeadline?: string | null; advice: SharedAdvice;
+}) {
+  const { analysis } = advice;
+  const [open, setOpen] = useState<string | null>(null);
   const toggle = (key: string, event: Parameters<typeof trackAnalytics>[0]) => {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
   };
@@ -133,25 +134,29 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
           open={open === "perspective"} onToggle={() => toggle("perspective", "camera_analysis_opened")}>
           {forecastHeadline && <p>{forecastHeadline}</p>}
           <PerspectiveSim imgUrl={imgUrl} />
+          {analysis?.cameraAnalysis.observations.map(text => <p key={text}>{text}</p>)}
+          {analysis?.cameraAnalysis.recommendations.map(text => <p key={text}>{text}</p>)}
+          {analysis?.cameraAnalysis.limitations.map(text => <p key={text} className="evidence">{text}</p>)}
         </NumCard>
       )}
       {!guest && imgUrl && (
         <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
           open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
-          {!analysis ? (
-            <>
-              <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> 사진이 외부 AI로 전송되는 데 동의해요</label>
-              <button type="button" className="btn btn-primary" disabled={!consent || busy} onClick={() => void runAnalysis()}>
-                {busy ? "분석 중…" : "숨은 느좋력 찾기"}
-              </button>
-              {error && <p role="alert">{error}</p>}
-            </>
-          ) : (
-            <>
+          <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
+          {analysis?.styleRecommendations.map(r => (
+            <div key={r.styleId}>
+              <strong>{styleById(r.styleId)?.displayName}</strong>
+              <p>{r.reason}</p>
+              <ul>{r.actions.map(action => <li key={action}>{action}</li>)}</ul>
+            </div>
+          ))}
+          {analysis && (analysis.potentialUnlocks.length === 0
+            ? <p className="evidence">이 사진에서 확인할 수 있는 매력 포인트가 부족해요.</p>
+            : <>
               <p>{pickPhrase("potential", measurementId ?? "").text}</p>
               {analysis.potentialUnlocks.map((u) => (
                 <div key={u.feature}><strong>봉인된 매력: {u.feature}</strong>
-                  <p>{u.observation}</p><p>해금: {u.action} ({u.estimatedSeconds}초)</p><p>{u.expectedVisualEffect}</p></div>))}
+                  <p>{u.hiddenPotential}</p><p>{u.observation}</p><p>{u.limitingFactor}</p><p>해금: {u.action} ({u.estimatedSeconds}초)</p><p>{u.expectedVisualEffect}</p></div>))}
             </>
           )}
         </NumCard>
@@ -169,7 +174,7 @@ export function ChallengeCard({ score, measurementId, onShare }: {
   async function createChallenge() {
     try {
       const res = await api.createChallenge({
-        score, tags: [], styleId: null, selfEstimate: null, shareConsent: true,
+        score, measurementId: measurementId ?? undefined, tags: [], styleId: null, selfEstimate: null, shareConsent: true,
       });
       setChallengeUrl(`${location.origin}${location.pathname}#challenge=${res.token}`);
       trackAnalytics("challenge_created");

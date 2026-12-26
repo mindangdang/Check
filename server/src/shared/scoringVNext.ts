@@ -1,10 +1,6 @@
-// Scoring VNext — Metric Registry(단일 SoT) + 결정론적 집계/Calibration/설명.
-// 검증 전 Metric은 experimental/unavailable로 두고 임의 점수를 만들지 않는다.
-// Canonical Score는 기존 검증 엔진이 담당하며, 이 모듈은 검증 완료 전까지
-// 상세보기·VLM 입력 컨텍스트·분포 계측용이다 (Production Activation Gate 유지).
-import { clamp, isNum } from "./scoring";
+import { clamp, isNum, reliabilityWeight, generalizedMean, SKIN_FUSION_P, NEUJOH_CATEGORY_WEIGHTS, type FaceScoreResult, type MeasuredFeature } from "./scoring";
 
-export const VNEXT_VERSION = "scoring-vnext-1.0.0";
+export const VNEXT_VERSION = "scoring-vnext-1.1.0";
 export const VNEXT_CALIBRATION_VERSION = "calib-vnext-experimental-1";
 export const VNEXT_REFERENCE_SCORE = 70;
 /** 총점 산출 최소 coverage (전체 가중치 대비 측정된 Metric 가중치 합). */
@@ -34,8 +30,11 @@ export interface MetricDef {
 const M = (metricId: string, categoryId: VNextCategoryId, label: string, weight: number,
   source: MetricSource, requiredFeatures: string[], status: MetricStatus, excludes: string): MetricDef => ({
   metricId, categoryId, label, weight, source, requiredFeatures,
-  visibilityRequirement: "해당 ROI가 프레임에 보이고 가려짐이 적을 것",
-  mapping: source === "geometry" || source === "image_statistics" ? "empirical-monotonic" : "learned-regression",
+  visibilityRequirement: source === "learned_head"
+    ? categoryId === "hair" ? "머리 위와 양옆이 포함된 얼굴 이미지" : "얼굴 이미지"
+    : "해당 ROI가 프레임에 보이고 가려짐이 적을 것",
+  mapping: source === "learned_head" ? "learned-regression" : source === "semantic_embedding" ? "unavailable"
+    : requiredFeatures.length === 1 ? "indicatorScore" : "reliability-weighted-power-mean-0.5",
   reliabilityPolicy: "reliability<0.15면 unavailable, 가중 배율 [0.5,1] 제한",
   explanationTemplate: `${label} 측정 근거 기반 설명`, status, excludes, version: VNEXT_VERSION,
 });
@@ -50,21 +49,19 @@ export const CATEGORY_LABELS: Record<VNextCategoryId, string> = {
 export const METRIC_REGISTRY: MetricDef[] = [
   M("facial_balance", "face", "얼굴 배치 균형", 0.10, "geometry", ["facialBalance"], "available", "윤곽 형태(contour_harmony) 제외"),
   M("contour_harmony", "face", "윤곽 조화", 0.08, "geometry", ["contour"], "available", "헤어 실루엣 제외"),
-  // eyeVitality는 EAR(눈 종횡비) 기하 측정 기반이므로 source는 geometry다
-  // (semantic_embedding 아님). Metric 자체는 미검증이라 experimental 유지.
-  M("feature_definition", "face", "이목구비 선명도", 0.07, "geometry", ["eyeVitality"], "experimental", "시각적 개성(visual_signature) 제외"),
-  M("skin_tone_presentation", "skin", "피부톤 표현", 0.05, "image_statistics", ["skinUniformity", "localVariation"], "available", "피부 밝기 자체 제외"),
-  M("skin_texture_presentation", "skin", "피부 질감 표현", 0.05, "image_statistics", ["skinTexture"], "available", "메이크업 완성도 제외"),
-  M("skin_finish", "skin", "피부 표현 완성도", 0.05, "image_statistics", ["glossOptimal"], "experimental", "메이크업/그루밍 제외"),
-  M("hair_face_harmony", "hair", "헤어-얼굴 조화", 0.10, "semantic_embedding", [], "experimental", "얼굴 윤곽 자체 제외"),
-  M("hair_silhouette", "hair", "헤어 실루엣", 0.08, "semantic_embedding", [], "experimental", "얼굴 배치 제외"),
-  M("hair_texture_grooming", "hair", "헤어 질감·정돈", 0.07, "semantic_embedding", [], "experimental", "피부 질감 제외"),
-  M("color_harmony", "styling", "색감 조화", 0.05, "semantic_embedding", [], "experimental", "피부톤 제외"),
-  M("makeup_grooming", "styling", "메이크업·그루밍", 0.05, "semantic_embedding", [], "experimental", "피부 반사광 제외"),
-  M("outfit_accessory_harmony", "styling", "착장·액세서리 조화", 0.05, "semantic_embedding", [], "unavailable", "프레임 밖 착장 추정 제외"),
-  M("aesthetic_coherence", "vibe", "스타일 일관성", 0.08, "semantic_embedding", [], "experimental", "전체 인상 총합 제외"),
-  M("visual_signature", "vibe", "시각적 개성", 0.06, "semantic_embedding", [], "experimental", "이목구비 선명도 제외"),
-  M("overall_impression", "vibe", "전체 인상", 0.06, "learned_head", [], "experimental", "개별 Metric 중복 반영 제외"),
+  M("feature_definition", "face", "이목구비 표현", 0.07, "learned_head", ["embedding"], "experimental", "시각적 개성 제외"),
+  M("skin_tone_presentation", "skin", "피부톤 표현", 0.05, "image_statistics", ["skinUniformity", "rednessAreaRatio", "rednessIntensity"], "available", "피부 밝기 자체 제외"),
+  M("skin_texture_presentation", "skin", "피부 질감 표현", 0.05, "image_statistics", ["skinTexture", "blemishAreaRatio"], "available", "메이크업 완성도 제외"),
+  M("skin_finish", "skin", "피부 표현 완성도", 0.05, "image_statistics", ["glossOptimal", "reflectionEvenness"], "experimental", "메이크업/그루밍 제외"),
+  M("hair_face_harmony", "hair", "헤어와 얼굴의 조화", 0.10, "learned_head", ["embedding"], "experimental", "얼굴 윤곽 자체 제외"),
+  M("hair_silhouette", "hair", "헤어 실루엣", 0.08, "learned_head", ["embedding"], "experimental", "얼굴 배치 제외"),
+  M("hair_texture_grooming", "hair", "헤어 질감 및 정돈", 0.07, "learned_head", ["embedding"], "experimental", "피부 질감 제외"),
+  M("color_harmony", "styling", "색감 조화", 0.05, "learned_head", ["embedding"], "experimental", "피부톤 제외"),
+  M("makeup_grooming", "styling", "메이크업 및 그루밍", 0.05, "learned_head", ["embedding"], "experimental", "피부 반사광 제외"),
+  M("outfit_accessory_harmony", "styling", "착장 및 액세서리 조화", 0.05, "semantic_embedding", [], "unavailable", "프레임 밖 착장 추정 제외"),
+  M("aesthetic_coherence", "vibe", "스타일 일관성", 0.08, "learned_head", ["embedding"], "experimental", "전체 인상 총합 제외"),
+  M("visual_signature", "vibe", "시각적 개성", 0.06, "learned_head", ["embedding"], "experimental", "이목구비 선명도 제외"),
+  M("overall_impression", "vibe", "전체 인상", 0.06, "learned_head", ["embedding"], "experimental", "개별 Metric 중복 반영 제외"),
 ];
 export const METRIC_IDS = METRIC_REGISTRY.map((m) => m.metricId);
 export const metricById = (id: string) => METRIC_REGISTRY.find((m) => m.metricId === id) ?? null;
@@ -73,6 +70,8 @@ export interface MetricEvaluation {
   metricId: string; categoryId: VNextCategoryId; score: number | null;
   /** Registry status. production에서 차단된 experimental도 그대로 노출된다. */
   status: MetricStatus;
+  mapping: string; visibility: "observed" | "estimated" | "unknown";
+  provenance: "client-observed" | "worker" | null;
   source: MetricSource; featureRefs: string[]; reliability: number;
   /**
    * 최종 집계 가중치 alpha_i = W_k * q_i / D_k
@@ -93,8 +92,31 @@ export interface MetricEvaluation {
   /** 하위호환 별칭: contribution === rawContribution. */
   contribution: number | null;
 }
-export interface MetricInput { score: number | null; reliability?: number; observations?: string[]; limitations?: string[]; }
-export interface AggregateVNextOptions { mode?: VNextMode; }
+export type Calibration = { schemaVersion: string } & (
+  | { kind: "logistic"; center: number; temperature: number }
+  | { kind: "piecewise"; knotX: number[]; knotY: number[] }
+  | { kind: "isotonic"; thresholds: number[]; values: number[] }
+);
+export interface VNextPrediction {
+  registryVersion: string;
+  headChecksum: string | null;
+  bankChecksum: string | null;
+  layout: "embedding" | "embedding+semantic" | null;
+  scores: Record<string, number | null>;
+  approved: boolean;
+  calibration: Calibration | null;
+  calibrationChecksum: string | null;
+}
+
+export interface MetricInput {
+  score: number | null; reliability?: number; observations?: string[]; limitations?: string[];
+  featureRefs?: string[]; mapping?: string;
+}
+export interface AggregateVNextOptions {
+  mode?: VNextMode;
+  calibration?: Calibration | null;
+  approvedBundle?: VNextPrediction;
+}
 export interface VNextAggregateResult {
   version: string; calibrationVersion: string; mode: VNextMode;
   evaluations: MetricEvaluation[];
@@ -137,6 +159,10 @@ export function aggregateVNext(
 ): VNextAggregateResult {
   // shadow를 명시하지 않은 모든 값은 production으로 fail-closed.
   const mode: VNextMode = options?.mode === "shadow" ? "shadow" : "production";
+  const approved = mode === "production" && options?.approvedBundle?.approved === true &&
+    options.approvedBundle.registryVersion === VNEXT_VERSION && !!options.approvedBundle.calibrationChecksum &&
+    !!options.approvedBundle.headChecksum && !!options.approvedBundle.bankChecksum &&
+    options.approvedBundle.calibration === options.calibration && !!options.calibration;
   const evaluations: MetricEvaluation[] = [];
   const categories = {} as VNextAggregateResult["categories"];
   let coveredTotal = 0;
@@ -148,7 +174,7 @@ export function aggregateVNext(
     const rows = defs.map((def) => {
       const input = inputs[def.metricId];
       const statusAllowed = def.status === "available" ||
-        (mode === "shadow" && def.status === "experimental");
+        ((mode === "shadow" || approved) && def.status === "experimental");
       const relRaw = input?.reliability ?? 1;
       const usable = statusAllowed && !!input && isNum(input.score) &&
         isNum(relRaw) && relRaw >= VNEXT_MIN_RELIABILITY;
@@ -171,15 +197,18 @@ export function aggregateVNext(
       evaluations.push({
         metricId: r.def.metricId, categoryId: cat, score: r.score,
         status: r.def.status,
-        source: r.def.source, featureRefs: r.def.requiredFeatures,
+        source: r.def.source, featureRefs: r.usable ? (r.input?.featureRefs ?? r.def.requiredFeatures) : [],
+        mapping: r.input?.mapping ?? r.def.mapping,
+        visibility: !r.usable ? "unknown" : r.def.source === "learned_head" ? "estimated" : "observed",
+        provenance: !r.usable ? null : r.def.source === "learned_head" ? "worker" : "client-observed",
         reliability: r.reliability, alpha, effectiveWeight: alpha,
-        observations: r.input?.observations ?? [],
+        observations: r.usable ? r.input?.observations ?? [] : [],
         limitations: r.usable ? (r.input?.limitations ?? [])
           : r.def.status === "unavailable"
-            ? ["unavailable Metric은 어떤 모드에서도 점수화하지 않음"]
+            ? ["착장과 액세서리의 노출 범위를 확인하기 어려워요."]
             : r.def.status === "experimental" && mode === "production"
               ? ["experimental Metric은 production 모드에서 차단됨 (shadow 명시 시에만 허용)"]
-              : ["측정 불가 또는 신뢰도 부족"],
+              : r.input?.limitations ?? ["측정 불가 또는 신뢰도 부족"],
         explanationKey: r.score == null ? null
           : `${r.def.metricId}:${r.score >= 80 ? "high" : r.score >= 60 ? "mid" : "low"}`,
         rawContribution, finalContribution: null, contribution: rawContribution,
@@ -203,8 +232,10 @@ export function aggregateVNext(
   const rawScore = partial ? null
     : (Object.keys(CATEGORY_WEIGHTS) as VNextCategoryId[])
         .reduce((sum, cat) => sum + CATEGORY_WEIGHTS[cat] * categories[cat].score!, 0);
-  const calibratedScore = rawScore == null ? null : calibrateVNext(rawScore);
-  const calibratedReferenceScore = calibrateVNext(VNEXT_REFERENCE_SCORE);
+  const calibrate = (x: number) => options?.calibration
+    ? applyCalibration(options.calibration, x) : calibrateVNext(x);
+  const calibratedScore = rawScore == null || (mode === "production" && !approved) ? null : calibrate(rawScore);
+  const calibratedReferenceScore = calibrate(VNEXT_REFERENCE_SCORE);
 
   // Calibration 기여도 분배: final = rawContribution * scale,
   // scale = (calibrated - calibrate(reference)) / (raw - reference).
@@ -224,7 +255,7 @@ export function aggregateVNext(
   }
 
   return {
-    version: VNEXT_VERSION, calibrationVersion: VNEXT_CALIBRATION_VERSION, mode,
+    version: VNEXT_VERSION, calibrationVersion: options?.calibration?.schemaVersion ?? VNEXT_CALIBRATION_VERSION, mode,
     evaluations, categories, coverage, partial, partialReasons,
     rawScore, calibratedScore, calibrationScale, calibratedReferenceScore,
     strengths: rankContributions(evaluations, "strength"),
@@ -240,6 +271,16 @@ export function rankContributions(evals: MetricEvaluation[], kind: "strength" | 
       ? b.contribution! * b.reliability - a.contribution! * a.reliability
       : a.contribution! * a.reliability - b.contribution! * b.reliability)
     .slice(0, limit).map((e) => e.metricId);
+}
+
+export function applyCalibration(cal: Calibration, x: number): number {
+  if (cal.kind === "logistic") return 100 / (1 + Math.exp(-(x - cal.center) / cal.temperature));
+  const xs = cal.kind === "isotonic" ? cal.thresholds : cal.knotX;
+  const ys = cal.kind === "isotonic" ? cal.values : cal.knotY;
+  const i = xs.findIndex(t => x <= t);
+  if (i < 0) return ys[ys.length - 1]!;
+  if (i === 0 || cal.kind === "isotonic") return ys[i]!;
+  return ys[i - 1]! + (ys[i]! - ys[i - 1]!) * (x - xs[i - 1]!) / (xs[i]! - xs[i - 1]!);
 }
 
 /** 단조 piecewise calibration (실험값, 실데이터 검증 전 Production 미적용). */
@@ -286,7 +327,177 @@ export function distributionStats(values: number[]) {
 /** 결정론적 설명 문장 (LLM 호출 없음, 정량/학습 추정 구분). */
 export function explainMetric(e: MetricEvaluation): string | null {
   const def = metricById(e.metricId); if (!def || e.score == null) return null;
-  const kind = e.source === "learned_head" || e.source === "semantic_embedding" ? "학습형 추정" : "정량 측정";
+  const kind = e.source === "learned_head" || e.source === "semantic_embedding" ? "학습형 추정" : "기기 측정";
   const obs = e.observations[0] ? ` ${e.observations[0]}` : "";
-  return `${def.label}: ${Math.round(e.score)}점 (${kind}, 신뢰도 ${e.reliability.toFixed(2)}).${obs}`;
+  const contribution = e.finalContribution == null ? "" :
+    ` · 기준 대비 ${e.finalContribution > 0 ? "+" : ""}${e.finalContribution.toFixed(1)}점`;
+  return `${def.label} ${Math.round(e.score)}점 · ${kind} · 신뢰도 ${e.reliability.toFixed(2)} · 비중 ${(e.effectiveWeight * 100).toFixed(1)}%${contribution}.${obs}`;
+}
+
+export const SNAPSHOT_VERSION = "evaluation-1.0.0";
+export interface EvaluationSnapshot {
+  version: typeof SNAPSHOT_VERSION;
+  measurementId: string | null;
+  imageSha256: string | null;
+  engine: "basic" | "learned" | "vnext";
+  modelVersion: string;
+  calibrationVersion: string;
+  score: number | null;
+  headChecksum: string | null;
+  bankChecksum: string | null;
+  calibrationChecksum: string | null;
+  embeddingSha256: string | null;
+  adviceMetrics: MetricEvaluation[];
+  rules: import("./viral").ContentAnalysis["topFixes"];
+  features: Record<string, { value: number | null; reliability: number; provenance: "client-observed" | "worker" }>;
+  canonical: VNextAggregateResult | null;
+  shadow: VNextAggregateResult | null;
+  explanation: string[];
+  limitations: string[];
+}
+
+export function buildEvaluation(args: {
+  measurementId?: string; imageSha256?: string; embeddingSha256?: string;
+  prediction?: VNextPrediction; hairInFrame: boolean;
+  result: FaceScoreResult; measured: Record<string, MeasuredFeature>; visual: Record<string, MeasuredFeature>;
+  quality: { capture: number; pose: number; lighting: number };
+  legacy: { score: number; modelVersion: string | null; artifactSha256: string | null } | null;
+}): EvaluationSnapshot {
+  const { result, prediction, legacy, quality } = args;
+  const inputs: Record<string, MetricInput> = {};
+  const features: EvaluationSnapshot["features"] = {};
+  const parts = result.metricParts ?? {};
+  const basic: MetricEvaluation[] = [];
+  const local = (id: string, keys: string[], label: string, limitation: string) => {
+    const used = keys.filter(k => parts[k]?.score != null && parts[k]!.weight > 0);
+    const entries = used.map(k => {
+      const part = parts[k]!;
+      const feature = args.visual[k] ?? args.measured[k]!;
+      features[k] = { value: feature.value, reliability: feature.reliability, provenance: "client-observed" };
+      return { value: part.score!, weight: part.weight * reliabilityWeight(part.reliability) };
+    });
+    const total = keys.reduce((n, k) => n + (parts[k]?.weight ?? 0), 0);
+    const reliability = total ? used.reduce((n, k) => n + parts[k]!.weight * parts[k]!.reliability, 0) / total : 0;
+    const refs = [...used];
+    const intensity = args.measured.rednessIntensity;
+    if (used.includes("rednessAreaRatio") && intensity?.valid &&
+        intensity.reliability >= VNEXT_MIN_RELIABILITY && (intensity.value ?? 0) > 10) {
+      label += " / 붉은기 강도";
+      features.rednessIntensity = { value: intensity.value, reliability: intensity.reliability, provenance: "client-observed" };
+      refs.push("rednessIntensity");
+    }
+    const evidence = refs.map(k => {
+      const v = features[k]!.value!;
+      if (k.endsWith("AreaRatio")) return (v * 100).toFixed(1) + "%";
+      return Math.abs(v).toFixed(3);
+    }).join(" / ");
+    const complete = used.length === keys.length && used.every(k => parts[k]!.reliability >= VNEXT_MIN_RELIABILITY);
+    inputs[id] = {
+      score: complete ? generalizedMean(entries, SKIN_FUSION_P) : null, reliability, featureRefs: refs,
+      mapping: metricById(id)!.mapping,
+      observations: [label + " " + evidence], limitations: [complete ? limitation : "필요한 측정값이 부족해요."],
+    };
+    // 기본 점수에는 기존 H/S 입력만 포함한다. 반사광 좌우 차이는 VNext 전용이다.
+    if (legacy || !complete || id === "skin_finish" || reliability < VNEXT_MIN_RELIABILITY) return;
+    const def = metricById(id)!;
+    const weight = entries.reduce((sum, part) => sum + part.weight, 0);
+    basic.push({
+      metricId: id, categoryId: def.categoryId, score: inputs[id]!.score, status: def.status,
+      mapping: inputs[id]!.mapping!, source: def.source, visibility: "observed", provenance: "client-observed",
+      featureRefs: refs, reliability, effectiveWeight: weight, alpha: weight, observations: inputs[id]!.observations!,
+      limitations: [limitation], explanationKey: null, rawContribution: null, contribution: null, finalContribution: null,
+    });
+  };
+  local("facial_balance", ["facialBalance"], "눈꼬리와 볼, 턱의 좌우 배치 오차", "고개 방향에 따라 달라져요.");
+  local("contour_harmony", ["contour"], "턱선 안팎의 밝기 대비", "그림자와 배경에 영향을 받아요.");
+  local("skin_tone_presentation", ["skinUniformity", "rednessAreaRatio"], "양 볼의 색 편차 / 붉은 영역 비율", "조명과 메이크업의 영향이 있어요.");
+  local("skin_texture_presentation", ["skinTexture", "blemishAreaRatio"], "피부 미세 대비 / 국소 색상 차이 비율", "흐림과 사진 압축에 영향을 받아요.");
+  local("skin_finish", ["glossOptimal", "reflectionEvenness"], "반사광 편차 / 좌우 차이", "빛의 방향에 따라 달라져요.");
+  const pred = prediction?.registryVersion === VNEXT_VERSION ? prediction : undefined;
+  for (const def of METRIC_REGISTRY) {
+    if (def.source !== "learned_head") continue;
+    const visible = def.categoryId !== "hair" || args.hairInFrame;
+    const score = visible && pred?.headChecksum ? pred.scores[def.metricId] ?? null : null;
+    const refs = pred?.layout === "embedding+semantic" ? ["embedding", "semanticBank"] : ["embedding"];
+    const reliability = Math.min(quality.capture, quality.lighting, quality.pose);
+    if (score != null) for (const key of refs) {
+      features[key] = { value: null, reliability, provenance: "worker" };
+    }
+    inputs[def.metricId] = {
+      score, reliability, featureRefs: refs, mapping: def.mapping,
+      observations: [pred?.layout === "embedding+semantic" ? "얼굴 이미지와 의미 특징 기반 추정" : "얼굴 이미지 기반 추정"],
+      limitations: [!visible ? "머리 영역이 프레임에 충분히 들어오지 않았어요."
+        : score == null ? "이 항목의 학습 모델이 없어요." : "개별 부위나 가림 여부를 직접 확인하기 어려워요."],
+    };
+  }
+  const active = pred?.approved && pred.calibration && pred.calibrationChecksum && pred.headChecksum &&
+    pred.bankChecksum && pred.layout === "embedding+semantic" && args.imageSha256 && args.embeddingSha256;
+  const aggregate = aggregateVNext(inputs, {
+    mode: active ? "production" : "shadow", calibration: pred?.calibration,
+    approvedBundle: active ? pred : undefined,
+  });
+  const engine = active ? "vnext" : legacy ? "learned" : "basic";
+  const explanation: string[] = [];
+  const limitations: string[] = [];
+  if (active) {
+    const best = aggregate.strengths[0];
+    const improve = aggregate.improvements[0];
+    if (best) explanation.push("강점 · " + explainMetric(aggregate.evaluations.find(e => e.metricId === best)!)!);
+    const totals = Object.keys(CATEGORY_WEIGHTS) as VNextCategoryId[];
+    const contribution = (cat: VNextCategoryId) => aggregate.evaluations
+      .filter(e => e.categoryId === cat).reduce((n, e) => n + (e.finalContribution ?? 0), 0);
+    const area = totals.sort((a, b) => contribution(b) - contribution(a))[0]!;
+    if (contribution(area) > 0) explanation.push(`${CATEGORY_LABELS[area]}의 기여가 가장 커요. 기준 대비 +${contribution(area).toFixed(1)}점이에요.`);
+    if (improve) explanation.push(`개선 여지 · ${explainMetric(aggregate.evaluations.find(e => e.metricId === improve)!)}`);
+    if (aggregate.partial) limitations.push("평가 범위가 부족해 종합 점수를 산출할 수 없어요.");
+  } else if (legacy) {
+    limitations.push("학습형 총점에서 개별 영역의 기여도를 분리하기 어려워요.");
+  } else {
+    const { harmony, skin } = result.localCategories;
+    const h = NEUJOH_CATEGORY_WEIGHTS.harmony;
+    const t = NEUJOH_CATEGORY_WEIGHTS.skin;
+    if (harmony != null && skin != null) {
+      const areas = [{ name: "이목구비 조화", score: harmony, weight: h / (h + t) },
+        { name: "피부 표현", score: skin, weight: t / (h + t) }];
+      areas.sort((a, b) => (b.score - 70) * b.weight - (a.score - 70) * a.weight);
+      const [best, other] = areas;
+      if (best!.score > 70) explanation.push(`${best!.name} ${Math.round(best!.score)}점이 가장 크게 기여했어요. 반영 비중은 ${Math.round(best!.weight * 100)}%예요.`);
+      if (other!.score < 70) explanation.push(`개선 여지 · ${other!.name} ${Math.round(other!.score)}점`);
+    }
+    limitations.push("기기에서 측정한 얼굴 배치와 윤곽, 피부 표현을 반영해요. 조명과 자세의 영향이 있어요.");
+  }
+  const adviceMetrics = active ? aggregate.evaluations : legacy ? [] : basic.map(e => {
+    const skin = e.categoryId === "skin";
+    const group = skin ? ["skinUniformity", "rednessAreaRatio", "blemishAreaRatio", "skinTexture", "glossOptimal"]
+      : ["facialBalance", "contour"];
+    const total = group.reduce((sum, key) => {
+      const part = parts[key];
+      return part?.score == null ? sum : sum + part.weight * reliabilityWeight(part.reliability);
+    }, 0);
+    const weights = NEUJOH_CATEGORY_WEIGHTS;
+    const effectiveWeight = e.effectiveWeight / total * (skin ? weights.skin : weights.harmony) / (weights.skin + weights.harmony);
+    return { ...e, effectiveWeight, alpha: effectiveWeight };
+  });
+  if (active) {
+    limitations.push(...aggregate.evaluations.filter(e => e.score == null).map(e =>
+      `${metricById(e.metricId)!.label} · ${e.limitations[0]}`));
+  }
+  if (engine === "basic") {
+    const best = adviceMetrics.filter(e => e.score! > VNEXT_REFERENCE_SCORE)
+      .sort((a, b) => (b.score! - 70) * b.alpha - (a.score! - 70) * a.alpha)[0];
+    if (best) explanation.unshift(explainMetric(best)!);
+    const improve = adviceMetrics.filter(e => e.score! < VNEXT_REFERENCE_SCORE)
+      .sort((a, b) => (a.score! - 70) * a.alpha - (b.score! - 70) * b.alpha)[0];
+    if (improve) explanation.push("개선 여지 · " + explainMetric(improve)!);
+  }
+  return {
+    adviceMetrics, rules: [],
+    version: SNAPSHOT_VERSION, measurementId: args.measurementId ?? null, imageSha256: args.imageSha256 ?? null,
+    engine, modelVersion: active ? "vnext:" + pred.calibrationChecksum : legacy?.modelVersion ?? result.algorithmVersion,
+    calibrationVersion: active ? aggregate.calibrationVersion : result.calibrationVersion,
+    score: active ? aggregate.calibratedScore == null ? null : Math.round(aggregate.calibratedScore) : legacy?.score ?? result.score,
+    headChecksum: pred?.headChecksum ?? legacy?.artifactSha256 ?? null, bankChecksum: pred?.bankChecksum ?? null,
+    calibrationChecksum: pred?.calibrationChecksum ?? null, embeddingSha256: args.embeddingSha256 ?? null,
+    features, canonical: active ? aggregate : null, shadow: active ? null : aggregate, explanation, limitations,
+  };
 }

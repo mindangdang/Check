@@ -40,6 +40,7 @@ export interface InferenceOptions<T> {
   system?: string;
   images?: InferenceImage[];
   timeout_secs?: number;
+  maxAttempts?: 1;
 }
 
 export interface Ctx {

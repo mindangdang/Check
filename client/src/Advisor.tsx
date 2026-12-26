@@ -13,20 +13,12 @@ import {
   type AdviceRecommendation,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
-import {
-  RUBRIC_SUB_CRITERIA,
-  type AnalysisPhase,
-  type VisionRubric,
-} from "../../server/src/shared/vision";
-import {
-  NEUJOH_CATEGORY_LABELS,
-  type NeujohCategoryKey,
-} from "../../server/src/shared/scoring";
-import { api } from "./api";
+import { AdviceRequest, type SharedAdvice } from "./Viral";
 import type { ContentAnalysis } from "../../server/src/shared/viral";
 import {
   STYLING_CATEGORY_LABELS,
   type RecommendationFeedbackKind,
+  STYLING_CATEGORIES,
   type StylingCategory,
 } from "./api";
 
@@ -187,81 +179,22 @@ function RecommendationCard({
   );
 }
 
-export interface VisionState {
-  phase: AnalysisPhase;
-  advice: AppearanceAdvice | null;
-  rubric: VisionRubric | null;
-  categoryScores: Record<NeujohCategoryKey, number | null> | null;
-  /** Vision/VLM 별도 참고값. 대표 점수를 대체하지 않으며 이 패널은
-   * 점수가 아니라 조언(TOP 3)만 표시한다. */
-  enhancedScore: number | null;
-  complete: boolean;
-  persisted: boolean;
-  error: string | null;
-  /** 재시도해도 결과가 달라질 수 있는 실패인지 (미설정/인증 실패는 false) */
-  retryable?: boolean;
-}
-
-const RUBRIC_LEVEL_LABEL = [
-  "매우 제한적",
-  "개선 여지 큼",
-  "일반적으로 조화로움",
-  "높은 수준",
-  "매우 뛰어남",
-];
-
 export function AdvisorPanel({
-  localAdvice,
-  vision,
-  consent: preConsent,
-  onRetryVision,
-  onCancelVision,
-  stylingOnly,
-  onFeedback,
-  visionConfigured = true,
-  imgUrl = null,
-  onRecapture,
-  recaptureBusy = false,
-  measurementId = null,
+  localAdvice, shared, rules, stylingOnly, onFeedback, onRecapture, recaptureBusy = false,
 }: {
-  localAdvice: AppearanceAdvice;
-  vision: VisionState;
-  consent: boolean;
-  onRetryVision: () => void;
-  onCancelVision: () => void;
+  localAdvice: AppearanceAdvice | null;
+  shared: SharedAdvice;
+  rules: ContentAnalysis["topFixes"] | null;
   stylingOnly: boolean;
-  onFeedback?: (
-    category: string,
-    kind: RecommendationFeedbackKind,
-  ) => Promise<boolean>;
-  /** 서버에 AI 맞춤 분석이 설정됐는지. false면 동의/재시도를 노출하지 않는다. */
-  visionConfigured?: boolean;
-  imgUrl?: string | null;
-  score?: number | null;
+  onFeedback?: (category: string, kind: RecommendationFeedbackKind) => Promise<boolean>;
   onRecapture?: () => void;
-  measurementId?: string | null;
   recaptureBusy?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [aiConsent, setAiConsent] = useState(false);
-  const [aiBusy, setAiBusy] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [aiAnalysis, setAiAnalysis] = useState<ContentAnalysis | null>(null);
-  async function runAiTop3() {
-    if (!imgUrl || !aiConsent || aiBusy) return;
-    setAiBusy(true); setAiError(null);
-    try {
-      const blob = await (await fetch(imgUrl)).blob();
-      const buf = new Uint8Array(await blob.arrayBuffer());
-      let bin = ""; for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
-      const res = await api.analyzeContent({ consent: true,
-        image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" }, desiredStyleId: null, measurementId: measurementId ?? null });
-      setAiAnalysis(res.analysis);
-    } catch { setAiError("AI 분석에 실패했어요. 기본 추천은 그대로예요."); }
-    finally { setAiBusy(false); }
-  }
-  const advice = vision.advice ?? localAdvice;
-  const recommendations = ((advice.recommendations ??
+  const aiAnalysis = shared.analysis;
+  const fixes = aiAnalysis?.topFixes ?? rules;
+  const advice = localAdvice;
+  const recommendations = ((advice?.recommendations ??
     []) as PersonalizedRecommendation[]).map((r) => ({
     ...r,
     // priority가 없는 추천도 버려지지 않게 기본값을 채운다
@@ -276,12 +209,9 @@ export function AdvisorPanel({
     now: PersonalizedRecommendation[];
     later: PersonalizedRecommendation[];
   };
-  // TOP 3: 지금 바로 할 것 우선, 부족하면 나머지로 채운다.
+  // 게스트 체험에서는 기기에서 측정한 정보로 만든 추천만 사용한다.
   const top3 = [...now, ...later].slice(0, 3); // 근거 있는 추천만, 개수 채우기 금지
   const rest = [...now, ...later].slice(3);
-  const visionRunning =
-    vision.phase === "VISION_PENDING" || vision.phase === "VISION_RUNNING";
-
   return (
     <section
       className="advisor hr-num-card hr-top3-card"
@@ -292,52 +222,23 @@ export function AdvisorPanel({
         <span className="hr-num">4</span>
         <span className="hr-num-txt">
           <b>지금 고칠 것 TOP 3</b>
-          <small>AI 분석 · 바로 바꿔볼 부분</small>
+          <small>바로 바꿔볼 부분</small>
         </span>
         <span className="hr-num-chev" aria-hidden="true">⌄</span>
       </button>
       {open && (<div className="hr-num-body">
-      {vision.advice && (
-        <p className="advice-context">
-          AI 맞춤은 아래 추천에만 반영돼요. 대표 점수는 기본 분석 그대로예요.
-        </p>
-      )}
       {stylingOnly && (
         <p className="advice-context">
           수정 후 다시 찍은 사진이에요. 일일 기록에는 반영되지 않아요.
         </p>
       )}
 
-      {visionRunning && (
-        <div className="vision-skeleton" role="status" aria-live="polite">
-          <p className="vision-skeleton-label">
-            <span className="vision-spinner" aria-hidden="true" />
-            나에게 어울리는 스타일링을 찾고 있어요
-          </p>
-          <div className="skeleton-lines" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </div>
-          <button type="button" className="link-btn" onClick={onCancelVision}>
-            AI 맞춤 분석 중단하고 동의 철회
-          </button>
-        </div>
-      )}
-
-      {imgUrl && !aiAnalysis && (
-        <div className="vision-consent">
-          <label><input type="checkbox" checked={aiConsent} onChange={(e) => setAiConsent(e.target.checked)} /> 사진이 외부 AI로 전송되는 데 동의해요</label>
-          <button type="button" className="btn btn-primary" disabled={!aiConsent || aiBusy} onClick={() => void runAiTop3()}>
-            {aiBusy ? "AI가 분석 중…" : "AI로 TOP 3 자세히 분석하기"}
-          </button>
-          {aiError && <p role="alert">{aiError}</p>}
-        </div>
-      )}
-      {aiAnalysis ? (
+      {rules && shared.available && (fixes?.length ?? 0) < 3 && <AdviceRequest advice={shared} label="AI로 TOP 3 자세히 분석하기" />}
+      {fixes ? (
         <div className="advice-list hr-top3">
-          {aiAnalysis.topFixes.length===0 && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
-          {aiAnalysis.topFixes.map((f, i) => (
+          {fixes.length > 0 && fixes.length < 3 && <p className="evidence">확인된 추천 {fixes.length}개</p>}
+          {fixes.length===0 && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
+          {fixes.map((f, i) => (
             <article key={f.title} className="advice-rec hr-top3-item">
               <span className="hr-top3-rank">{i + 1}</span>
               <div className="hr-top3-txt">
@@ -346,6 +247,11 @@ export function AdvisorPanel({
                 <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
                 <p className="advice-effect">{f.expectedVisualEffect}</p>
                 <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>
+                {f.colorHex && <span><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /> {f.colorHex}</span>}
+                {onFeedback && f.region && STYLING_CATEGORIES.some(c => c === feedbackCategory(f.region!)) && <div className="row">
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory(f.region!), "helpful")}>도움이 됐어요</button>
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory(f.region!), "not_helpful")}>별로예요</button>
+                </div>}
               </div>
             </article>
           ))}
@@ -363,11 +269,11 @@ export function AdvisorPanel({
         </div>
       ) : (
         <p className="evidence" style={{ marginTop: 10 }}>
-          지금 모습에서 크게 손볼 부분은 없어 보여요.
+          확인된 추천이 아직 없어요.
         </p>
       )}
 
-      {rest.length > 0 && (
+      {!fixes && rest.length > 0 && (
         <details className="advice-details">
           <summary>추천 더 보기 ({rest.length}개)</summary>
           <div className="advice-list" style={{ marginTop: 10 }}>
@@ -383,7 +289,7 @@ export function AdvisorPanel({
       )}
 
 
-      {advice.limitations.length > 0 && (
+      {!fixes && advice && advice.limitations.length > 0 && (
         <details className="advice-details">
           <summary>분석 한계 보기</summary>
           <ul className="advice-limitations">
@@ -394,89 +300,11 @@ export function AdvisorPanel({
         </details>
       )}
 
-      {vision.rubric && (
-        <details className="advice-details">
-          <summary>항목별 평가 근거</summary>
-          <div className="advice-obs-list">
-            {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
-              (k) => {
-                const cat = vision.rubric?.[k];
-                if (!cat) return null;
-                const score = vision.categoryScores?.[k];
-                return (
-                  <article key={k} className="advice-obs">
-                    <b>
-                      {NEUJOH_CATEGORY_LABELS[k]}
-                      <span className="advice-meta">
-                        {" "}
-                        · {score != null ? `${Math.round(score)}점` : "확인 어려움"}
-                      </span>
-                    </b>
-                    {RUBRIC_SUB_CRITERIA[k].map((sub) => {
-                      const entry = cat.subCriteria.find(
-                        (e) => e.key === sub.key,
-                      );
-                      if (!entry) return null;
-                      return (
-                        <p key={sub.key}>
-                          {sub.label}:{" "}
-                          {entry.level == null
-                            ? "확인 어려움"
-                            : RUBRIC_LEVEL_LABEL[entry.level]}
-                          {entry.evidence ? ` — ${entry.evidence}` : ""}
-                        </p>
-                      );
-                    })}
-                  </article>
-                );
-              },
-            )}
-          </div>
-        </details>
-      )}
-
-      {vision.phase === "VISION_FAILED" && (
-        <div className="vision-consent" role="alert">
-          <b>AI 맞춤 분석만 완료하지 못했어요</b>
-          <p>
-            {vision.error ??
-              "기본 결과와 위 추천은 그대로예요. 같은 사진으로 AI 맞춤 분석만 다시 시도할 수 있어요."}
-          </p>
-          <div className="row">
-            {visionConfigured && vision.retryable !== false && (
-              <button
-                className="btn btn-ghost btn-small"
-                type="button"
-                onClick={onRetryVision}
-              >
-                AI 맞춤만 다시 시도
-              </button>
-            )}
-            <button
-              className="btn btn-ghost btn-small"
-              type="button"
-              onClick={onCancelVision}
-            >
-              동의 철회
-            </button>
-          </div>
-        </div>
-      )}
-
-      {vision.phase === "VISION_CANCELLED" && (
-        <p className="evidence" style={{ marginTop: 14 }} role="status">
-          AI 맞춤 분석 동의를 철회했어요. 다음 촬영부터 사진이 전송되지
-          않아요.
-        </p>
-      )}
-
-      {preConsent && vision.phase === "VISION_READY" && (
-        <div className="row">
-          <button className="link-btn" type="button" onClick={onCancelVision}>
-            다음 촬영부터 AI 맞춤 끄기 (동의 철회)
-          </button>
-        </div>
-      )}
+      {aiAnalysis && aiAnalysis.cameraAnalysis.recommendations.length > 0 && <div className="advice-context">
+        <b>촬영 조건 개선</b>
+        {aiAnalysis.cameraAnalysis.recommendations.map(t => <p key={t}>{t}</p>)}
+      </div>}
+      {aiAnalysis?.limitations.map(t => <p className="evidence" key={t}>{t}</p>)}
       {onRecapture && (
         <button className="hr-recheck" type="button" disabled={recaptureBusy} onClick={onRecapture}>
           {recaptureBusy ? "카메라 권한 확인 중…" : "다시 찍어보기"}

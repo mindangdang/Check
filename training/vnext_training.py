@@ -57,6 +57,7 @@ from clip_pipeline import (  # noqa: E402
     split_report, to_jsonable, validate_dataset)
 from encoder_contract import get_encoder  # noqa: E402
 
+REGISTRY_VERSION = "scoring-vnext-1.1.0"
 MULTITASK_SCHEMA_VERSION = "multitask-head-v1"
 CALIBRATION_SCHEMA_VERSION = "calibration-pipeline-v1"
 ABLATION_AE_VERSION = "ablation-ae-v1"
@@ -411,15 +412,20 @@ def predict_multitask(head, feature):
               f"multi-task 입력 dim {x.shape} != ({head['inputDim']},)")
     norm = head["inputNormalization"]
     z = (x - np.asarray(norm["mean"])) / np.maximum(np.asarray(norm["std"]), 1e-6)
+    if not np.all(np.isfinite(z)):
+        raise ValueError("non-finite normalized input")
     out = {t: None for t in head["tasks"]}
     if head["kind"] == "linear":
         for task in head["trainedTasks"]:
-            out[task] = float(np.clip(
-                np.asarray(head["weights"][task]) @ z + head["biases"][task],
-                0, 100))
+            value = np.asarray(head["weights"][task]) @ z + head["biases"][task]
+            if not np.isfinite(value):
+                raise ValueError("non-finite linear prediction")
+            out[task] = float(np.clip(value, 0, 100))
     elif head["kind"] == "mlp":
         h = np.maximum(0, np.asarray(head["w1"]) @ z + np.asarray(head["b1"]))
         raw = np.asarray(head["w2"]) @ h + np.asarray(head["b2"])
+        if not np.all(np.isfinite(h)) or not np.all(np.isfinite(raw)):
+            raise ValueError("non-finite MLP prediction")
         for j, task in enumerate(head["trainedTasks"]):
             out[task] = float(np.clip(50.0 + 50.0 * raw[j], 0, 100))
     else:
@@ -470,11 +476,13 @@ def fit_calibration_candidate(kind, zs, ys):
     if kind == "logistic":
         return {"kind": "logistic", **fit_logistic_calibration(zs, ys)}
     if kind == "isotonic":
-        blocks = _pava(ys_s, np.ones(len(ys_s)))
+        # Identical raw scores must share one threshold, independent of row order.
+        unique_x, first, counts = np.unique(zs_s, return_index=True, return_counts=True)
+        blocks = _pava(np.add.reduceat(ys_s, first) / counts, counts)
         thresholds, values, idx = [], [], 0
         for w, wy, count in blocks:
             idx += count
-            thresholds.append(float(zs_s[idx - 1]))
+            thresholds.append(float(unique_x[idx - 1]))
             values.append(float(np.clip(wy / w, 0, 100)))
         return {"kind": "isotonic", "thresholds": thresholds, "values": values}
     if kind == "piecewise":
@@ -861,6 +869,157 @@ def _features(samples, embs, sp, bank):
         for s in samples}, "embedding+semantic"
 
 
+def _require(valid, field):
+    if not valid:
+        raise ValueError("VNext contract: " + field)
+
+
+def _tensor(value, shape):
+    arr = np.asarray(value)
+    _require(arr.shape == shape and arr.dtype.kind in "iuf"
+             and np.all(np.isfinite(arr)), "tensor")
+    return arr
+
+
+def _normalization(norm, dim):
+    _require(norm["estimatedOn"] == "train split only", "normalization split")
+    mean = _tensor(norm["mean"], (dim,))
+    std = _tensor(norm["std"], (dim,))
+    _require(np.all(std >= 0), "std")
+    return mean, np.maximum(std, 1e-6)
+
+
+def _checked_json(path):
+    data = json.loads(Path(path).read_bytes())
+    digest = canonical_sha256({k: v for k, v in data.items() if k != "checksum"})
+    _require(data["checksum"] == {"algorithm": "SHA-256", "value": digest}, "checksum")
+    return data
+
+
+def _load_calibration(path, head):
+    data = _checked_json(path)
+    cal, report = data["calibration"], data["report"]
+    _require(data["registryVersion"] == REGISTRY_VERSION
+             and data["headChecksum"] == head["checksum"]["value"]
+             and data["datasetSha256"] == head["provenance"]["datasetSha256"]
+             and data["encoderId"] == head["encoderId"] and data["seed"] == head["seed"]
+             and data["input"] == "weighted-raw-0..100" and len(data["scoresSha256"]) == 64
+             and cal["schemaVersion"] == CALIBRATION_SCHEMA_VERSION
+             and cal["fitSplit"] == "calibration only"
+             and cal["anchorCount"] == report["calibrationAnchors"] >= MIN_CALIBRATION_ANCHORS_PIPELINE
+             and report["testAnchorsUsedForFitOrSelect"] == 0
+             and report["chosen"] == cal["kind"]
+             and report["selectionStatus"] == cal["selectionStatus"], "calibration provenance")
+    if cal["kind"] == "logistic":
+        _tensor([cal["center"], cal["temperature"]], (2,))
+        _require(cal["temperature"] > 0, "temperature")
+    else:
+        _require(cal["kind"] in ("piecewise", "isotonic"), "calibration kind")
+        x, y = (("knotX", "knotY") if cal["kind"] == "piecewise" else ("thresholds", "values"))
+        n = len(cal[x])
+        xs, ys = _tensor(cal[x], (n,)), _tensor(cal[y], (n,))
+        _require(n >= 1 and np.all(np.diff(xs) > 0) and np.all(np.diff(ys) >= 0)
+                 and np.all((ys >= 0) & (ys <= 100)), "calibration knots")
+    return data
+
+
+class VNextRuntime:
+    """Snapshot the bank/head/calibration once. Only predictions leave the worker."""
+
+    def __init__(self, args, contract, manifest, model_sha):
+        encoder = contract["encoderId"]
+        _require(encoder == "siglip2-base-patch16-224"
+                 and all(manifest.get(k) == contract[k] for k in
+                         ("encoderId", "revision", "onnxRevision", "modelId",
+                          "preprocessing", "preprocessingVersion", "embeddingDim"))
+                 and model_sha and Path(args.model).name == contract["visionFile"], "encoder")
+        set_encoder(encoder)
+        self.bank = load_semantic_bank(args.vnext_bank, encoder) if args.vnext_bank else None
+        self.head = None
+        self.calibration = None
+        self.approved = False
+        self.warning = None
+        if not args.vnext_head:
+            return
+        head = _checked_json(args.vnext_head)
+        prov = head["provenance"]
+        expected = cp.feature_config()
+        expected["modelChecksum"] = model_sha
+        if prov["featureConfig"]["crop"]["mode"] == "head-aware":
+            expected["crop"]["mode"] = "head-aware"
+        _require(head["registryVersion"] == REGISTRY_VERSION and head["encoderId"] == encoder
+                 and prov["status"] == "VERIFIED_BY_SIDECAR" and prov["allHeadCrops"] is True
+                 and prov["featureConfig"] == expected
+                 and all(len(prov[k]) == 64 for k in ("datasetSha256", "embeddingsFingerprint"))
+                 and head["labelScale"] == "0..100" and head["split"]["groupLeakage"] is False,
+                 "training provenance")
+        tasks, trained = head["tasks"], head["trainedTasks"]
+        _require(len(set(tasks)) == len(tasks) and set(tasks) <= set(DEFAULT_TASKS)
+                 and trained and len(set(trained)) == len(trained)
+                 and set(trained) == set(tasks) - set(head["untrainedTasks"])
+                 and set(head["untrainedTasks"]) <= set(tasks)
+                 and all(head["labelCounts"]["train"][t] >= MIN_TASK_TRAIN_LABELS
+                         for t in trained), "task mapping")
+        dim = contract["embeddingDim"]
+        if head["featureLayout"] == "embedding+semantic":
+            norm = head["semanticNormalization"]
+            _require(self.bank and head["bankChecksum"] == self.bank.verification["checksum"]
+                     and norm["featureNames"] == self.bank.names and norm["stdFloor"] == 1e-6
+                     and norm["trainCount"] > 0, "bank layout")
+            self.mean, self.std = _normalization(norm, len(self.bank.names))
+            dim += len(self.bank.names)
+        else:
+            _require(head["featureLayout"] == "embedding" and "bankChecksum" not in head,
+                     "feature layout")
+        _require(dim == head["inputDim"], "input dimension")
+        _normalization(head["inputNormalization"], dim)
+        if head["kind"] == "linear":
+            for task in trained:
+                _tensor(head["weights"][task], (dim,))
+                _tensor(head["biases"][task], ())
+        else:
+            hidden = head["hidden"]
+            _require(head["kind"] == "mlp" and type(hidden) is int and hidden > 0
+                     and head["outputScale"] == "score = 50 + 50 * raw", "architecture")
+            _tensor(head["w1"], (hidden, dim))
+            _tensor(head["b1"], (hidden,))
+            _tensor(head["w2"], (len(trained), hidden))
+            _tensor(head["b2"], (len(trained),))
+        verify_multitask_head(head)
+        self.head = head
+        if args.vnext_calibration:
+            try:
+                self.calibration = _load_calibration(args.vnext_calibration, head)
+                report = self.calibration["report"]
+                # Only an operator-approved, independently validated bundle may be promoted.
+                self.approved = bool(args.vnext_approved_sha256
+                    and args.vnext_approved_sha256 == self.calibration["checksum"]["value"]
+                    and report["selectionStatus"] == "GROUP_DISJOINT_SELECT"
+                    and report["groupDisjoint"] is True and self.bank
+                    and head["featureLayout"] == "embedding+semantic"
+                    and all(head["evaluation"]["test"][t]["n"] > 0
+                            and math.isfinite(head["evaluation"]["test"][t]["mae"])
+                            for t in trained))
+            except Exception:
+                self.warning = "vnext_calibration_invalid"
+
+    def predict(self, embedding):
+        semantic = self.bank.features(embedding) if self.bank else None
+        scores = {}
+        if self.head:
+            features = embedding
+            if self.head["featureLayout"] == "embedding+semantic":
+                features = np.concatenate([embedding, (semantic - self.mean) / self.std])
+            scores = predict_multitask(self.head, features)
+        return {"registryVersion": REGISTRY_VERSION,
+                "headChecksum": self.head["checksum"]["value"] if self.head else None,
+                "bankChecksum": self.bank.verification["checksum"] if self.bank else None,
+                "layout": self.head["featureLayout"] if self.head else None,
+                "scores": scores, "approved": self.approved,
+                "calibration": self.calibration["calibration"] if self.calibration else None,
+                "calibrationChecksum": self.calibration["checksum"]["value"] if self.calibration else None}
+
+
 def cmd_semantic_bank(a):
     set_encoder(a.encoder or cp.DEFAULT_ENCODER)
     if a.generate:
@@ -880,6 +1039,19 @@ def cmd_multitask(a):
     features, layout = _features(samples, embs, sp, bank)
     head = train_multitask_head(samples, features, sp, kind=a.kind,
                                 epochs=a.epochs, seed=a.seed)
+    _, provenance = load_embeddings_file(a.embeddings, samples)
+    head["registryVersion"] = REGISTRY_VERSION
+    head["provenance"] = {
+        "datasetSha256": canonical_sha256(samples),
+        "embeddingsFingerprint": provenance["embeddingsFingerprint"],
+        "status": provenance["provenanceStatus"],
+        "featureConfig": provenance.get("featureConfig"),
+        "allHeadCrops": all(s.get("faceBbox") is not None for s in samples),
+    }
+    if bank is not None:
+        head["bankChecksum"] = bank["checksum"]["value"]
+        head["semanticNormalization"] = semantic_normalization(
+            _split_samples(samples, sp)["train"], embs, bank)
     head["featureLayout"] = layout
     head["encoderId"] = cp.ENCODER_ID
     head["checksum"] = {"algorithm": "SHA-256", "value": canonical_sha256(
@@ -903,7 +1075,24 @@ def cmd_calibrate(a):
         raw = raw["scores"]
     calibration, report = run_calibration_pipeline(samples, anchors, raw, sp,
                                                    seed=a.seed)
-    atomic_write_json(a.out, {"calibration": calibration, "report": report})
+    artifact = {"calibration": calibration, "report": report,
+                "registryVersion": REGISTRY_VERSION, "encoderId": cp.ENCODER_ID,
+                "datasetSha256": canonical_sha256(samples), "seed": a.seed,
+                "scoresSha256": canonical_sha256(raw)}
+    if a.head:
+        head = cp._read_json_file(a.head, what="head", not_found_code="HEAD_MISSING",
+                                  invalid_code="HEAD_INVALID")
+        verify_multitask_head(head)
+        if (head.get("registryVersion") != REGISTRY_VERSION
+                or head.get("encoderId") != cp.ENCODER_ID
+                or head.get("seed") != a.seed
+                or head.get("provenance", {}).get("datasetSha256") != artifact["datasetSha256"]
+                or any(not 0 <= v <= 100 for v in raw.values())):
+            _fail(ArtifactError, "CALIBRATION_INPUT_INVALID", "VNext weighted raw score contract")
+        artifact["headChecksum"] = head["checksum"]["value"]
+        artifact["input"] = "weighted-raw-0..100"
+    artifact["checksum"] = {"algorithm": "SHA-256", "value": canonical_sha256(artifact)}
+    atomic_write_json(a.out, artifact)
     print(json.dumps({"out": a.out, "chosen": report["chosen"],
                       "selectionStatus": report["selectionStatus"]},
                      ensure_ascii=False))
@@ -950,6 +1139,7 @@ def main(argv=None):
     p = sub.add_parser("calibrate")
     p.add_argument("--data", required=True)
     p.add_argument("--scores", required=True)
+    p.add_argument("--head", help="Bind weighted raw scores to this VNext head")
     p.add_argument("--encoder", default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out", default="training/data/calibration.json")

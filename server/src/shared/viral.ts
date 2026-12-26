@@ -2,11 +2,12 @@
 // VLM은 시각 관찰/추천만, 점수·갭·문구·대결·Wrapped는 여기서 결정적으로 계산.
 import { z } from "zod";
 import { FEATURE_KEYS } from "./scoring";
-import { METRIC_IDS, METRIC_REGISTRY } from "./scoringVNext";
+import { METRIC_IDS, METRIC_REGISTRY, type EvaluationSnapshot } from "./scoringVNext";
+import { buildLocalAdvice, type StylingProfile } from "./advisor";
 import { canonicalJsonStringify, sha256Hex } from "./learnedEngine";
 
 export const CONTENT_SCHEMA_VERSION = "content-1.3.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.3.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.3.2";
 
 /* ---------- Style / Tag Registry ---------- */
 export interface StyleDef { styleId: string; displayName: string; description: string; visualCharacteristics: string[]; hairReferences: string[]; makeupReferences: string[]; outfitReferences: string[]; referenceAssetIds: string[]; compatibleTags: string[]; }
@@ -112,7 +113,7 @@ export type ContentRegion = (typeof CONTENT_REGION_IDS)[number];
 /** featureRefs 허용 레지스트리: scoring FEATURE_KEYS ∪ Metric requiredFeatures. */
 export const FEATURE_REF_IDS: string[] = [
   ...new Set([
-    ...FEATURE_KEYS,
+    ...FEATURE_KEYS, "semanticBank",
     ...METRIC_REGISTRY.flatMap((m) => m.requiredFeatures),
   ]),
 ];
@@ -217,15 +218,24 @@ export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
 // 컨텍스트만 신뢰한다. canonical 직렬화/해시는 캐시 키·요청 바인딩용.
 export const ADVICE_METRIC_CONTEXT_VERSION = "advice-metric-context-1.0.0";
 export interface AdviceMetricContextMetric {
+  effectiveWeight?: number;
+  featureRefs?: string[];
+  visibility?: string;
+  source?: string;
+  limitations?: string[];
   score: number | null;
   reliability?: number | null;
   status?: "available" | "experimental" | "unavailable";
 }
 export interface AdviceMetricContextFeature {
+  provenance?: string;
   value: number | null;
   reliability?: number | null;
 }
 export interface AdviceMetricContext {
+  engine?: string;
+  registryVersion?: string;
+  regionVisibility?: Record<string, string>;
   version?: string;
   snapshotId?: string | null;
   modelVersion?: string | null;
@@ -249,16 +259,18 @@ export function normalizeAdviceMetricContext(context: AdviceMetricContext) {
   if (!context || typeof context !== "object") {
     throw new TypeError("AdviceMetricContext: object required");
   }
-  const metrics: Record<string, { score: number | null; reliability: number | null; status: string | null }> = {};
+  const metrics: Record<string, AdviceMetricContextMetric> = {};
   for (const [id, m] of Object.entries(context.metrics ?? {})) {
     if (!METRIC_IDS.includes(id)) throw new TypeError(`AdviceMetricContext: unknown metricId ${id}`);
     metrics[id] = {
       score: checkRange(m?.score, 0, 100, `metrics.${id}.score`),
       reliability: checkRange(m?.reliability, 0, 1, `metrics.${id}.reliability`),
-      status: m?.status ?? null,
+      status: m?.status,
+      effectiveWeight: m.effectiveWeight, featureRefs: m.featureRefs, source: m.source,
+      visibility: m.visibility, limitations: m.limitations,
     };
   }
-  const features: Record<string, { value: number | null; reliability: number | null }> = {};
+  const features: Record<string, AdviceMetricContextFeature> = {};
   for (const [id, f] of Object.entries(context.features ?? {})) {
     if (!FEATURE_REF_IDS.includes(id)) throw new TypeError(`AdviceMetricContext: unknown featureId ${id}`);
     const value = f?.value ?? null;
@@ -266,11 +278,13 @@ export function normalizeAdviceMetricContext(context: AdviceMetricContext) {
       throw new TypeError(`AdviceMetricContext features.${id}.value: finite number or null`);
     }
     features[id] = {
+      provenance: f.provenance,
       value: value === null ? null : round6(value),
       reliability: checkRange(f?.reliability, 0, 1, `features.${id}.reliability`),
     };
   }
   return {
+    engine: context.engine, registryVersion: context.registryVersion, regionVisibility: context.regionVisibility,
     version: context.version ?? ADVICE_METRIC_CONTEXT_VERSION,
     snapshotId: context.snapshotId ?? null,
     modelVersion: context.modelVersion ?? null,
@@ -283,7 +297,7 @@ export function normalizeAdviceMetricContext(context: AdviceMetricContext) {
 
 /** key 사전순 canonical JSON (숫자는 1e-6 반올림, undefined는 명시적 null). */
 export function canonicalAdviceMetricContext(context: AdviceMetricContext): string {
-  return canonicalJsonStringify(normalizeAdviceMetricContext(context));
+  return canonicalJsonStringify(JSON.parse(JSON.stringify(normalizeAdviceMetricContext(context))));
 }
 
 /** `sha256:<hex>` — canonical 직렬화 기준. */
@@ -387,11 +401,12 @@ export function validateContentSemantics(
   analysis.topFixes = analysis.topFixes.filter((fix, i) => {
     const titleKey = `t:${normalizeActionText(fix.title)}`;
     const stepsKey = `s:${fix.steps.map(normalizeActionText).join("|")}`;
-    if (seenFix.has(titleKey) || seenFix.has(stepsKey)) {
+    const effectKey = `e:${normalizeActionText(fix.expectedVisualEffect)}`;
+    if (seenFix.has(titleKey) || seenFix.has(stepsKey) || seenFix.has(effectKey)) {
       issues.push({ code: "DUPLICATE_ACTION_REMOVED", severity: "warning", path: `topFixes[${i}]`, message: `duplicate action removed: ${fix.title}` });
       return false;
     }
-    seenFix.add(titleKey); seenFix.add(stepsKey);
+    seenFix.add(titleKey); seenFix.add(stepsKey); seenFix.add(effectKey);
     const seenStep = new Set<string>();
     fix.steps = fix.steps.filter((step) => {
       const key = normalizeActionText(step);
@@ -457,7 +472,7 @@ export function buildContentPrompt(
     `허용 styleId: ${STYLE_IDS.join(", ")}`,
     `허용 tagId: ${TAG_IDS.join(", ")}`,
     `허용 region: ${CONTENT_REGION_IDS.join(", ")}`,
-    desiredStyleId ? `사용자 추구미: ${desiredStyleId} (불가능하다고 단정 금지, 도달 방법 제시)` : "추구미 미선택: 추천만 제시, 임의 단정 금지",
+    desiredStyleId ? `사용자 추구미: ${JSON.stringify(desiredStyleId)} (불가능하다고 단정 금지, 도달 방법 제시)` : "추구미 미선택: 추천만 제시, 임의 단정 금지",
     "키워드는 실제 관찰 근거가 있는 것만 2~4개. 근거 없으면 tags를 줄이고 status=partial.",
     "잠재력 해금: 가장 인상적인 특징, 가려지는 이유, 즉각 행동, 예상 시각 효과, 소요 시간(15~300초).",
     "topFixes 상태 계약: 근거 있는 수정이 3개면 topFixesStatus=complete, 1~2개뿐이면 partial(억지로 3개를 채우지 마라), 사진으로 판단 불가면 unassessable이고 topFixes는 빈 배열. 각 항목은 관찰 근거, 1~4단계 실행 방법, 예상 시각 효과, 소요 시간(15~300초), region을 포함하고 서로 중복되는 행동은 넣지 마라.",
@@ -465,6 +480,8 @@ export function buildContentPrompt(
     "카메라 분석: 각도/프레이밍/조명/그림자/선명도 관찰 근거로만 판정. 낮은 점수로 카메라 문제 추론 금지.",
     "colorHex는 립/컬러 추천일 때만 #RRGGBB 형식으로. 스키마에 없는 필드는 추가하지 마라.",
     "타인 평가 생성 금지. 외모 결함 나열·성형 강요·정신건강 진단 금지. 한국어로.",
+    "client-observed는 기기 측정치다. 학습형 추정으로 특정 부위를 단정하지 마라. 사진에서 확인되는 영역만 사용하고 가려진 부위는 제외하라.",
+    "잠재력은 hiddenPotential과 limitingFactor를 포함하라. 수정은 region, actionability를 포함하고 측정 근거를 썼다면 해당 metricRefs와 featureRefs만 연결하라.",
     contextLine,
     refLine,
     `schemaVersion은 "${CONTENT_SCHEMA_VERSION}" 고정.`,
@@ -478,6 +495,98 @@ export function contentCacheKeyMaterial(parts: {
     parts.photoHash, parts.modelIdentity, CONTENT_PROMPT_VERSION,
     CONTENT_SCHEMA_VERSION, parts.desiredStyleId ?? "", parts.metricContextHash ?? "",
   ].join("|");
+}
+
+export function adviceContext(snapshot: EvaluationSnapshot): AdviceMetricContext {
+  const metrics: AdviceMetricContext["metrics"] = {};
+  const features: AdviceMetricContext["features"] = {};
+  for (const m of snapshot.adviceMetrics) {
+    if (m.score == null) continue;
+    metrics[m.metricId] = {
+      score: m.score, reliability: m.reliability, status: m.status, source: m.source, visibility: m.visibility,
+      featureRefs: m.featureRefs, limitations: m.limitations, effectiveWeight: m.effectiveWeight,
+    };
+    for (const key of m.featureRefs) features[key] = snapshot.features[key]!;
+  }
+  const aggregate = snapshot.canonical ?? snapshot.shadow!;
+  return {
+    version: snapshot.version, snapshotId: snapshot.measurementId, engine: snapshot.engine,
+    registryVersion: aggregate.version, modelVersion: snapshot.modelVersion, calibrationVersion: snapshot.calibrationVersion,
+    metrics, features, limitations: snapshot.limitations,
+    regionVisibility: {
+      skin: features.skinUniformity || features.skinTexture ? "client-observed" : "unknown",
+      contour: features.contour ? "client-observed" : "unknown",
+      hair: metrics.hair_silhouette ? "estimated" : "unknown", outfit: "unknown",
+    },
+  };
+}
+
+type Fix = ContentAnalysis["topFixes"][number];
+export function ruleFixes(snapshot: EvaluationSnapshot, profile: StylingProfile | null, lightingQuality: number): Fix[] {
+  const context = adviceContext(snapshot);
+  const red = context.features.rednessAreaRatio;
+  const blemish = context.features.blemishAreaRatio;
+  if (red?.value == null || blemish?.value == null || lightingQuality < 0.5 ||
+      Math.min(red.reliability ?? 0, blemish.reliability ?? 0) < 0.5) return [];
+  const local = buildLocalAdvice({
+    zByFeature: {}, reliabilityByFeature: { rednessAreaRatio: red.reliability!, blemishAreaRatio: blemish.reliability! },
+    categories: { puffiness: null, skin: null, fatigue: null }, baselineDays: 0, lightingQuality, shadowDiff: null,
+    skinLocal: { rednessAreaRatio: red.value, blemishAreaRatio: blemish.value, rednessScore: null, blemishScore: null },
+  }, { lip: null, skin: null, outfit: null, outfitVisible: false, hairSideCoverage: null, hairVisible: false },
+  { occasion: null, makeup: null, desiredStyle: null, profile, referenceAvailable: false });
+  const candidates: Fix[] = [];
+  for (const r of local.recommendations) {
+    if (!r.observation || !r.observation.includes("붉은 영역") || !r.estimatedTimeSeconds ||
+        profile?.excludedCategories.includes(r.category)) continue;
+    if (red.value < 0.045 && blemish.value < 0.035) continue;
+    candidates.push({
+      title: r.title, observation: r.observation, steps: r.instructions, expectedVisualEffect: r.expectedVisualEffect,
+      estimatedSeconds: r.estimatedTimeSeconds, confidence: "medium", region: "skin", type: "styling",
+      metricRefs: ["skin_tone_presentation", "skin_texture_presentation"], featureRefs: ["rednessAreaRatio", "blemishAreaRatio"], actionability: "high",
+    });
+  }
+  return rankFixes(candidates, context, profile);
+}
+
+const regionCategories: Partial<Record<ContentRegion, string[]>> = {
+  hair: ["hair"], skin: ["skin"], cheek: ["skin", "styling"], underEye: ["skin", "styling"],
+  brow: ["face", "styling"], eye: ["face", "styling"], lip: ["styling"], jaw: ["face"],
+  contour: ["face"], nose: ["face", "skin"], outfit: ["styling"], neck: ["styling"],
+  overall: ["vibe", "styling"],
+};
+export function rankFixes(candidates: Fix[], context: AdviceMetricContext, profile: StylingProfile | null): Fix[] {
+  const ranked: { fix: Fix; priority: number }[] = [];
+  for (const fix of candidates) {
+    if (!fix.region || fix.region === "capture" || fix.type === "capture" ||
+        fix.observation === fix.expectedVisualEffect || fix.steps.some(step => step === fix.observation)) continue;
+    const category = fix.region === "outfit" ? "fashion" : fix.region;
+    if (profile?.excludedCategories.includes(category) ||
+        (profile?.availableTimeSeconds && fix.estimatedSeconds > profile.availableTimeSeconds)) continue;
+    const relevant = Object.entries(context.metrics).filter(([id, metric]) => {
+      const def = METRIC_REGISTRY.find(m => m.metricId === id);
+      return def && regionCategories[fix.region!]?.includes(def.categoryId) &&
+        (!fix.metricRefs || fix.metricRefs.includes(id)) &&
+        (!fix.featureRefs || metric.featureRefs?.some(k => fix.featureRefs!.includes(k)));
+    });
+    if (fix.metricRefs?.some(ref => !relevant.some(([id]) => id === ref)) ||
+        fix.featureRefs?.some(ref => !relevant.some(([, m]) => m.featureRefs?.includes(ref)))) continue;
+    const gap = relevant.reduce((n, [, m]) => n + (100 - m.score!) * (m.effectiveWeight ?? 0) * (m.reliability ?? 0), 0);
+    const feasible = fix.actionability === "high" ? 1 : fix.actionability === "low" ? 0.4 : 0.7;
+    const confidence = fix.confidence === "high" ? 1 : fix.confidence === "medium" ? 0.7 : 0.4;
+    const priority = (gap + (fix.metricRefs || fix.featureRefs ? 0 : 1)) * feasible * confidence /
+      (1 + fix.estimatedSeconds / 300);
+    if (priority > 0) ranked.push({ fix, priority });
+  }
+  const seen = new Set<string>();
+  const result: Fix[] = [];
+  for (const { fix } of ranked.sort((a, b) => b.priority - a.priority)) {
+    const keys = [fix.title, fix.expectedVisualEffect, ...fix.steps].map(normalizeActionText);
+    if (keys.some(key => seen.has(key))) continue;
+    keys.forEach(key => seen.add(key));
+    result.push(fix);
+    if (result.length === 3) break;
+  }
+  return result;
 }
 
 /* ---------- 월간 Wrapped (실기록만, 모델버전 분리) ---------- */

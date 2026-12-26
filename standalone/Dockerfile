@@ -37,7 +37,7 @@ COPY training/requirements-worker.txt ./training/requirements-worker.txt
 RUN python3 -m venv /app/training/.venv \
     && /app/training/.venv/bin/pip install --no-cache-dir \
        -r training/requirements-worker.txt
-COPY training/encoder_contract.py training/inference_worker.py ./training/
+COPY training/encoder_contract.py training/inference_worker.py training/clip_pipeline.py training/vnext_training.py ./training/
 COPY --from=encoder /app/training/models ./training/models
 ARG INFERENCE_ENCODER=siglip2-base-patch16-224
 ENV NODE_ENV=production \
