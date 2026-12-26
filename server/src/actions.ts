@@ -4950,6 +4950,7 @@ export const Actions = {
       consent: z.literal(true),
       image: z.object({ dataBase64: z.string().min(100).max(2_000_000), mimeType: z.string() }).strict(),
       desiredStyleId: z.string().max(40).nullable().optional(),
+      metricContext: z.string().max(2000).nullable().optional(),
     }).strict(),
     response: z.object({ analysis: contentAnalysisSchema, cached: z.boolean() }),
     async handler(ctx, args) {
@@ -4957,13 +4958,13 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const photoHash = await sha256OfBase64(args.image.dataBase64);
       const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity ?? "unknown";
-      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null });
+      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null }) + "|" + (args.metricContext ?? "");
       const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
       if (hit) {
         const cached = validateContentAnalysis(parseJsonField(hit.result, null).value);
         if (cached) return { analysis: cached, cached: true };
       }
-      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null), {
+      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null, args.metricContext ?? null), {
         schema: contentAnalysisSchema,
         system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 점수 상승은 topFixes의 보수적 예상 범위만 허용하며 보장으로 표현하지 않는다.",
         images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType === 'image/png' ? 'image/png' as const : 'image/jpeg' as const }],

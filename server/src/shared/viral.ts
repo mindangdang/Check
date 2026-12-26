@@ -1,9 +1,10 @@
 // Viral Content & Social Growth — deterministic content layer + registries.
 // VLM은 시각 관찰/추천만, 점수·갭·문구·대결·Wrapped는 여기서 결정적으로 계산.
 import { z } from "zod";
+import { METRIC_IDS } from "./scoringVNext";
 
-export const CONTENT_SCHEMA_VERSION = "content-1.1.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.1.0";
+export const CONTENT_SCHEMA_VERSION = "content-1.2.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.2.0";
 
 /* ---------- Style / Tag Registry ---------- */
 export interface StyleDef { styleId: string; displayName: string; description: string; visualCharacteristics: string[]; hairReferences: string[]; makeupReferences: string[]; outfitReferences: string[]; referenceAssetIds: string[]; compatibleTags: string[]; }
@@ -105,6 +106,10 @@ export const contentAnalysisSchema = z.object({
   potentialUnlocks: z.array(z.object({
     feature: z.string().max(60), observation: z.string().max(300), action: z.string().max(300),
     expectedVisualEffect: z.string().max(300), estimatedSeconds: z.number().int().min(5).max(3600), confidence: conf,
+    region: z.string().max(40).optional(), hiddenPotential: z.string().max(300).optional(),
+    limitingFactor: z.string().max(300).nullable().optional(),
+    metricRefs: z.array(z.enum(METRIC_IDS as [string, ...string[]])).max(5).optional(),
+    featureRefs: z.array(z.string().max(60)).max(5).optional(),
   }).strict()).max(3),
   cameraAnalysis: z.object({
     verdict: z.enum(["camera_likely", "mixed_factors", "no_major_issue", "insufficient_evidence"]),
@@ -119,6 +124,12 @@ export const contentAnalysisSchema = z.object({
     expectedScoreGain: z.object({ min: z.number().int().min(0).max(15), max: z.number().int().min(0).max(15) }).strict()
       .refine((g) => g.min <= g.max, "min<=max"),
     confidence: conf,
+    region: z.string().max(40).optional(),
+    metricRefs: z.array(z.enum(METRIC_IDS as [string, ...string[]])).max(5).optional(),
+    featureRefs: z.array(z.string().max(60)).max(5).optional(),
+    actionability: z.enum(["low", "medium", "high"]).optional(),
+    colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
+    type: z.enum(["styling", "capture"]).optional(),
   }).strict()).length(3),
   totalExpectedScoreGain: z.object({ min: z.number().int().min(0).max(25), max: z.number().int().min(0).max(25) }).strict()
     .refine((g) => g.min <= g.max, "min<=max"),
@@ -129,7 +140,7 @@ export function validateContentAnalysis(raw: unknown): ContentAnalysis | null {
   const r = contentAnalysisSchema.safeParse(raw);
   return r.success ? r.data : null;
 }
-export function buildContentPrompt(desiredStyleId: string | null): string {
+export function buildContentPrompt(desiredStyleId: string | null, metricContext?: string | null): string {
   return [
     "사진을 보고 구조화 분석만 반환하라. 점수는 만들지 마라.",
     `허용 styleId: ${STYLE_IDS.join(", ")}`,
@@ -140,6 +151,8 @@ export function buildContentPrompt(desiredStyleId: string | null): string {
     "topFixes: 지금 고칠 것 정확히 3개. 각 항목은 관찰 근거, 2~4단계의 세세한 실행 방법, 예상 시각 효과, 소요 시간, 고친 뒤 다시 찍었을 때 점수 상승 예상 범위(expectedScoreGain min/max, 보장 아님, 보수적으로)를 포함. totalExpectedScoreGain은 3개를 다 했을 때 합산 예상 범위(단순 합보다 보수적으로). status=unassessable이면 촬영 조건 개선 3개로 채운다.",
     "카메라 분석: 각도/프레이밍/조명/그림자/선명도 관찰 근거로만 판정. 낮은 점수로 카메라 문제 추론 금지.",
     "타인 평가 생성 금지. 외모 결함 나열·성형 강요·정신건강 진단 금지. 한국어로.",
+    metricContext ? `결정론적 측정 컨텍스트(재추정 금지, 해석에만 사용): ${metricContext}` : "측정 컨텍스트 없음: 정량 수치를 지어내지 마라.",
+    `metricRefs는 허용 Metric ID만: ${METRIC_IDS.join(", ")}`,
     `schemaVersion은 "${CONTENT_SCHEMA_VERSION}" 고정.`,
   ].join("\n");
 }

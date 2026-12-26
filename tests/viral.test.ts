@@ -34,7 +34,7 @@ describe("카메라 억까", () => {
 
 describe("content analysis strict", () => {
   const valid = {
-    schemaVersion: "content-1.1.0", status: "success",
+    schemaVersion: "content-1.2.0", status: "success",
     currentStyle: { styleIds: ["fresh"], evidence: ["밝은 톤"] }, tags: ["neujoh", "cheongryang"],
     styleRecommendations: [{ styleId: "nerd", reason: "단정함", actions: ["가르마 정리"], confidence: "medium" }],
     potentialUnlocks: [{ feature: "눈매", observation: "앞머리가 가림", action: "중앙 가르마", expectedVisualEffect: "선명해짐", estimatedSeconds: 30, confidence: "high" }],
