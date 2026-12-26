@@ -468,7 +468,16 @@ export function createApp(deps: AppDeps): App {
           logEvent({ event: "inference_startup_gate_blocked", code: validation.code });
         }
       }
-      if (!startupBlocked) inferenceService = createInferenceService(cfg);
+      if (!startupBlocked) {
+        inferenceService = createInferenceService(cfg);
+        // worker warm-up을 부팅 시 시작한다. config.js의
+        // inferenceScoringReady는 lastHealth 기반 동기 snapshot이라,
+        // 아무도 worker를 깨우지 않으면 검증된 모델이 있어도 영원히
+        // false가 되어 canonical 적용·VLM 자동 호출 차단이 동작하지
+        // 않는다. 실패해도 legacy 경로로 계속 동작한다 (start는
+        // model_unavailable 상태에서도 resolve한다).
+        void inferenceService.start().catch(() => undefined);
+      }
     }
   } catch (e) {
     logEvent({ event: "inference_config_invalid", code: e instanceof Error ? e.message.split(":")[0] : "unknown" });
@@ -863,6 +872,8 @@ export function createApp(deps: AppDeps): App {
           analyticsEnabled,
           evaluationEnabled: evalEnabled,
           inferenceEnabled: inferenceService !== null,
+          inferenceScoringReady:
+            inferenceService?.scoringSnapshot().scoringReady ?? false,
           dbReady,
           ...(envIssues.length > 0 ? { issues: envIssues } : {}),
         },
@@ -883,6 +894,11 @@ export function createApp(deps: AppDeps): App {
         visionEngine: visionConfig.engine,
         neujohEngine,
         inferenceEnabled: inferenceService !== null,
+        // 검증된 학습형 모델이 실제로 채점 가능한 상태인지. true면
+        // 클라이언트는 canonical 점수를 대표 점수로 적용하고 일반
+        // 채점에서 VLM을 자동 호출하지 않는다.
+        inferenceScoringReady:
+          inferenceService?.scoringSnapshot().scoringReady ?? false,
         inferenceConsentVersion: "scoring-transmission-v1",
         analyticsEnabled,
         apiBaseUrl: "",

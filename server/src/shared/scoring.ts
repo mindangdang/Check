@@ -75,7 +75,9 @@ export interface SkinSubScores {
   shine: number | null; // L 광택·마무리 균형
   coverage: number; // 확보된 하위 가중치 비율 0..1
 }
-export type ScoreKind = "basic" | "enhanced" | "legacy";
+/** basic: 로컬 H·S / enhanced: Vision 포함 참고 구분 / legacy: 구 기록 /
+ * learned: 검증된 학습형 모델 canonical 점수가 대표 점수인 기록 */
+export type ScoreKind = "basic" | "enhanced" | "legacy" | "learned";
 export type ComponentKey = "geometry" | "appearance" | "condition";
 export type LegacyVisualKey =
   | "skinUniformity"

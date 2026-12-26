@@ -587,11 +587,22 @@ interface Job {
   resolve: (result: AnalysisResult) => void;
 }
 
+/** 동기 snapshot: 마지막으로 확인한 worker health(lastHealth) 기준.
+ * config.js 노출용이라 worker를 새로 깨우지 않는다. scoringReady는
+ * 검증된 artifact gate를 통과한 worker가 확인된 경우에만 true다. */
+export interface InferenceScoringSnapshot {
+  scoringReady: boolean;
+  modelVersion: string | null;
+  artifactSha256: string | null;
+}
+
 export interface InferenceService {
   /** Spawn worker (if enabled), wait for hello + warm-up, return health.
    *  Resolves even when the model/artifact is unavailable. */
   start: () => Promise<InferenceHealth>;
   health: () => Promise<InferenceHealth>;
+  /** lastHealth 기반 동기 snapshot (probe 없음). */
+  scoringSnapshot: () => InferenceScoringSnapshot;
   analyze: (request: InferenceRequest) => Promise<AnalysisResult>;
   /** Re-take the artifact snapshot and restart the worker. Idle only. */
   reload: () => Promise<InferenceHealth>;
@@ -1315,9 +1326,22 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     }
   }
 
+  function scoringSnapshot(): InferenceScoringSnapshot {
+    return {
+      scoringReady:
+        cfg.enabled &&
+        !closed &&
+        blockedReason === null &&
+        lastHealth?.scoringReady === true,
+      modelVersion: snapshot.modelVersion,
+      artifactSha256: lastHealth?.artifactSha256 ?? snapshot.sha256,
+    };
+  }
+
   return {
     start,
     health,
+    scoringSnapshot,
     analyze,
     reload,
     setArtifactPath,

@@ -131,6 +131,7 @@ training/.venv/bin/python training/clip_pipeline.py provision --encoder siglip2-
 # 동등한 직접 명령: training/.venv/bin/python training/provision_encoder.py --encoder siglip2-base-patch16-224
 training/.venv/bin/python training/clip_pipeline.py bench     # 기본 siglip2
 training/.venv/bin/python training/clip_pipeline.py smoke     # fixture 기능 검증
+training/.venv/bin/python training/synthetic_e2e.py           # 실제 SigLIP2+합성 이미지 학습→artifact→TS 검증→worker 점수 전체 경로 (합성, 품질 아님; 생성물은 /tmp)
 ```
 
 주의: openai/clip-vit-base-patch32 모델 카드는 배포 사용을
@@ -262,9 +263,26 @@ curl -s https://<도메인>/config.js # 로그인 공개 설정 (secret 없음)
 - [ ] Training Studio에서 import → 활성화, `/api/inference/health` 확인
 - [ ] Docker 이미지 빌드 확인 (vision provisioning 포함):
       `docker build -f standalone/Dockerfile .`
+      CI docker job이 빌드 후 컨테이너 실행 smoke까지 수행하므로
+      (아래 workflow 수동 반영 이후), 로컬 Docker가 없으면 CI 결과로
+      대신 확인한다.
 - [ ] Vision 키는 제공자 설정(Vercel/Railway env)에만 설정 — 채팅 금지.
       키가 없으면 장기기록 비교와 AI 맞춤은 비활성으로 표시된다
 - [ ] 실기기에서 채점 동의 토글·학습형 카드·장기기록 등록/비교 확인
-- [ ] `.github/workflows/ci.yml`은 GitHub App 권한상 자동 push가 안 되므로,
-      로컬 ci.yml(py_compile·build:vercel·docker job, 최소 권한, timeout)이
-      원격과 다르면 GitHub 웹 UI에서 수동으로 맞춰준다
+- [ ] `.github/workflows/ci.yml` 수동 반영: Muse의 GitHub App은
+      workflow 파일 push가 차단(403)되어 대신 올릴 수 없다. 로컬
+      ci.yml이 원격과 다르면 소유자가 직접 맞춘다 — GitHub 웹 UI에서
+      해당 PR head 브랜치의 `.github/workflows/ci.yml`을 열어
+      로컬 파일 내용 전체로 교체해 커밋하거나, 로컬 클론에서 파일을
+      교체해 본인 자격증명으로 commit·push한다. 반영 후 PR checks의
+      docker job에 smoke 단계(production fail-closed, healthz/readyz,
+      inference health/analyze, 재시작 후 데이터 보존, 로그·정리)가
+      보이는지 확인하고, 실패하면 마지막 "Container logs and cleanup"
+      단계의 컨테이너 로그를 본다.
+      smoke 범위 주의: production에서는 staging/dev 인증이 거부되므로
+      CI 컨테이너만 `NODE_ENV=development` + `STAGING_MODE=1` +
+      CI 전용 고정 토큰으로 띄우고 `/data` named volume을 붙인다.
+      artifact가 없는 새 볼륨이라 analyze의
+      `model_unavailable` + score null이 정상 fail-closed다.
+      이 smoke는 JWT production 경로, Supabase 로그인, Railway
+      볼륨 실배포, 실기기를 검증하지 않는다 (전부 NOT_VERIFIED 유지).

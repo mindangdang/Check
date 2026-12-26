@@ -270,8 +270,9 @@ const checkRecord = z.object({
   modelVersion: z.string().nullable(),
   configVersion: z.string().nullable(),
   qualitySummary: qualitySummarySchema.nullable(),
-  /** V3: basic(로컬 H·S) / enhanced(Vision 포함) / legacy(구 알고리즘 기록) */
-  scoreKind: z.enum(["basic", "enhanced", "legacy"]),
+  /** V3: basic(로컬 H·S) / enhanced(Vision 포함) / legacy(구 알고리즘 기록) /
+   * learned(검증된 학습형 canonical 점수가 대표 점수) */
+  scoreKind: z.enum(["basic", "enhanced", "legacy", "learned"]),
   localScore: z.number().nullable(),
   enhancedScore: z.number().nullable(),
   categoryScores: z
@@ -741,7 +742,11 @@ function parseRow(row: CheckRow): ParsedRow {
       ? "legacy"
       : v3.scoreKind === "enhanced"
         ? "enhanced"
-        : "basic",
+        : v3.scoreKind === "learned"
+          ? "learned"
+          : v3.scoreKind === "legacy"
+            ? "legacy"
+            : "basic",
     localScore: numField(v3, "localScore"),
     enhancedScore: numField(v3, "enhancedScore"),
     categoryScores: catScoresRaw
@@ -1658,6 +1663,11 @@ export const Actions = {
         captureConditions: captureConditionsSchema.optional(),
         /** 촬영 전 Vision 동의 여부 (snapshot 상태 기록용, payload hash 제외) */
         visionConsent: z.boolean().optional(),
+        /** 검증된 학습형 canonical 점수를 대표 점수로 적용할지 여부.
+         * 클라이언트 점수는 신뢰하지 않는다: 서버가 measurementId로
+         * canonical_inference_results의 ok 행을 조회해 그 점수만 적용하고,
+         * 행이 없거나 불일치하면 fail-closed로 거부한다. */
+        applyCanonicalScore: z.boolean().optional(),
       })
       .strict(),
     response: z.object({
@@ -1735,6 +1745,10 @@ export const Actions = {
       }
 
       // ---- Idempotency: 같은 measurementId 재전송 처리 ----
+      // applyCanonicalScore는 대표 점수를 바꾸는 의도이므로 payload
+      // 동일성 판단에 포함한다. 단, false/생략 시에는 필드를 넣지 않아
+      // 기존(legacy) 기록의 payload hash와 호환을 유지한다
+      // (stableStringify가 undefined 필드를 제외한다).
       const payloadHash = await payloadHashOf({
         dateKey: args.dateKey,
         slot: args.slot,
@@ -1747,6 +1761,7 @@ export const Actions = {
         visual: args.visual,
         quality: args.quality,
         captureConditions: args.captureConditions ?? null,
+        applyCanonicalScore: args.applyCanonicalScore ? true : undefined,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
       if (args.measurementId) {
@@ -1781,6 +1796,69 @@ export const Actions = {
           "BASELINE_REVISION_CONFLICT",
           "기준선이 먼저 변경됐어요. 기록을 새로고침한 뒤 다시 저장해주세요.",
         );
+      }
+
+      // ---- 학습형 canonical 점수 적용 (fail-closed) ----
+      // 클라이언트가 보낸 점수는 쓰지 않는다. 같은 measurementId로
+      // 서버가 영속한 canonical_inference_results ok 행의 점수만
+      // 대표 점수가 되며, 행이 없거나 status/score/artifact가 서로
+      // 불일치하면 저장 자체를 거부한다 (legacy로 조용히 대체하지
+      // 않는다 — 클라이언트는 ok 응답을 받은 경우에만 플래그를 보낸다).
+      let canonical: {
+        score: number;
+        modelVersion: string | null;
+        artifactSha256: string | null;
+      } | null = null;
+      if (args.applyCanonicalScore) {
+        const unavailable = (): never =>
+          fail(
+            "CANONICAL_SCORE_UNAVAILABLE",
+            "학습형 canonical 점수를 확인할 수 없어 저장하지 않았어요. 다시 check해주세요.",
+          );
+        if (!args.measurementId) unavailable();
+        const [row] = await db
+          .select()
+          .from(schema.canonicalInferenceResults)
+          .where(
+            eq(schema.canonicalInferenceResults.measurementId, args.measurementId!),
+          );
+        if (!row || row.status !== "ok" || !isNum(row.score)) unavailable();
+        if (row!.score! < 0 || row!.score! > 100) unavailable();
+        const persisted = parseJsonField<Record<string, unknown> | null>(
+          row!.result,
+          null,
+        ).value;
+        if (
+          !persisted ||
+          persisted.status !== "ok" ||
+          persisted.score !== row!.score
+        ) {
+          unavailable();
+        }
+        const model =
+          persisted!.model && typeof persisted!.model === "object"
+            ? (persisted!.model as Record<string, unknown>)
+            : null;
+        const resultArtifactSha =
+          model && typeof model.artifactSha256 === "string"
+            ? model.artifactSha256
+            : null;
+        if (
+          row!.artifactSha256 &&
+          resultArtifactSha &&
+          row!.artifactSha256 !== resultArtifactSha
+        ) {
+          unavailable();
+        }
+        canonical = {
+          // 대표 점수는 정수 계약이다 (기록·문구·공유 카드 공통).
+          score: Math.round(row!.score!),
+          modelVersion:
+            model && typeof model.modelVersion === "string"
+              ? model.modelVersion
+              : null,
+          artifactSha256: row!.artifactSha256 ?? resultArtifactSha,
+        };
       }
 
       // ---- canonical 재계산 ----
@@ -1849,8 +1927,13 @@ export const Actions = {
         // V3 snapshot: 기본/enhanced 구분, 카테고리, Vision 상태와 버전.
         // Vision 완료 시 analyzeStyleVision이 이 객체를 갱신한다.
         v3: {
-          scoreKind: "basic" as const,
+          // canonical 적용 시 대표 점수는 학습형 점수다. localScore는
+          // 기존 로컬 기본 점수를 그대로 보존해 비교·rollback 근거로 둔다.
+          scoreKind: canonical ? ("learned" as const) : ("basic" as const),
           localScore: result.localScore,
+          canonicalScore: canonical?.score ?? null,
+          canonicalModelVersion: canonical?.modelVersion ?? null,
+          canonicalArtifactSha256: canonical?.artifactSha256 ?? null,
           enhancedScore: null as number | null,
           categoryScores: {
             harmony: result.localCategories.harmony,
@@ -1897,11 +1980,13 @@ export const Actions = {
           conditionUnavailableReason: result.conditionUnavailableReason,
         },
       };
+      // 대표 점수: canonical 적용 시 학습형 점수, 아니면 로컬 재계산 점수.
+      const finalScore = canonical?.score ?? result.score;
       const values = {
         dateKey: args.dateKey,
         slot: args.slot,
         status: result.status,
-        score: result.score,
+        score: finalScore,
         // visual_score 컬럼은 V3에서 피부 표현(S_local) 점수를 담는다
         visualScore: result.localCategories.skin ?? result.score,
         conditionScore: result.dailyConditionScore,
@@ -1952,7 +2037,7 @@ export const Actions = {
             replaced: false,
             keptExisting: true,
             clientScoreMismatch:
-              args.clientScore != null && args.clientScore !== result.score,
+              args.clientScore != null && args.clientScore !== finalScore,
             anchorFormed: false,
             idempotentReplay: false,
             baselineRevision: currentBaselineRevision,
@@ -2125,7 +2210,7 @@ export const Actions = {
         replaced: existing != null,
         keptExisting: false,
         clientScoreMismatch:
-          args.clientScore != null && args.clientScore !== result.score,
+          args.clientScore != null && args.clientScore !== finalScore,
         anchorFormed: anchorInsert != null,
         idempotentReplay: false,
         baselineRevision: currentBaselineRevision + 1,
@@ -3414,9 +3499,14 @@ export const Actions = {
               ...snap,
               v3: {
                 ...v3,
-                // 대표 점수 종류는 기본 분석 그대로 유지한다. Vision
+                // 대표 점수 종류는 그대로 유지한다 (learned 포함). Vision
                 // 완료 여부와 무관하게 enhanced로 승격하지 않는다.
-                scoreKind: v3.scoreKind === "legacy" ? "legacy" : "basic",
+                scoreKind:
+                  v3.scoreKind === "legacy"
+                    ? "legacy"
+                    : v3.scoreKind === "learned"
+                      ? "learned"
+                      : "basic",
                 enhancedScore: combined.enhancedScore,
                 categoryScores: combined.categories,
                 visionCategories: combined.visionCategories,

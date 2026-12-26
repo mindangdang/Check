@@ -2,7 +2,9 @@
 //
 // 동의 분리: 채점 전송 동의(scoring-transmission-v1)는 AI 맞춤
 // 스타일링(Vision) 동의와 별개다. 동의 없이는 사진이 전송되지 않는다.
-// 결과는 legacy 점수를 대체하지 않고 별도 카드로만 표시한다.
+// 검증된 모델이 채점 가능(inferenceScoringReady)하고 결과가 ok이면
+// canonical 점수가 대표 점수·기록·문구·공유 카드에 일관 적용된다.
+// 그 외에는 legacy 점수를 대체하지 않고 별도 카드로만 표시한다.
 // model_unavailable이면 score는 null이며 가짜 점수를 만들지 않는다.
 
 export const SCORING_CONSENT_VERSION = "scoring-transmission-v1";
@@ -17,6 +19,7 @@ export interface InferenceResult {
 
 interface RuntimeConfig {
   inferenceEnabled?: boolean;
+  inferenceScoringReady?: boolean;
   inferenceConsentVersion?: string;
   apiBaseUrl?: string;
 }
@@ -29,6 +32,13 @@ function config(): RuntimeConfig {
 
 export function inferenceEnabled(): boolean {
   return config().inferenceEnabled === true;
+}
+
+/** 검증된 학습형 모델이 채점 가능한 상태인지 (config.js snapshot).
+ * true인 일반 채점에서는 canonical 점수가 대표 점수가 되고 VLM을
+ * 자동 호출하지 않는다. config가 없으면 false (legacy 경로). */
+export function inferenceScoringReady(): boolean {
+  return config().inferenceScoringReady === true;
 }
 
 export function authHeaders(): Record<string, string> {
