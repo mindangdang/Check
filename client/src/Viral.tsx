@@ -1,24 +1,11 @@
-// Viral 콘텐츠 패널: 자기인식 갭 / 키워드 / 추구미 / 잠재력 / 셀카 억까 / 대결.
+// Viral 콘텐츠 패널: 남이 보는 내 얼굴 / 숨은 느좋력 / 대결. (추구미·카메라 억까는 기록 탭 질문)
 // VLM은 명시 요청+동의 시 analyzeContent 1회만 호출하고 결과를 재사용한다.
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { trackAnalytics } from "./analytics";
 import {
-  CAMERA_VERDICT_TEXT, STYLE_REGISTRY, TAG_REGISTRY, pickPhrase, selfGap,
-  styleById, type ContentAnalysis,
+  TAG_REGISTRY, pickPhrase, styleById, type ContentAnalysis,
 } from "../../server/src/shared/viral";
-
-export function SelfEstimateInput({ value, onChange }: { value: number | null; onChange: (v: number | null) => void }) {
-  return (
-    <label className="hr-glass" style={{ display: "block", padding: 14 }}>
-      <span>찍기 전에, 오늘 내 느좋력 몇 점일 것 같아요? (선택)</span>
-      <input type="range" min={0} max={100} value={value ?? 70} aria-label="예상 느좋력"
-        onChange={(e) => { onChange(Number(e.target.value)); trackAnalytics("self_estimate_submitted"); }} />
-      <span>{value == null ? "건너뛰어도 돼요" : `${value}점 예상`}</span>
-      {value != null && <button type="button" className="link-btn" onClick={() => onChange(null)}>지우기</button>}
-    </label>
-  );
-}
 
 function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -74,19 +61,16 @@ function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   );
 }
 
-export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }: {
+export function ViralPanel({ score, measurementId, imgUrl, guest, forecastHeadline }: {
   score: number; measurementId: string | null; imgUrl: string | null;
-  selfEstimate: number | null; guest: boolean;
+  guest: boolean; forecastHeadline?: string | null;
 }) {
   const [analysis, setAnalysis] = useState<ContentAnalysis | null>(null);
-  const [desired, setDesired] = useState<string>("");
-  const [customDesired, setCustomDesired] = useState("");
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
-  const gap = selfGap(selfEstimate, score, measurementId ?? String(score));
 
   async function runAnalysis() {
     if (!imgUrl || !consent || busy) return;
@@ -99,7 +83,7 @@ export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }
       const res = await api.analyzeContent({
         consent: true,
         image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" },
-        desiredStyleId: desired || null,
+        desiredStyleId: null,
       });
       setAnalysis(res.analysis);
     } catch { setError("분석에 실패했어요. 잠시 후 다시 시도해주세요."); }
@@ -108,8 +92,7 @@ export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }
   async function createChallenge() {
     try {
       const res = await api.createChallenge({
-        score, tags: analysis?.tags ?? [], styleId: analysis?.styleRecommendations[0]?.styleId ?? null,
-        selfEstimate, shareConsent: true,
+        score, tags: [], styleId: null, selfEstimate: null, shareConsent: true,
       });
       setChallengeUrl(`${location.origin}${location.pathname}#challenge=${res.token}`);
       trackAnalytics("challenge_created");
@@ -120,30 +103,20 @@ export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }
   };
   return (
     <section aria-label="바이럴 콘텐츠" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {gap && (
+      {imgUrl && (
         <div className="hr-glass" style={{ padding: 16 }}>
-          <h3>자기인식 갭</h3>
-          <p>내 생각 {gap.selfEstimate}점 · AI 평가 {gap.canonicalScore}점 · 갭 {gap.gap > 0 ? "+" : ""}{gap.gap}점</p>
-          <p>{gap.phrase}</p>
+          <h3>남이 보는 내 얼굴</h3>
+          {forecastHeadline && <p>{forecastHeadline}</p>}
+          <PerspectiveSim imgUrl={imgUrl} />
         </div>
-      )}
-      {analysis && analysis.tags.length > 0 && (
-        <p aria-label="오늘의 키워드">{analysis.tags.map((t) => TAG_REGISTRY[t] ?? t).join(" ")}</p>
       )}
       {!analysis && !guest && imgUrl && (
         <div className="hr-glass" style={{ padding: 16 }}>
-          <h3>심화 분석</h3>
-          <p>추구미·잠재력·카메라 억까를 한 번에 분석해요.</p>
-          <label>내 추구미 (선택)
-            <select value={desired} onChange={(e) => setDesired(e.target.value)}>
-              <option value="">선택 안 함 (AI 추천만)</option>
-              {STYLE_REGISTRY.map((s) => <option key={s.styleId} value={s.styleId}>{s.displayName}</option>)}
-            </select>
-          </label>
-          <input value={customDesired} onChange={(e) => setCustomDesired(e.target.value)} placeholder="직접 입력 (선택)" aria-label="추구미 직접 입력" />
+          <h3>숨은 느좋력</h3>
+          <p>숨은 느좋력을 찾아드려요. 봉인 해제하면 폼 미침, 진짜로.</p>
           <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> 사진이 외부 AI로 전송되는 데 동의해요</label>
           <button type="button" className="btn btn-primary" disabled={!consent || busy} onClick={() => void runAnalysis()}>
-            {busy ? "분석 중…" : "심화 분석하기"}
+            {busy ? "분석 중…" : "숨은 느좋력 찾기"}
           </button>
           {error && <p role="alert">{error}</p>}
         </div>
@@ -151,34 +124,12 @@ export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }
       {analysis && (
         <>
           <div className="hr-glass" style={{ padding: 16 }}>
-            <button type="button" aria-expanded={open === "style"} onClick={() => toggle("style", "style_recommendation_opened")}>추구미 vs 도달가능미</button>
-            {open === "style" && <div>
-              {desired && <p>추구미: {styleById(desired)?.displayName}{customDesired ? ` (${customDesired})` : ""}</p>}
-              <p>현재 분위기: {analysis.currentStyle.styleIds.map((id) => styleById(id)?.displayName ?? id).join(" · ") || "판단 어려움"}</p>
-              <p>{pickPhrase("styleGap", measurementId ?? "").text}</p>
-              <ol>{analysis.styleRecommendations.map((r) => (
-                <li key={r.styleId}><strong>{styleById(r.styleId)?.displayName}</strong> — {r.reason}
-                  <ul>{r.actions.map((a) => <li key={a}>{a}</li>)}</ul></li>))}
-              </ol>
-            </div>}
-          </div>
-          <div className="hr-glass" style={{ padding: 16 }}>
-            <button type="button" aria-expanded={open === "potential"} onClick={() => toggle("potential", "potential_unlock_opened")}>외모 잠재력 해금</button>
+            <button type="button" aria-expanded={open === "potential"} onClick={() => toggle("potential", "potential_unlock_opened")}>숨은 느좋력 찾기</button>
             {open === "potential" && <div>
               <p>{pickPhrase("potential", measurementId ?? "").text}</p>
               {analysis.potentialUnlocks.map((u) => (
                 <div key={u.feature}><strong>봉인된 매력: {u.feature}</strong>
                   <p>{u.observation}</p><p>해금: {u.action} ({u.estimatedSeconds}초)</p><p>{u.expectedVisualEffect}</p></div>))}
-            </div>}
-          </div>
-          <div className="hr-glass" style={{ padding: 16 }}>
-            <button type="button" aria-expanded={open === "camera"} onClick={() => toggle("camera", "camera_analysis_opened")}>나 실물이랑 셀카랑 왜 다름?</button>
-            {open === "camera" && <div>
-              <p>셀카 예측부터 카메라 억까 검사까지</p>
-              <p><strong>{CAMERA_VERDICT_TEXT[analysis.cameraAnalysis.verdict]}</strong></p>
-              <ul>{analysis.cameraAnalysis.observations.map((o) => <li key={o}>{o}</li>)}</ul>
-              <ul>{analysis.cameraAnalysis.recommendations.map((o) => <li key={o}>{o}</li>)}</ul>
-              {imgUrl && <PerspectiveSim imgUrl={imgUrl} />}
             </div>}
           </div>
         </>
@@ -188,7 +139,7 @@ export function ViralPanel({ score, measurementId, imgUrl, selfEstimate, guest }
           <h3>친구 대결</h3>
           <p>{pickPhrase("challenge", measurementId ?? "").text}</p>
           {!challengeUrl
-            ? <button type="button" className="btn" onClick={() => void createChallenge()}>대결 링크 만들기 (점수·키워드만 공유)</button>
+            ? <button type="button" className="btn" onClick={() => void createChallenge()}>대결 링크 만들기 (점수만 공유)</button>
             : <p><a href={challengeUrl}>{challengeUrl}</a>{" "}
                 <button type="button" className="link-btn" onClick={() => void navigator.clipboard?.writeText(challengeUrl)}>복사</button></p>}
         </div>

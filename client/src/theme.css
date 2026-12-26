@@ -2790,3 +2790,6 @@ body{
   .hr-cta,.hr-recheck,.hr-bar i{transition:none}
   .hr-cta:active,.hr-recheck:active{transform:none}
 }
+
+.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
+.hr-today-summary{margin:6px 0 0;font-size:14px;color:var(--hr-ink-2);line-height:1.55}

@@ -7,7 +7,7 @@ import {
   type InferenceResult,
 } from "./inferenceClient";
 import { LongTermSection } from "./LongTerm";
-import { SelfEstimateInput, ViralPanel, WrappedCard } from "./Viral";
+import { ViralPanel, WrappedCard } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -611,7 +611,6 @@ export function App() {
       return false;
     }
   });
-  const [selfEstimate, setSelfEstimate] = useState<number | null>(null);
   const visionConsentRef = useRef(visionConsent);
   visionConsentRef.current = visionConsent;
   // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
@@ -3144,22 +3143,6 @@ export function App() {
             </div>
           )}
 
-          {/* 2. 오늘 사진 찍으면? */}
-          {forecastFor(display) && (
-            <section
-              className="selfie-forecast hr-glass hr-forecast"
-              aria-label="셀카 예상"
-            >
-              <p className="hr-forecast-q">오늘 사진 찍으면?</p>
-              <p className="hr-forecast-a">{forecastFor(display)?.headline}</p>
-              <p className="hr-forecast-sub">
-                {forecastFor(display)?.evidence} 팁:{" "}
-                {forecastFor(display)?.tip}
-              </p>
-            </section>
-          )}
-
-          {/* 3. 점수 + 점수 자세히 보기 */}
           <section
             className="hr-glass hr-score score-card"
             aria-label="느좋력 점수"
@@ -3172,7 +3155,8 @@ export function App() {
                 <p className="hr-score-u">느좋력</p>
               </div>
               <div className="hr-score-side">
-                <p className="verdict">{verdictOf(display)}</p>
+                <p className="verdict hr-verdict-big">{verdictOf(display)}</p>
+                {impressionSummary && <p className="hr-today-summary">오늘 상태: {impressionSummary}</p>}
                 <ScoreBar score={display.score ?? 0} />
                 <div className="hr-bar-meta">
                   <span>
@@ -3334,7 +3318,8 @@ export function App() {
 
           {display.score != null && (
             <ViralPanel score={display.score} measurementId={display.measurementId}
-              imgUrl={displayImg} selfEstimate={selfEstimate} guest={guestSession} />
+              imgUrl={displayImg} guest={guestSession}
+              forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
@@ -3512,7 +3497,7 @@ export function App() {
             </div>
           )}
 
-          {/* 5. 고치고 다시 체크 */}
+          {/* 5. 수정하고 다시 분석 */}
           <button
             className="hr-recheck"
             type="button"
@@ -3524,9 +3509,9 @@ export function App() {
             }
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3v4h-4" /></svg>
-            {cameraOpening ? "카메라 권한 확인 중…" : "고치고 다시 체크"}
+            {cameraOpening ? "카메라 권한 확인 중…" : "수정하고 다시 분석"}
           </button>
-          {/* 6. 평소와 비교 (고치고 다시 체크 아래, 최근 7일 실데이터) */}
+          {/* 6. 평소와 비교 (수정하고 다시 분석 아래, 최근 7일 실데이터) */}
           <section
             className="hr-glass hr-compare compare-card"
             aria-label="평소와 비교"
@@ -4191,7 +4176,6 @@ export function App() {
         )}
 
         <div>
-          <SelfEstimateInput value={selfEstimate} onChange={setSelfEstimate} />
           <div className="hr-check-row">
             {aiToggle}
             <button

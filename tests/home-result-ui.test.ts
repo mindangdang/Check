@@ -45,19 +45,24 @@ describe("홈 목업 구조", () => {
 });
 
 describe("결과 목업 구조", () => {
-  test("사진 → 오늘 사진 찍으면? → 점수 → TOP 3 → 다시 체크 → 평소와 비교 순서", () => {
+  test("점수 → 팩폭 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 수정하고 다시 분석 순서", () => {
     const result = app.slice(
       app.indexOf("const resultSection"),
       app.indexOf("const profileForm"),
     );
     const order = [
-      "hr-photo",
-      "오늘 사진 찍으면?",
       "hr-score-card",
-      "<AdvisorPanel",
-      "고치고 다시 체크",
+      "hr-verdict-big",
+      "점수 자세히 보기",
+      "<ViralPanel",
+      "수정하고 다시 분석",
       "hr-compare",
     ];
+    // 삭제 항목: 키워드/점수예측/스크롤 유도/밀어서 보기
+    expect(app).not.toContain("SelfEstimateInput");
+    expect(app).not.toContain("오늘 사진 찍으면?");
+    expect(app).not.toContain("남이 볼땐 어떨까");
+    expect(app).not.toContain("밀어서 보기");
     const idx = order.map((t) => result.indexOf(t));
     expect(idx.every((v) => v >= 0)).toBe(true);
     expect([...idx].sort((a, b) => a - b)).toEqual(idx);

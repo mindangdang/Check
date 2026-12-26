@@ -4611,7 +4611,7 @@ export const Actions = {
       "과거 사진과 현재 사진을 질문 하나로 비교한다. VLM 전송 동의 필수, 질문당 VLM 1회 호출, 같은 입력은 cache replay(재호출 없음), 동시 중복은 single-flight로 합친다.",
     request: z
       .object({
-        questionId: z.enum(["older", "head-size", "uglier"]),
+        questionId: z.enum(["older", "head-size", "uglier", "style-gap", "camera-unfair"]),
         pastPhotoId: z.string().min(8).max(80),
         currentPhotoId: z.string().min(8).max(80),
         vlmConsent: z.literal(true),
@@ -4678,7 +4678,7 @@ export const Actions = {
       const run = (async () => {
         const outputSchema = z
           .object({
-            questionId: z.enum(["older", "head-size", "uglier"]),
+            questionId: z.enum(["older", "head-size", "uglier", "style-gap", "camera-unfair"]),
             status: z
               .enum([
                 "comparable",
