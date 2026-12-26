@@ -46,7 +46,7 @@ function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   }, [imgUrl, distance, mirror]);
   return (
     <div>
-      <p><strong>남이 보는 내 얼굴</strong> (대면 거리 원근 보정 시뮬레이션 — 실물 복원이 아니에요)</p>
+      <p className="evidence">대면 거리 원근 보정 시뮬레이션이에요.</p>
       <div style={{ position: "relative" }}>
         <img src={imgUrl} alt="원본 셀카" style={{ width: "100%", display: "block" }} />
         <canvas ref={canvasRef} aria-label="원근 보정 시뮬레이션"
@@ -56,7 +56,25 @@ function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
       <label>가상 촬영 거리 {distance.toFixed(1)}m (가정) <input type="range" min={0.8} max={3} step={0.1} value={distance} onChange={(e) => setDistance(Number(e.target.value))} /></label>
       <label><input type="checkbox" checked={mirror} onChange={(e) => setMirror(e.target.checked)} /> 좌우 반전</label>
       <button type="button" className="link-btn" onClick={() => { setDistance(1.5); setMirror(false); setSplit(50); }}>보정 초기화</button>
-      <p>단일 사진으로 정확한 3D 복원은 불가능해요. 피부 미화·눈 확대·턱 축소 같은 미용 변형은 하지 않습니다.</p>
+      <details className="advice-details"><summary>자세히 보기</summary>
+        <p className="evidence">실물 복원이 아니에요. 미용 변형(피부 미화·눈 확대·턱 축소)은 하지 않아요.</p>
+      </details>
+    </div>
+  );
+}
+
+function NumCard({ num, title, sub, open, onToggle, children }: {
+  num: number; title: string; sub: string; open: boolean;
+  onToggle: () => void; children: React.ReactNode;
+}) {
+  return (
+    <div className="hr-num-card">
+      <button type="button" className="hr-num-head" aria-expanded={open} onClick={onToggle}>
+        <span className="hr-num">{num}</span>
+        <span className="hr-num-txt"><b>{title}</b><small>{sub}</small></span>
+        <span className="hr-num-chev" aria-hidden="true">⌄</span>
+      </button>
+      {open && <div className="hr-num-body">{children}</div>}
     </div>
   );
 }
@@ -94,43 +112,40 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
   return (
     <section aria-label="바이럴 콘텐츠" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {imgUrl && (
-        <div className="hr-glass" style={{ padding: 16 }}>
-          <h3>남이 보는 내 얼굴</h3>
+        <NumCard num={2} title="남이 보는 내 얼굴" sub="내가 보는 나랑 얼마나 다른지"
+          open={open === "perspective"} onToggle={() => toggle("perspective", "camera_analysis_opened")}>
           {forecastHeadline && <p>{forecastHeadline}</p>}
           <PerspectiveSim imgUrl={imgUrl} />
-        </div>
+        </NumCard>
       )}
-      {!analysis && !guest && imgUrl && (
-        <div className="hr-glass" style={{ padding: 16 }}>
-          <h3>숨은 느좋력</h3>
-          <p>숨은 느좋력을 찾아드려요. 봉인 해제하면 폼 미침, 진짜로.</p>
-          <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> 사진이 외부 AI로 전송되는 데 동의해요</label>
-          <button type="button" className="btn btn-primary" disabled={!consent || busy} onClick={() => void runAnalysis()}>
-            {busy ? "분석 중…" : "숨은 느좋력 찾기"}
-          </button>
-          {error && <p role="alert">{error}</p>}
-        </div>
-      )}
-      {analysis && (
-        <>
-          <div className="hr-glass" style={{ padding: 16 }}>
-            <button type="button" aria-expanded={open === "potential"} onClick={() => toggle("potential", "potential_unlock_opened")}>숨은 느좋력 찾기</button>
-            {open === "potential" && <div>
+      {!guest && imgUrl && (
+        <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
+          open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
+          {!analysis ? (
+            <>
+              <label><input type="checkbox" checked={consent} onChange={(e) => setConsent(e.target.checked)} /> 사진이 외부 AI로 전송되는 데 동의해요</label>
+              <button type="button" className="btn btn-primary" disabled={!consent || busy} onClick={() => void runAnalysis()}>
+                {busy ? "분석 중…" : "숨은 느좋력 찾기"}
+              </button>
+              {error && <p role="alert">{error}</p>}
+            </>
+          ) : (
+            <>
               <p>{pickPhrase("potential", measurementId ?? "").text}</p>
               {analysis.potentialUnlocks.map((u) => (
                 <div key={u.feature}><strong>봉인된 매력: {u.feature}</strong>
                   <p>{u.observation}</p><p>해금: {u.action} ({u.estimatedSeconds}초)</p><p>{u.expectedVisualEffect}</p></div>))}
-            </div>}
-          </div>
-        </>
+            </>
+          )}
+        </NumCard>
       )}
     </section>
   );
 }
 
 // 친구 대결은 결과 화면 맨 아래에 따로 렌더링한다 (App.tsx).
-export function ChallengeCard({ score, measurementId }: {
-  score: number; measurementId: string | null;
+export function ChallengeCard({ score, measurementId, onShare }: {
+  score: number; measurementId: string | null; onShare?: () => void;
 }) {
   const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -144,14 +159,23 @@ export function ChallengeCard({ score, measurementId }: {
     } catch { setError("대결 링크 생성에 실패했어요."); }
   }
   return (
-    <div className="hr-glass" style={{ padding: 16 }}>
-      <h3>친구 대결</h3>
-      <p>{pickPhrase("challenge", measurementId ?? "").text}</p>
-      {!challengeUrl
-        ? <button type="button" className="btn" onClick={() => void createChallenge()}>대결 링크 만들기 (점수만 공유)</button>
-        : <p><a href={challengeUrl}>{challengeUrl}</a>{" "}
-            <button type="button" className="link-btn" onClick={() => void navigator.clipboard?.writeText(challengeUrl)}>복사</button></p>}
+    <div className="hr-challenge">
+      <div className="hr-challenge-row">
+        <button type="button" className="hr-challenge-btn" onClick={() => void createChallenge()}>
+          친구한테 대결 걸기
+        </button>
+        <button type="button" className="hr-share-btn" onClick={onShare}>
+          결과 공유하기
+        </button>
+      </div>
+      {challengeUrl && (
+        <p className="evidence"><a href={challengeUrl}>{challengeUrl}</a>{" "}
+          <button type="button" className="link-btn" onClick={() => void navigator.clipboard?.writeText(challengeUrl)}>복사</button>
+          {" · 점수만 공유돼요."}</p>
+      )}
       {error && <p role="alert">{error}</p>}
+      <p className="hr-challenge-foot">{pickPhrase("challenge", measurementId ?? "").text}</p>
+      <p className="hr-challenge-foot">반박 시 직접 측정 바람.</p>
     </div>
   );
 }

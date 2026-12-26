@@ -337,13 +337,17 @@ export function AdvisorPanel({
               </article>
             ))}
           </div>
-          {advice.limitations.length > 0 && (
-            <ul className="advice-limitations">
-              {advice.limitations.map((l) => (
-                <li key={l}>{l}</li>
-              ))}
-            </ul>
-          )}
+        </details>
+      )}
+
+      {advice.limitations.length > 0 && (
+        <details className="advice-details">
+          <summary>분석 한계 보기</summary>
+          <ul className="advice-limitations">
+            {advice.limitations.map((l) => (
+              <li key={l}>{l}</li>
+            ))}
+          </ul>
         </details>
       )}
 

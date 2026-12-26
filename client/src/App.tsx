@@ -592,17 +592,6 @@ export function App() {
       .__OEMO_CONFIG__?.visionEngine === "vlm-lite"
       ? "vlm-lite"
       : "legacy";
-  // 채점 엔진 (NEUJOH_ENGINE, config.js 노출). 기본 legacy이며,
-  // learned/prototype이어도 활성 모델 점수가 없으면 legacy 점수를 그대로
-  // 쓴다 (가짜 점수 금지 — scoreLearned가 fallback=true로 알려준다).
-  const neujohEngine =
-    (globalThis as { __OEMO_CONFIG__?: { neujohEngine?: string } })
-      .__OEMO_CONFIG__?.neujohEngine === "learned"
-      ? "learned"
-      : (globalThis as { __OEMO_CONFIG__?: { neujohEngine?: string } })
-            .__OEMO_CONFIG__?.neujohEngine === "prototype"
-        ? "prototype"
-        : "legacy";
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -3193,32 +3182,9 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-          {/* L2 오늘의 인상 */}
-          {impressionSummary && (
-            <div className="impression">
-              <h3>오늘의 인상</h3>
-              <p>{impressionSummary}</p>
-              {(display.highlights.length > 0 ||
-                display.improvementPoints.length > 0) && (
-                <ul className="notes">
-                  {display.highlights.slice(0, 2).map((m) => (
-                    <li key={m} className="good">
-                      {m}
-                    </li>
-                  ))}
-                  {display.improvementPoints.slice(0, 2).map((m) => (
-                    <li key={m} className="bad">
-                      {m}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
           {/* L4 상세 접기 */}
-          <details className="fold result-details">
-            <summary>점수 자세히 보기</summary>
+          <details className="hr-num-card result-details">
+            <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
             {display.categoryScores && (
               <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
                 {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
@@ -3287,7 +3253,7 @@ export function App() {
                       name={label}
                       pctText={`${Math.round(v)}점`}
                       widthPct={v}
-                      evidence="지금 사진에서 보이는 표현 기준이에요. 의학적 진단이 아니에요."
+                      evidence="사진 속 표현 기준이에요."
                       tone={i % 3}
                     />
                   );
@@ -3304,13 +3270,7 @@ export function App() {
               {display.qualityOk === false
                 ? " · 촬영 조건 때문에 개인 기준선에는 반영되지 않아요"
                 : ""}
-            </p>
-            <p className="exp-note">
-              아직 다듬는 중인 실험 지표라 객관적인 외모 등급이나 타인의
-              호감을 보장하는 점수가 아니에요.
-              {neujohEngine !== "legacy"
-                ? ` 실험 엔진(${neujohEngine})이 설정돼 있지만, 활성 모델 점수가 없으면 기본 분석 점수를 그대로 써요.`
-                : ""}
+              {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
           </details>
 
@@ -3675,7 +3635,7 @@ export function App() {
           </button>
           {/* 7. 친구 대결 (결과 화면 맨 아래) */}
           {display.score != null && !guestSession && (
-            <ChallengeCard score={display.score} measurementId={display.measurementId} />
+            <ChallengeCard score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
         </>
       )}

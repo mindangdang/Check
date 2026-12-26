@@ -2793,3 +2793,24 @@ body{
 
 .hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
 .hr-today-summary{margin:6px 0 0;font-size:14px;color:var(--hr-ink-2);line-height:1.55}
+
+/* 팩폭 중심문장: .hr-score .verdict(17px)보다 우선 */
+.hr-score .verdict.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
+/* 최초 목업 번호 카드 (점수 상세보기/남이 보는 내 얼굴/숨은 느좋력) */
+.hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
+.hr-score .hr-num-card{margin-top:14px;background:var(--hr-btn-bg);box-shadow:none}
+.hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
+.hr-num-head::-webkit-details-marker{display:none}
+.hr-num{flex:none;width:40px;height:40px;border-radius:50%;background:var(--hr-gray);color:var(--hr-ink-2);display:grid;place-items:center;font-size:16px;font-weight:800}
+.hr-num-txt{flex:1;min-width:0;display:block}
+.hr-num-txt b{display:block;font-size:19px;font-weight:800;letter-spacing:-.025em;line-height:1.3}
+.hr-num-txt small{display:block;margin-top:3px;font-size:14px;color:var(--hr-ink-2);font-weight:500;line-height:1.45}
+.hr-num-chev{flex:none;color:var(--hr-ink-3);font-size:20px;line-height:1}
+.hr-num-body{padding:2px 0 16px;display:flex;flex-direction:column;gap:10px}
+.hr-num-card[open ] .hr-num-chev{transform:rotate(180deg)}
+/* 친구 대결 + 공유 (목업) */
+.hr-challenge{display:flex;flex-direction:column;gap:10px}
+.hr-challenge-row{display:flex;gap:10px}
+.hr-challenge-btn{flex:1.25;min-height:64px;border:0;border-radius:22px;background:var(--hr-ink);color:var(--hr-paper);font-size:17px;font-weight:800;letter-spacing:-.02em;cursor:pointer;box-shadow:0 14px 28px -14px rgba(0,0,0,.45)}
+.hr-share-btn{flex:1;min-height:64px;border-radius:22px;background:var(--hr-btn-bg);border:1px solid var(--hr-line);color:var(--hr-ink);font-size:16px;font-weight:800;letter-spacing:-.02em;cursor:pointer}
+.hr-challenge-foot{margin:2px 0 0;text-align:center;font-size:14.5px;font-weight:700;color:var(--hr-ink-2)}

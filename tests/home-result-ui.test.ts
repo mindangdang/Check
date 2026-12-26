@@ -53,7 +53,7 @@ describe("결과 목업 구조", () => {
     const order = [
       "hr-score-card",
       "hr-verdict-big",
-      "점수 자세히 보기",
+      "점수 상세보기",
       "<ViralPanel",
       "수정하고 다시 분석",
       "hr-compare",
@@ -63,6 +63,10 @@ describe("결과 목업 구조", () => {
     expect(app).not.toContain("오늘 사진 찍으면?");
     expect(app).not.toContain("남이 볼땐 어떨까");
     expect(app).not.toContain("밀어서 보기");
+    // 오늘의 인상/오늘 상태 중복 제거, 회색 notes 박스 삭제
+    expect(app).not.toContain("오늘의 인상");
+    expect(app).toContain("오늘 상태:");
+    expect(app).toContain("실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요.");
     const idx = order.map((t) => result.indexOf(t));
     expect(idx.every((v) => v >= 0)).toBe(true);
     expect([...idx].sort((a, b) => a - b)).toEqual(idx);
