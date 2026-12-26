@@ -855,6 +855,8 @@ export function createInference(
   usageStore?: UsageStore | null,
 ) {
   return {
+    // cache key·기록에 실제 provider/model을 반영하기 위한 식별자.
+    modelIdentity: `${config.provider ?? inferVisionProvider(config.baseUrl)}:${config.model}`,
     async complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T> {
       if (!config.apiKey) {
         throw new AnalysisError(

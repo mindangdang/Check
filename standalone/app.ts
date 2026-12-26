@@ -450,7 +450,26 @@ export function createApp(deps: AppDeps): App {
   let inferenceService: InferenceService | null = null;
   try {
     const cfg = inferenceConfigFromEnv(env);
-    if (cfg.enabled) inferenceService = createInferenceService(cfg);
+    if (cfg.enabled) {
+      // startup gate: 기존 active artifact가 활성화 기준을 못 맞추면
+      // 서비스를 만들지 않는다 (worker gate와 이중 방어, legacy 유지).
+      let startupBlocked = false;
+      if (cfg.artifactPath && existsSync(cfg.artifactPath)) {
+        const raw = readFileSync(cfg.artifactPath, "utf8");
+        let parsed: unknown = null;
+        try { parsed = JSON.parse(raw); } catch { /* 아래 검증에서 거부 */ }
+        const allowUnvalidated =
+          env.INFERENCE_ALLOW_UNVALIDATED_ARTIFACT === "1" &&
+          env.VERCEL_ENV !== "production" &&
+          env.NODE_ENV !== "production";
+        const validation = validateArtifactForActivation(parsed, allowUnvalidated, raw);
+        if (!validation.ok) {
+          startupBlocked = true;
+          logEvent({ event: "inference_startup_gate_blocked", code: validation.code });
+        }
+      }
+      if (!startupBlocked) inferenceService = createInferenceService(cfg);
+    }
   } catch (e) {
     logEvent({ event: "inference_config_invalid", code: e instanceof Error ? e.message.split(":")[0] : "unknown" });
   }

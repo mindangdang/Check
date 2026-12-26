@@ -137,7 +137,8 @@ def _finite_matrix(value, rows: int, cols: int, what: str) -> list[list[float]]:
     return [_finite_vec(row, cols, what) for row in value]
 
 
-def normalize_artifact(raw: dict, embedding_dim: int, contract: dict | None = None) -> dict:
+def normalize_artifact(raw: dict, embedding_dim: int, contract: dict | None = None,
+                       allow_unvalidated: bool = False) -> dict:
     """Validate + normalize either artifact format. Raises WorkerError
     with code model_unavailable on any incompleteness (fail-closed)."""
     if not isinstance(raw, dict):
@@ -220,9 +221,13 @@ def normalize_artifact(raw: dict, embedding_dim: int, contract: dict | None = No
             f"artifact embeddingDim {declared_dim} != encoder dim {embedding_dim}")
 
     status = manifest.get("status")
-    if status in ("IMPLEMENTATION_COMPLETE", "TRAINING_DATA_REQUIRED"):
-        raise WorkerError("model_unavailable",
-                          f"artifact status {status} is not trained/validated")
+    # status gate: 품질 검증 전 artifact는 명시적 연구용 override 없이는
+    # 채점하지 않는다 (미선언·MODEL_TRAINED 포함 fail-closed).
+    if not allow_unvalidated and status not in (
+            "QUALITY_VALIDATED", "READY_FOR_ACTIVATION", "ACTIVE"):
+        raise WorkerError(
+            "model_unavailable",
+            f"artifact status {status!r} is not quality-validated")
     if status is None:
         warnings.append("artifact_status_undeclared")
 
@@ -691,7 +696,8 @@ class Worker:
                             "model_unavailable",
                             "artifact checksum differs from pinned snapshot")
                     raw = json.loads(artifact_path.read_text())
-                    self.artifact = normalize_artifact(raw, self.embedding_dim, self.contract)
+                    self.artifact = normalize_artifact(raw, self.embedding_dim, self.contract,
+                                               allow_unvalidated=self.args.allow_unvalidated_artifact)
                     self.warnings.extend(self.artifact["warnings"])
                     restriction = self.artifact.get("deploymentRestriction") \
                         or self.deployment_restriction
@@ -904,6 +910,8 @@ def main() -> int:
     parser.add_argument("--expected-artifact-sha256", default=None)
     parser.add_argument("--allow-research-only", action="store_true",
                         help="internal research/smoke only; never in production")
+    parser.add_argument("--allow-unvalidated-artifact", action="store_true",
+                        help="research/smoke only; never in production")
     parser.add_argument("--max-image-bytes", type=int, default=1_500_000)
     parser.add_argument("--max-pixels", type=int, default=16_777_216)
     parser.add_argument("--max-dimension", type=int, default=4096)

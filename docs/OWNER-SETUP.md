@@ -265,3 +265,6 @@ curl -s https://<도메인>/config.js # 로그인 공개 설정 (secret 없음)
 - [ ] Vision 키는 제공자 설정(Vercel/Railway env)에만 설정 — 채팅 금지.
       키가 없으면 장기기록 비교와 AI 맞춤은 비활성으로 표시된다
 - [ ] 실기기에서 채점 동의 토글·학습형 카드·장기기록 등록/비교 확인
+- [ ] `.github/workflows/ci.yml`은 GitHub App 권한상 자동 push가 안 되므로,
+      로컬 ci.yml(py_compile·build:vercel·docker job, 최소 권한, timeout)이
+      원격과 다르면 GitHub 웹 UI에서 수동으로 맞춰준다

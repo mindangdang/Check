@@ -175,6 +175,8 @@ export interface InferenceConfig {
   expectedModelSha256?: string | null;
   /** Internal research/smoke only. Refused in production by the env factory. */
   allowResearchOnly?: boolean;
+  /** Research/smoke only. Refused in production by the env factory. */
+  allowUnvalidatedArtifact?: boolean;
   /**
    * 클라이언트 파생 localFeatures를 worker에 전달할지 여부. 기본 false:
    * production에서는 클라이언트 값을 신뢰하지 않고 조용히 strip한다.
@@ -221,6 +223,7 @@ interface ResolvedConfig {
   artifactPath: string | null;
   expectedModelSha256: string | null;
   allowResearchOnly: boolean;
+  allowUnvalidatedArtifact: boolean;
   allowLocalFeatures: boolean;
   requiredConsentVersion: string | null;
   maxConcurrency: number;
@@ -270,6 +273,7 @@ function resolveConfig(config: InferenceConfig): ResolvedConfig {
     artifactPath: config.artifactPath ?? null,
     expectedModelSha256: config.expectedModelSha256 ?? null,
     allowResearchOnly: config.allowResearchOnly ?? false,
+    allowUnvalidatedArtifact: config.allowUnvalidatedArtifact ?? false,
     allowLocalFeatures: config.allowLocalFeatures ?? false,
     requiredConsentVersion: config.requiredConsentVersion ?? null,
     maxConcurrency: boundedInt(config.maxConcurrency, 1, 1, 4, "maxConcurrency"),
@@ -303,6 +307,10 @@ export function inferenceConfigFromEnv(
 ): InferenceConfig {
   const isProduction = env.VERCEL_ENV === "production" || env.NODE_ENV === "production";
   const allowResearchOnly = env.INFERENCE_ALLOW_RESEARCH_ONLY === "1";
+  // production에서는 override를 무효화한다 (서비스 자체는 유지하고
+  // worker/startup gate가 미검증 artifact를 차단한다).
+  const allowUnvalidatedArtifact =
+    env.INFERENCE_ALLOW_UNVALIDATED_ARTIFACT === "1" && !isProduction;
   if (allowResearchOnly && isProduction) {
     throw new InferenceError(
       "invalid_config",
@@ -337,6 +345,7 @@ export function inferenceConfigFromEnv(
       join(dataDir, "model-artifact", "active.json"),
     expectedModelSha256: env.INFERENCE_MODEL_SHA256 ?? null,
     allowResearchOnly,
+    allowUnvalidatedArtifact,
     // localFeatures는 명시 opt-in 없이는 strip된다 (production 포함).
     allowLocalFeatures: env.INFERENCE_ALLOW_LOCAL_FEATURES === "1",
     requiredConsentVersion:
@@ -748,6 +757,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     if (cfg.expectedModelSha256) args.push("--expected-model-sha256", cfg.expectedModelSha256);
     if (snapshot.sha256) args.push("--expected-artifact-sha256", snapshot.sha256);
     if (cfg.allowResearchOnly) args.push("--allow-research-only");
+    if (cfg.allowUnvalidatedArtifact) args.push("--allow-unvalidated-artifact");
     return args;
   }
 

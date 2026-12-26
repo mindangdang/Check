@@ -2394,23 +2394,10 @@ export function App() {
   }, [checks]);
 
   /* ---------- 결과 카드 공유/저장/복사 ---------- */
-  const summaryLine = (r: DisplayResult): string => {
-    if (r.categoryScores) {
-      const parts = (Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[])
-        .filter((k) => isNum(r.categoryScores?.[k]))
-        .map(
-          (k) =>
-            `${NEUJOH_CATEGORY_LABELS[k]} ${Math.round(r.categoryScores?.[k] ?? 0)}점`,
-        );
-      if (parts.length) {
-        return (
-          parts.join(" · ") +
-          (r.scoreKind === "basic" ? " · 기본 분석" : "")
-        );
-      }
-    }
-    return "이전 방식으로 계산된 기록";
-  };
+  // 카테고리 점수는 결과 화면 "점수 자세히 보기"에서만 노출한다.
+  // 공유 카드·요약 문구에는 대표 점수 외 카테고리 점수를 중복 노출하지 않는다.
+  const summaryLine = (r: DisplayResult): string =>
+    r.scoreKind === "basic" ? "기본 분석" : "느좋력 체크";
 
   // 공유 카드는 shareCard.ts(9:16/1:1 spec)가 만든다. 얼굴 사진은
   // 토글을 켰을 때만 포함되고, 사진 원본은 기기 안에서만 그려진다.

@@ -2182,6 +2182,11 @@ export const Actions = {
         db.delete(schema.experimentMeasurements),
         db.delete(schema.experimentPairs),
         db.delete(schema.experimentConfigs),
+        // canonical inference 결과와 장기기록 사진·비교 파생 데이터도
+        // 전체 삭제 범위에 포함한다 (계정 삭제 시에도 동일 경로 사용).
+        db.delete(schema.canonicalInferenceResults),
+        db.delete(schema.longtermComparisons),
+        db.delete(schema.longtermPhotos),
         bumpRevisionStatement(ctx, null),
       ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
       ctx.invalidateQueries();
@@ -2238,6 +2243,18 @@ export const Actions = {
           .select()
           .from(schema.preferencePairs)
           .orderBy(asc(schema.preferencePairs.id));
+        const canonicalRows = await db
+          .select()
+          .from(schema.canonicalInferenceResults)
+          .orderBy(asc(schema.canonicalInferenceResults.createdAt));
+        const longtermPhotoRows = await db
+          .select()
+          .from(schema.longtermPhotos)
+          .orderBy(asc(schema.longtermPhotos.createdAt));
+        const longtermComparisonRows = await db
+          .select()
+          .from(schema.longtermComparisons)
+          .orderBy(asc(schema.longtermComparisons.createdAt));
         return {
           format: args.format,
           count: all.length,
@@ -2245,6 +2262,36 @@ export const Actions = {
             {
               exportedAt: new Date().toISOString(),
               checks: all,
+              canonicalInferenceResults: canonicalRows.map((r) => ({
+                measurementId: r.measurementId,
+                status: r.status,
+                score: r.score,
+                result: parseJsonField(r.result, null).value,
+                modelSha256: r.modelSha256,
+                artifactSha256: r.artifactSha256,
+                createdAt: r.createdAt,
+              })),
+              // 사진 원본 base64는 export에 포함하지 않고 메타데이터만.
+              longtermPhotos: longtermPhotoRows.map((r) => ({
+                id: r.id,
+                kind: r.kind,
+                datePrecision: r.datePrecision,
+                dateKey: r.dateKey,
+                sha256: r.sha256,
+                width: r.width,
+                height: r.height,
+                revision: r.revision,
+                createdAt: r.createdAt,
+              })),
+              longtermComparisons: longtermComparisonRows.map((r) => ({
+                id: r.id,
+                questionId: r.questionId,
+                pastPhotoId: r.pastPhotoId,
+                currentPhotoId: r.currentPhotoId,
+                modelVersion: r.modelVersion,
+                result: parseJsonField(r.result, null).value,
+                createdAt: r.createdAt,
+              })),
               preferencePairs: prefRows.map((r) => ({
                 id: r.id,
                 choice: r.choice,
@@ -4218,44 +4265,13 @@ export const Actions = {
       engine: z.enum(["legacy", "prototype", "learned"]),
       fallback: z.boolean(),
     }),
-    async handler(ctx, args) {
+    async handler(ctx, _args) {
       requireOwner(ctx);
+      // 클라이언트가 보낸 embedding은 신뢰할 수 없으므로 채점에 쓰지
+      // 않는다. 학습형 대표 점수는 서버 canonical inference 경로
+      // (/api/inference/analyze)에서만 산출한다.
       const engine = ctx.neujohEngine ?? "legacy";
-      if (engine === "legacy") {
-        return { score: null, modelVersion: null, engine, fallback: true };
-      }
-      const db = ctx.db<typeof schema>();
-      const artifact = await activeLearnedArtifact(db);
-      // prototype 모드는 prototype artifact만, learned 모드는 head(linear/mlp)
-      // artifact만 쓴다. 활성 모델이 없거나 종류가 다르면 legacy fallback.
-      const arch = artifact?.manifest.headArchitecture;
-      const archMatches =
-        engine === "prototype" ? arch === "prototype" : arch === "linear" || arch === "mlp";
-      if (!artifact || !archMatches) {
-        return { score: null, modelVersion: null, engine, fallback: true };
-      }
-      const features: Record<string, MeasuredFeatureLike> = {};
-      for (const k of LEARNED_LOCAL_FEATURE_KEYS) {
-        const v = args.localFeatures?.[k];
-        features[k] = {
-          value: typeof v === "number" ? v : null,
-          reliability: 1,
-          valid: typeof v === "number",
-          reasons: [],
-        };
-      }
-      const scored = scoreWithArtifact(
-        artifact,
-        args.embedding,
-        features as never,
-        args.gender,
-      );
-      return {
-        score: scored?.score ?? null,
-        modelVersion: scored?.modelVersion ?? null,
-        engine,
-        fallback: scored == null,
-      };
+      return { score: null, modelVersion: null, engine, fallback: true };
     },
   }),
   /* ---------- 장기기록: 과거/현재 사진 + 질문별 VLM 비교 ----------
@@ -4535,6 +4551,9 @@ export const Actions = {
         precision: current!.datePrecision,
         dateKey: current!.dateKey,
       };
+      const visionModelIdentity =
+        (ctx.inference as { modelIdentity?: string }).modelIdentity ??
+        VISION_MODEL_VERSION;
       const cacheKey = await payloadHashOf(
         longTermCacheKeyMaterial({
           questionId: args.questionId,
@@ -4542,7 +4561,7 @@ export const Actions = {
           currentSha256: current!.sha256,
           pastDate,
           currentDate,
-          modelVersion: VISION_MODEL_VERSION,
+          modelVersion: visionModelIdentity,
         }),
       );
       const [hit] = await db
@@ -4673,7 +4692,7 @@ export const Actions = {
             pastSha256: past!.sha256,
             currentSha256: current!.sha256,
             promptVersion: LONGTERM_PROMPT_VERSION,
-            modelVersion: VISION_MODEL_VERSION,
+            modelVersion: visionModelIdentity,
             result: JSON.stringify(validated.result),
             createdAt: Date.now(),
           })
@@ -4792,23 +4811,23 @@ export const Actions = {
       } catch {
         fail("INVALID_INPUT", "artifact JSON 파싱에 실패했어요.");
       }
-      const rec = (raw ?? {}) as Record<string, unknown>;
-      const manifest = (rec.manifest ?? {}) as Record<string, unknown>;
-      const modelVersion =
-        typeof manifest.modelVersion === "string"
-          ? manifest.modelVersion
-          : typeof rec.modelVersion === "string"
-            ? rec.modelVersion
-            : null;
-      if (!modelVersion || !rec.head || !rec.calibration)
-        fail("INVALID_INPUT", "canonical artifact에 modelVersion/head/calibration이 필요해요.");
-      const status =
-        typeof manifest.status === "string" ? manifest.status : "MODEL_TRAINED";
+      // registry import gate: strict canonical schema + checksum 검증을
+      // 통과한 artifact만 저장한다. status 미선언을 MODEL_TRAINED로
+      // 승격하지 않는다.
+      const parsed = parseModelArtifact(raw);
+      if (!parsed)
+        fail(
+          "INVALID_INPUT",
+          "canonical artifact strict 검증(schema/checksum/status)에 실패했어요.",
+        );
+      const manifest = parsed!.manifest as unknown as Record<string, unknown>;
+      const modelVersion = parsed!.manifest.modelVersion;
+      const status = parsed!.manifest.status;
       const db = ctx.db<typeof schema>();
       await db
         .insert(schema.learnedModels)
         .values({
-          modelVersion: modelVersion!,
+          modelVersion,
           artifact: args.artifactJson,
           status,
           active: 0,
@@ -4820,7 +4839,7 @@ export const Actions = {
         });
       ctx.invalidateQueries();
       return {
-        modelVersion: modelVersion!,
+        modelVersion,
         status,
         encoderId:
           typeof manifest.encoderId === "string" ? manifest.encoderId : null,
