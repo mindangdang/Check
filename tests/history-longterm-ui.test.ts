@@ -101,7 +101,7 @@ describe("기록 탭 사진 제거 / 중립 그레이", () => {
   });
   test("목업 규격: 글래스 카드·질문·step·CTA·스위치·탭바", () => {
     for (const spec of [
-      "blur(16px) saturate(1.5)",
+      "--glass:#ffffff",
       "border-radius:26px",
       "min-height:54px;padding:13px 15px",
       "min-height:62px;padding:12px 15px",
