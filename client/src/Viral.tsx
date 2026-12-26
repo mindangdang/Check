@@ -175,7 +175,6 @@ export function ChallengeCard({ score, measurementId, onShare }: {
       )}
       {error && <p role="alert">{error}</p>}
       <p className="hr-challenge-foot">{pickPhrase("challenge", measurementId ?? "").text}</p>
-      <p className="hr-challenge-foot">반박 시 직접 측정 바람.</p>
     </div>
   );
 }

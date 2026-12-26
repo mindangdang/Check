@@ -231,6 +231,7 @@ export function AdvisorPanel({
   /** 서버에 AI 맞춤 분석이 설정됐는지. false면 동의/재시도를 노출하지 않는다. */
   visionConfigured?: boolean;
 }) {
+  const [open, setOpen] = useState(false);
   const advice = vision.advice ?? localAdvice;
   const recommendations = ((advice.recommendations ??
     []) as PersonalizedRecommendation[]).map((r) => ({
@@ -255,15 +256,19 @@ export function AdvisorPanel({
 
   return (
     <section
-      className="advisor hr-glass hr-top3-card"
+      className="advisor hr-num-card hr-top3-card"
       aria-label="바로 바꿔볼 부분 TOP 3"
     >
-      <div className="hr-sec-head">
-        <h3 className="hr-sec-title">지금 고칠 것 TOP 3</h3>
-        <span className="hr-sec-note">
-          {vision.advice ? "AI 맞춤" : "기본 분석"}
+      <button type="button" className="hr-num-head" aria-expanded={open}
+        onClick={() => setOpen(!open)}>
+        <span className="hr-num">4</span>
+        <span className="hr-num-txt">
+          <b>지금 고칠 것 TOP 3</b>
+          <small>{vision.advice ? "AI 맞춤" : "기본 분석"} · 바로 바꿔볼 부분</small>
         </span>
-      </div>
+        <span className="hr-num-chev" aria-hidden="true">⌄</span>
+      </button>
+      {open && (<div className="hr-num-body">
       {vision.advice && (
         <p className="advice-context">
           AI 맞춤은 아래 추천에만 반영돼요. 대표 점수는 기본 분석 그대로예요.
@@ -434,7 +439,7 @@ export function AdvisorPanel({
           </button>
         </div>
       )}
-
+      </div>)}
     </section>
   );
 }
