@@ -220,9 +220,9 @@ export function AdvisorPanel({
   onFeedback,
   visionConfigured = true,
   imgUrl = null,
-  score = null,
   onRecapture,
   recaptureBusy = false,
+  measurementId = null,
 }: {
   localAdvice: AppearanceAdvice;
   vision: VisionState;
@@ -239,6 +239,7 @@ export function AdvisorPanel({
   imgUrl?: string | null;
   score?: number | null;
   onRecapture?: () => void;
+  measurementId?: string | null;
   recaptureBusy?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -254,7 +255,7 @@ export function AdvisorPanel({
       const buf = new Uint8Array(await blob.arrayBuffer());
       let bin = ""; for (let i = 0; i < buf.length; i += 8192) bin += String.fromCharCode(...buf.subarray(i, i + 8192));
       const res = await api.analyzeContent({ consent: true,
-        image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" }, desiredStyleId: null });
+        image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" }, desiredStyleId: null, measurementId: measurementId ?? null });
       setAiAnalysis(res.analysis);
     } catch { setAiError("AI 분석에 실패했어요. 기본 추천은 그대로예요."); }
     finally { setAiBusy(false); }
@@ -276,12 +277,7 @@ export function AdvisorPanel({
     later: PersonalizedRecommendation[];
   };
   // TOP 3: 지금 바로 할 것 우선, 부족하면 나머지로 채운다.
-  const FALLBACK_FIXES = [
-    { title: "조명을 얼굴 정면으로", category: "grooming", targetRegion: "조명", reason: "그림자가 줄면 인상이 또렷해져요.", instructions: ["창가나 밝은 조명 쪽으로 몸을 돌려요", "빛이 얼굴 정면에서 오게 맞춰요"], estimatedTimeSeconds: 30, priority: -1 },
-    { title: "카메라를 눈높이보다 살짝 위로", category: "grooming", targetRegion: "각도", reason: "원근 왜곡이 줄고 얼굴 비율이 차분해져요.", instructions: ["팔을 뻗어 거리를 확보해요", "폰을 눈높이보다 살짝 위로 들어요"], estimatedTimeSeconds: 20, priority: -2 },
-    { title: "헤어 앞머리·잔머리 정리", category: "hair", targetRegion: "헤어", reason: "눈썹과 이마 라인이 보이면 인상이 가벼워져요.", instructions: ["앞머리 중앙을 살짝 갈라요", "잔머리를 눌러 정리해요"], estimatedTimeSeconds: 60, priority: -3 },
-  ] as unknown as PersonalizedRecommendation[];
-  const top3 = [...now, ...later, ...FALLBACK_FIXES].slice(0, 3);
+  const top3 = [...now, ...later].slice(0, 3); // 근거 있는 추천만, 개수 채우기 금지
   const rest = [...now, ...later].slice(3);
   const visionRunning =
     vision.phase === "VISION_PENDING" || vision.phase === "VISION_RUNNING";
@@ -340,6 +336,7 @@ export function AdvisorPanel({
       )}
       {aiAnalysis ? (
         <div className="advice-list hr-top3">
+          {aiAnalysis.topFixes.length===0 && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
           {aiAnalysis.topFixes.map((f, i) => (
             <article key={f.title} className="advice-rec hr-top3-item">
               <span className="hr-top3-rank">{i + 1}</span>
@@ -348,13 +345,10 @@ export function AdvisorPanel({
                 <p className="advice-reason hr-top3-t2">{f.observation}</p>
                 <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
                 <p className="advice-effect">{f.expectedVisualEffect}</p>
-                <p className="advice-evidence-line">예상 +{f.expectedScoreGain.min}~{f.expectedScoreGain.max}점 · {timeLabel(f.estimatedSeconds)}</p>
+                <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>
               </div>
             </article>
           ))}
-          <p className="advice-context">
-            셋 다 고치고 다시 찍으면 {score != null ? `${score}점 → 약 ${Math.min(100, score + aiAnalysis.totalExpectedScoreGain.min)}~${Math.min(100, score + aiAnalysis.totalExpectedScoreGain.max)}점` : `+${aiAnalysis.totalExpectedScoreGain.min}~${aiAnalysis.totalExpectedScoreGain.max}점`} 예상이에요. 촬영 조건에 따라 달라지는 예상 범위라 보장은 아니에요.
-          </p>
         </div>
       ) : top3.length > 0 ? (
         <div className="advice-list hr-top3">

@@ -89,6 +89,7 @@ import {
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
+import { aggregateVNext, CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY } from "../../server/src/shared/scoringVNext";
 import {
   GUEST_USAGE_STORAGE_KEY,
   evaluateGuestAccess,
@@ -3262,6 +3263,32 @@ export function App() {
                 })}
               </div>
             )}
+            {(() => {
+              const cs = display.categoryScores; const ss = display.skinSubScores;
+              const inp = (v: number | null | undefined) => v != null ? { score: v, reliability: 0.8 } : { score: null };
+              const vn = aggregateVNext({
+                facial_balance: inp(cs?.harmony), contour_harmony: inp(cs?.harmony),
+                skin_tone_presentation: inp(ss?.uniformity), skin_texture_presentation: inp(ss?.texture),
+                skin_finish: inp(ss?.shine),
+              }, { mode: "shadow" });
+              return (
+                <div aria-label="Scoring VNext shadow 상세" style={{ marginTop: 10 }}>
+                  <p className="evidence">Scoring VNext (shadow, 대표 점수 아님) · coverage {Math.round(vn.coverage * 100)}%{vn.partial ? " · partial" : ""}</p>
+                  {(Object.keys(CATEGORY_WEIGHTS) as (keyof typeof CATEGORY_WEIGHTS)[]).map((cat) => (
+                    <div key={cat} style={{ borderTop: "1px solid var(--line, #ddd)", paddingTop: 8, marginTop: 8 }}>
+                      <b>{CATEGORY_LABELS[cat]} — {Math.round(CATEGORY_WEIGHTS[cat] * 100)}%</b>
+                      <span> {vn.categories[cat]?.score != null ? `${Math.round(vn.categories[cat]!.score!)}점` : "평가 어려움"}</span>
+                      {METRIC_REGISTRY.filter((m) => m.categoryId === cat).map((m) => {
+                        const e = vn.evaluations.find((x) => x.metricId === m.metricId);
+                        return <div key={m.metricId} className="evidence">{m.label}: {e?.score != null ? `${Math.round(e.score)}점` : m.status === "unavailable" ? "평가 어려움" : "실험 중"}</div>;
+                      })}
+                    </div>
+                  ))}
+                  {vn.strengths.length > 0 && <p className="evidence">기여 큰 영역: {vn.strengths.join(", ")}</p>}
+                  {vn.improvements.length > 0 && <p className="evidence">개선 여지: {vn.improvements.join(", ")}</p>}
+                </div>
+              );
+            })()}
             <p className="evidence" style={{ marginTop: 8 }}>
               {statusLabel(display)}
               {!viewingRecord && session?.saved
@@ -3297,6 +3324,7 @@ export function App() {
               score={display.score}
               recaptureBusy={busy || cameraOpening}
               onRecapture={() => requireGender(() => recaptureAfterFix())}
+              measurementId={display.measurementId}
             />
           )}
           {!viewingRecord && inference?.applied ? (

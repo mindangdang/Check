@@ -131,9 +131,11 @@ import {
   type LongTermQuestionId,
 } from "./shared/longTerm";
 import {
-  buildContentPrompt, challengeComparable, contentAnalysisSchema,
+  adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis,
+  type AdviceMetricContext,
 } from "./shared/viral";
+import { aggregateVNext, VNEXT_VERSION, VNEXT_CALIBRATION_VERSION } from "./shared/scoringVNext";
 import { CONSENT_VERSIONS } from "./shared/encoderContract";
 
 
@@ -1957,6 +1959,20 @@ export const Actions = {
             baselineDays: result.baselineDays,
           },
         },
+        // Scoring VNext shadow evaluation: 대표 점수를 바꾸지 않는다.
+        // 검증 가능한 CV metric만 입력, semantic metric은 embedding
+        // 평가가 연결되기 전까지 unavailable/experimental로 남는다.
+        vnextShadow: (() => {
+          const fd = result.featureDetails as Record<string, { score?: number; reliability?: number }>;
+          const inp = (k: string) => fd[k]?.score != null ? { score: fd[k]!.score!, reliability: fd[k]!.reliability ?? 0 } : { score: null };
+          return aggregateVNext({
+            facial_balance: inp("facialBalance"), contour_harmony: inp("contour"),
+            feature_definition: inp("eyeVitality"),
+            skin_tone_presentation: inp("skinUniformity"),
+            skin_texture_presentation: inp("skinTexture"),
+            skin_finish: inp("glossOptimal"),
+          }, { mode: "shadow" });
+        })(),
         alpha: result.alpha,
         categoryCoverage: result.categoryCoverage,
         baselineSnapshot: result.baseline
@@ -4950,7 +4966,7 @@ export const Actions = {
       consent: z.literal(true),
       image: z.object({ dataBase64: z.string().min(100).max(2_000_000), mimeType: z.string() }).strict(),
       desiredStyleId: z.string().max(40).nullable().optional(),
-      metricContext: z.string().max(2000).nullable().optional(),
+      measurementId: z.string().max(128).nullable().optional(),
     }).strict(),
     response: z.object({ analysis: contentAnalysisSchema, cached: z.boolean() }),
     async handler(ctx, args) {
@@ -4958,19 +4974,39 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const photoHash = await sha256OfBase64(args.image.dataBase64);
       const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity ?? "unknown";
-      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null }) + "|" + (args.metricContext ?? "");
+      // Trusted context: 클라이언트 문자열을 받지 않고 서버 snapshot에서 구성
+      let trusted: AdviceMetricContext | null = null;
+      if (args.measurementId) {
+        const [check] = await db.select().from(schema.checks)
+          .where(eq(schema.checks.measurementId, args.measurementId));
+        const snap = check ? parseJsonField<Record<string, any> | null>(check.snapshot, null).value : null;
+        const shadow = snap?.vnextShadow;
+        if (shadow?.evaluations) {
+          trusted = {
+            version: VNEXT_VERSION, snapshotId: args.measurementId,
+            modelVersion: VNEXT_VERSION, calibrationVersion: VNEXT_CALIBRATION_VERSION,
+            metrics: Object.fromEntries(shadow.evaluations.filter((e: any) => e.score != null)
+              .map((e: any) => [e.metricId, { score: e.score, reliability: e.reliability, status: e.status ?? "experimental" }])),
+            features: Object.fromEntries(shadow.evaluations.flatMap((e: any) =>
+              (e.featureRefs ?? []).map((f: string) => [f, { value: null, reliability: e.reliability }]))),
+            limitations: shadow.partial ? ["partial evaluation"] : [],
+          } as AdviceMetricContext;
+        }
+      }
+      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null,
+        metricContextHash: trusted ? await adviceMetricContextHash(trusted) : null });
       const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
       if (hit) {
-        const cached = validateContentAnalysis(parseJsonField(hit.result, null).value);
+        const cached = validateContentAnalysis(parseJsonField(hit.result, null).value, trusted ?? undefined);
         if (cached) return { analysis: cached, cached: true };
       }
-      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null, args.metricContext ?? null), {
+      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null, trusted), {
         schema: contentAnalysisSchema,
-        system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 점수 상승은 topFixes의 보수적 예상 범위만 허용하며 보장으로 표현하지 않는다.",
+        system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
         images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType === 'image/png' ? 'image/png' as const : 'image/jpeg' as const }],
         timeout_secs: 50,
       });
-      const analysis = validateContentAnalysis(raw);
+      const analysis = validateContentAnalysis(raw, trusted ?? undefined);
       if (!analysis) fail("VISION_INVALID_OUTPUT", "분석 결과를 검증하지 못했어요.");
       if (analysis!.status !== "unassessable") {
         await db.insert(schema.contentAnalyses)

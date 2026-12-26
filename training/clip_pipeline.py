@@ -68,7 +68,8 @@ MODELS = ROOT / "models"
 
 SCHEMA_VERSION = "clip-artifact-v1"
 FEATURE_SCHEMA_VERSION = "clip-feature-v1"
-SEMANTIC_BANK_VERSION = "semantic-bank-v1"
+SEMANTIC_BANK_VERSION = "semantic-bank-v2"
+SEMANTIC_PROMPT_VERSION = "semantic-prompts-v2"
 ABLATION_VERSION = "ablation-v1"
 GOLDEN_FIXTURE_VERSION = "golden-fixture-v1"
 EMBEDDING_DIM = 768  # 기본 SigLIP2; set_encoder()가 계약 dim으로 교체
@@ -1283,16 +1284,33 @@ def calibrate(head, anchors, embs, gender_by_id=None,
     zs = np.array([head_z(head, _emb(embs, a["id"]), (gender_by_id or {}).get(a["id"]))
                    for a in anchors])
     ys = np.array([a["score"] for a in anchors], float)
+    fit = fit_logistic_calibration(zs, ys)
+    return {**fit, "anchorCount": len(anchors),
+            "method": "grid-search anchor MAE (calibration split only)"}
+
+
+def fit_logistic_calibration(zs, ys):
+    """score=100*sigmoid((z-center)/temperature) grid 탐색 (anchor MAE 최소).
+
+    calibrate()와 vnext_training calibration pipeline이 공유한다.
+    입력이 calibration split anchor인지는 호출 측 책임이다."""
+    zs = np.asarray(zs, dtype=np.float64).reshape(-1)
+    ys = np.asarray(ys, dtype=np.float64).reshape(-1)
+    if zs.shape != ys.shape or len(zs) == 0 or not np.all(np.isfinite(zs)) \
+            or not np.all(np.isfinite(ys)):
+        _fail(DatasetIntegrityError, "CALIBRATION_INPUT_INVALID",
+              "logistic calibration 입력은 같은 길이의 finite z/score 배열 필수")
+    # temperature 탐색 범위는 z 스케일에 적응한다 (head z~[-1,1]이면
+    # 기존 .05..3 그대로, 0..100 raw score면 그만큼 넓어진다)
+    scale = max(1.0, float(zs.std()))
     best = None
-    for center in np.linspace(zs.min() - 1, zs.max() + 1, 81):
-        for temp in np.geomspace(.05, 3, 60):
+    for center in np.linspace(zs.min() - scale, zs.max() + scale, 81):
+        for temp in np.geomspace(.05 * scale, 3 * scale, 60):
             pred = 100 / (1 + np.exp(-(zs - center) / temp))
             mae = float(np.mean(np.abs(pred - ys)))
             if best is None or mae < best[0]:
                 best = (mae, float(center), float(temp))
-    return {"center": best[1], "temperature": best[2], "anchorMAE": best[0],
-            "anchorCount": len(anchors),
-            "method": "grid-search anchor MAE (calibration split only)"}
+    return {"center": best[1], "temperature": best[2], "anchorMAE": best[0]}
 
 
 def score(head, calib, e, gender=None):
@@ -1326,47 +1344,81 @@ def evaluate_head(head, calib, samples, pairs, anchors, embs, sp, seed=42):
 
 
 # ---------- semantic feature bank (사전계산 구조) ----------
+# 개념 10종 x prompt ensemble (positive 3 + negative 3). prompt 문구를
+# 바꾸면 SEMANTIC_PROMPT_VERSION을 올리고 bank를 재생성해야 한다.
+# photo_lighting/background는 점수 shortcut이 아니라 품질/신뢰도 신호로만
+# 쓴다 (배경·조명 자체로 점수를 올리지 않는다).
 SEMANTIC_FEATURES = [
     {"name": "neat_grooming",
      "positive": ["a person with neat, well-groomed appearance",
-                  "clean and tidy grooming, well-kept hair and skin"],
+                  "clean and tidy grooming, well-kept hair and skin",
+                  "a clean, polished personal appearance"],
      "negative": ["a person with unkempt, messy grooming",
-                  "disheveled appearance, untidy hair"]},
+                  "disheveled appearance, untidy hair",
+                  "an untidy, neglected personal appearance"]},
     {"name": "styled_hair",
      "positive": ["a person with deliberately styled hair",
-                  "a fashionable, well-shaped hairstyle"],
+                  "a fashionable, well-shaped hairstyle",
+                  "hair styled with volume and a defined silhouette"],
      "negative": ["a person with flat, unstyled hair",
-                  "hair with no styling or shape"]},
+                  "hair with no styling or shape",
+                  "limp hair with no volume or shape"]},
     {"name": "clear_skin_appearance",
      "positive": ["a person with clear, healthy-looking skin",
-                  "smooth, even-toned skin"],
+                  "smooth, even-toned skin",
+                  "calm skin with an even complexion"],
      "negative": ["a person with visibly blemished skin",
-                  "uneven, blotchy skin tone"]},
+                  "uneven, blotchy skin tone",
+                  "red, irritated-looking skin with visible blemishes"]},
     {"name": "outfit_coordination",
      "positive": ["a person wearing a well-coordinated outfit",
-                  "stylish, well-fitted clothing with matching colors"],
+                  "stylish, well-fitted clothing with matching colors",
+                  "clothing colors and fit that work together harmoniously"],
      "negative": ["a person wearing a mismatched, ill-fitting outfit",
-                  "clashing colors and sloppy clothing"]},
+                  "clashing colors and sloppy clothing",
+                  "an outfit with clashing colors and poor fit"]},
     {"name": "posture_confidence",
      "positive": ["a person with upright, confident posture",
-                  "standing straight with open body language"],
+                  "standing straight with open body language",
+                  "a relaxed upright stance facing the camera"],
      "negative": ["a person with slouched, hunched posture",
-                  "closed, shrinking body language"]},
+                  "closed, shrinking body language",
+                  "a slumped stance with shoulders rolled forward"]},
     {"name": "expression_warmth",
      "positive": ["a person with a warm, relaxed facial expression",
-                  "a natural, friendly smile"],
+                  "a natural, friendly smile",
+                  "a gentle natural expression with relaxed eyes"],
      "negative": ["a person with a tense, stiff facial expression",
-                  "an awkward, forced expression"]},
+                  "an awkward, forced expression",
+                  "a tense expression with a strained mouth"]},
     {"name": "photo_lighting_quality",
      "positive": ["a portrait with soft, even lighting on the face",
-                  "well-lit photo with clear facial detail"],
+                  "well-lit photo with clear facial detail",
+                  "bright, balanced light illuminating the whole face"],
      "negative": ["a portrait with harsh shadows on the face",
-                  "poorly lit, dark or blown-out photo"]},
+                  "poorly lit, dark or blown-out photo",
+                  "uneven light with deep shadows across the face"]},
     {"name": "background_cleanliness",
      "positive": ["a portrait with a clean, uncluttered background",
-                  "simple background that does not distract"],
+                  "simple background that does not distract",
+                  "a plain wall background with nothing distracting"],
      "negative": ["a portrait with a cluttered, messy background",
-                  "distracting objects behind the person"]},
+                  "distracting objects behind the person",
+                  "a busy background full of clutter"]},
+    {"name": "color_harmony",
+     "positive": ["colors in the photo that harmonize with skin tone and hair",
+                  "a balanced, harmonious color palette in clothing and background",
+                  "warm and cool tones combined in a pleasing balance"],
+     "negative": ["colors that clash with skin tone and hair",
+                  "a jarring, unbalanced color palette",
+                  "harsh color contrasts that fight each other"]},
+    {"name": "makeup_grooming",
+     "positive": ["well-finished makeup or grooming that looks intentional",
+                  "clean eyebrow and lip definition with a polished finish",
+                  "grooming details that look carefully finished"],
+     "negative": ["unfinished makeup or grooming that looks accidental",
+                  "smudged or uneven makeup application",
+                  "grooming details that look neglected"]},
 ]
 
 
@@ -1398,25 +1450,69 @@ def load_text_embeddings(path):
     return _normalize_text_embeddings(raw)
 
 
+def semantic_bank_checksum(bank):
+    """checksum 필드를 제외한 canonical JSON SHA-256."""
+    return canonical_sha256({k: v for k, v in bank.items() if k != "checksum"})
+
+
 def build_semantic_bank(text_embeddings=None):
-    """semantic feature bank 사전계산.
+    """Semantic Bank artifact (semantic-bank-v2) 사전계산.
+
+    개념 10종 x prompt ensemble(positive 3 + negative 3). prototype은
+    L2 정규화한 prompt embedding 평균을 다시 L2 정규화한 값이고,
+    direction = L2(positivePrototype - negativePrototype)이다.
+    runtime feature는 cos(image, positive) - cos(image, negative)이며
+    검증 없이 0~100으로 변환하지 않는다.
+
+    artifact에는 encoder/text revision, dim, prompt version,
+    normalization 규약, canonical SHA-256 checksum이 포함된다.
+    train split 표준화 통계(mean/std)는 bank가 아니라 artifact의
+    normalization section(semantic_normalization)이 담당한다.
 
     text_embeddings가 없으면 prompt 목록만 담은 NOT_COMPUTED 구조를
-    반환한다 (prototype을 지어내지 않는다). 파일 입력이 있으면 prompt별
-    text embedding으로 positive/negative prototype과 direction을
-    계산한다. 누락 prompt는 SEMANTIC_TEXT_EMBEDDING_MISSING."""
+    반환한다 (prototype을 지어내지 않는다). 누락 prompt는
+    SEMANTIC_TEXT_EMBEDDING_MISSING."""
     bank = {
+        "schemaVersion": SEMANTIC_BANK_VERSION,
         "version": SEMANTIC_BANK_VERSION,
+        "promptVersion": SEMANTIC_PROMPT_VERSION,
         "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+        "encoder": {
+            "encoderId": ENCODER_ID,
+            "modelId": CONTRACT["modelId"],
+            "encoderRevision": CONTRACT["revision"],
+            "onnxSource": CONTRACT["onnxSource"],
+            "onnxRevision": CONTRACT["onnxRevision"],
+            # text tower는 같은 모델/ONNX export에서 온다 (SigLIP2 text
+            # 파일, CLIP full graph). 별도 text revision이 생기면 분리한다.
+            "textModelId": CONTRACT["modelId"],
+            "textRevision": CONTRACT["onnxRevision"],
+            "textFile": CONTRACT.get("textFile") or CONTRACT.get("fullFile"),
+            "license": CONTRACT["license"],
+            "deploymentRestriction": CONTRACT["deploymentRestriction"],
+        },
         "embeddingDim": EMBEDDING_DIM,
+        "normalization": {
+            "promptEmbedding": "l2",
+            "prototype": "l2(mean of l2 prompt embeddings)",
+            "direction": "l2(positivePrototype - negativePrototype)",
+            "imageEmbedding": "l2",
+            "feature": "cos(image, positivePrototype) - cos(image, negativePrototype)",
+            "featureStandardization": "train split mean/std (artifact normalization section)",
+        },
         "features": [{"name": f["name"], "positivePrompts": f["positive"],
                       "negativePrompts": f["negative"],
+                      "promptEnsemble": {"positive": len(f["positive"]),
+                                         "negative": len(f["negative"]),
+                                         "aggregation": "mean then l2"},
                       "positivePrototype": None, "negativePrototype": None,
                       "direction": None} for f in SEMANTIC_FEATURES],
         "status": "NOT_COMPUTED",
         "note": "text embedding 파일 입력 시 prototype 사전계산",
     }
     if text_embeddings is None:
+        bank["checksum"] = {"algorithm": "SHA-256",
+                            "value": semantic_bank_checksum(bank)}
         return bank
     table = _normalize_text_embeddings(text_embeddings)
     missing = [p for p in semantic_prompts() if p not in table]
@@ -1444,6 +1540,8 @@ def build_semantic_bank(text_embeddings=None):
     bank["ignoredExtraPrompts"] = extra
     bank["textEmbeddingsFingerprint"] = canonical_sha256(
         {p: [float(x) for x in vec(p)] for p in semantic_prompts()})
+    bank["checksum"] = {"algorithm": "SHA-256",
+                        "value": semantic_bank_checksum(bank)}
     return bank
 
 

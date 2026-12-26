@@ -7,6 +7,19 @@ import { clamp, isNum } from "./scoring";
 export const VNEXT_VERSION = "scoring-vnext-1.0.0";
 export const VNEXT_CALIBRATION_VERSION = "calib-vnext-experimental-1";
 export const VNEXT_REFERENCE_SCORE = 70;
+/** 총점 산출 최소 coverage (전체 가중치 대비 측정된 Metric 가중치 합). */
+export const VNEXT_MIN_TOTAL_COVERAGE = 0.8;
+/** 카테고리별 최소 coverage (카테고리 가중치 대비). 미달 시 총점 null. */
+export const VNEXT_MIN_CATEGORY_COVERAGE = 0.5;
+export const VNEXT_MIN_RELIABILITY = 0.15;
+const EPS = 1e-9;
+
+/**
+ * 실행 모드. production(기본, fail-closed)은 status="available" Metric만
+ * 점수화한다. experimental은 shadow를 명시한 경우에만 허용되며,
+ * unavailable은 어떤 모드에서도 점수화하지 않는다.
+ */
+export type VNextMode = "production" | "shadow";
 
 export type VNextCategoryId = "face" | "skin" | "hair" | "styling" | "vibe";
 export type MetricSource = "geometry" | "image_statistics" | "semantic_embedding" | "learned_head";
@@ -37,7 +50,9 @@ export const CATEGORY_LABELS: Record<VNextCategoryId, string> = {
 export const METRIC_REGISTRY: MetricDef[] = [
   M("facial_balance", "face", "얼굴 배치 균형", 0.10, "geometry", ["facialBalance"], "available", "윤곽 형태(contour_harmony) 제외"),
   M("contour_harmony", "face", "윤곽 조화", 0.08, "geometry", ["contour"], "available", "헤어 실루엣 제외"),
-  M("feature_definition", "face", "이목구비 선명도", 0.07, "semantic_embedding", ["eyeVitality"], "experimental", "시각적 개성(visual_signature) 제외"),
+  // eyeVitality는 EAR(눈 종횡비) 기하 측정 기반이므로 source는 geometry다
+  // (semantic_embedding 아님). Metric 자체는 미검증이라 experimental 유지.
+  M("feature_definition", "face", "이목구비 선명도", 0.07, "geometry", ["eyeVitality"], "experimental", "시각적 개성(visual_signature) 제외"),
   M("skin_tone_presentation", "skin", "피부톤 표현", 0.05, "image_statistics", ["skinUniformity", "localVariation"], "available", "피부 밝기 자체 제외"),
   M("skin_texture_presentation", "skin", "피부 질감 표현", 0.05, "image_statistics", ["skinTexture"], "available", "메이크업 완성도 제외"),
   M("skin_finish", "skin", "피부 표현 완성도", 0.05, "image_statistics", ["glossOptimal"], "experimental", "메이크업/그루밍 제외"),
@@ -56,50 +71,162 @@ export const metricById = (id: string) => METRIC_REGISTRY.find((m) => m.metricId
 
 export interface MetricEvaluation {
   metricId: string; categoryId: VNextCategoryId; score: number | null;
+  /** Registry status. production에서 차단된 experimental도 그대로 노출된다. */
+  status: MetricStatus;
   source: MetricSource; featureRefs: string[]; reliability: number;
+  /**
+   * 최종 집계 가중치 alpha_i = W_k * q_i / D_k
+   * (q_i = w_i * reliabilityMultiplier, D_k = 카테고리 내 q 합).
+   * 모든 카테고리가 유효하면 sum(alpha) = 1. 측정 불가 Metric은 0.
+   */
+  alpha: number;
+  /** 하위호환 별칭: effectiveWeight === alpha. */
   effectiveWeight: number; observations: string[]; limitations: string[];
-  explanationKey: string | null; contribution: number | null;
+  explanationKey: string | null;
+  /** alpha_i * (score - reference). 측정 불가 시 null. */
+  rawContribution: number | null;
+  /**
+   * rawContribution * calibrationScale. 총점이 산출된 경우에만 non-null이며
+   * sum(finalContribution) = calibratedScore - calibrate(reference).
+   */
+  finalContribution: number | null;
+  /** 하위호환 별칭: contribution === rawContribution. */
+  contribution: number | null;
 }
 export interface MetricInput { score: number | null; reliability?: number; observations?: string[]; limitations?: string[]; }
+export interface AggregateVNextOptions { mode?: VNextMode; }
+export interface VNextAggregateResult {
+  version: string; calibrationVersion: string; mode: VNextMode;
+  evaluations: MetricEvaluation[];
+  categories: Record<VNextCategoryId, { score: number | null; coverage: number }>;
+  coverage: number; partial: boolean; partialReasons: string[];
+  rawScore: number | null; calibratedScore: number | null;
+  /** (calibrated - calibrate(reference)) / (raw - reference). 총점 null이면 null. */
+  calibrationScale: number | null;
+  /** calibrate(reference): finalContribution 합의 기준점. */
+  calibratedReferenceScore: number;
+  strengths: string[]; improvements: string[];
+}
 
-/** Category 집계: reliability 가중, missing은 0/70 대체 없이 제외, coverage 별도. */
-export function aggregateVNext(inputs: Record<string, MetricInput>) {
+/**
+ * Category/총점 집계.
+ *
+ * 수학 (카테고리 k, Metric i):
+ *   reliabilityMultiplier_i = 0.5 + 0.5 * reliability_i   ([0.5, 1] 제한)
+ *   q_i     = w_i * reliabilityMultiplier_i               (카테고리 내 비정규화 가중치)
+ *   D_k     = sum_{i in k, usable} q_i
+ *   categoryScore_k = sum(q_i * s_i) / D_k                (D_k = 0이면 null)
+ *   alpha_i = W_k * q_i / D_k                             (W_k = 카테고리 가중치)
+ *   rawContribution_i = alpha_i * (s_i - reference)
+ * 모든 카테고리가 유효하면 sum(alpha) = sum(W_k) = 1이고
+ * sum(rawContribution) = rawScore - reference 가 정확히 성립한다.
+ * 일부 카테고리가 비면 sum(alpha)는 유효 카테고리의 W_k 합과 같고 총점은 null이다.
+ *
+ * Coverage 정책: 전체 coverage >= 0.80, 모든 카테고리 유효(score non-null),
+ * 카테고리 coverage >= 0.50 을 모두 만족해야 총점을 산출한다. 하나라도
+ * 미달이면 partial=true, rawScore/calibratedScore=null 이며, 카테고리
+ * 점수/coverage와 Metric별 alpha/rawContribution은 그대로 반환한다.
+ * missing은 0/70으로 대체하지 않는다.
+ *
+ * 모드: production(기본)은 available만, shadow 명시 시 experimental 허용,
+ * unavailable은 항상 금지.
+ */
+export function aggregateVNext(
+  inputs: Record<string, MetricInput>,
+  options?: AggregateVNextOptions,
+): VNextAggregateResult {
+  // shadow를 명시하지 않은 모든 값은 production으로 fail-closed.
+  const mode: VNextMode = options?.mode === "shadow" ? "shadow" : "production";
   const evaluations: MetricEvaluation[] = [];
-  const categories: Record<string, { score: number | null; coverage: number }> = {};
-  let rawWeighted = 0; let rawWeightSum = 0;
+  const categories = {} as VNextAggregateResult["categories"];
+  let coveredTotal = 0;
+
   for (const cat of Object.keys(CATEGORY_WEIGHTS) as VNextCategoryId[]) {
     const defs = METRIC_REGISTRY.filter((m) => m.categoryId === cat);
-    const catWeight = defs.reduce((s, m) => s + m.weight, 0);
-    let num = 0; let den = 0; let covered = 0;
-    for (const def of defs) {
+    const catWeight = CATEGORY_WEIGHTS[cat];
+    // 1차: usable 판정과 q_i/D_k 계산 (alpha는 D_k 확정 후에만 정해진다).
+    const rows = defs.map((def) => {
       const input = inputs[def.metricId];
-      const usable = def.status !== "unavailable" && input && isNum(input.score) &&
-        (input.reliability ?? 1) >= 0.15;
-      const reliability = usable ? clamp(input!.reliability ?? 1, 0, 1) : 0;
-      const relWeight = 0.5 + 0.5 * reliability;
-      const effW = usable ? def.weight * relWeight : 0;
-      if (usable) { num += effW * clamp(input!.score!, 0, 100); den += effW; covered += def.weight; }
+      const statusAllowed = def.status === "available" ||
+        (mode === "shadow" && def.status === "experimental");
+      const relRaw = input?.reliability ?? 1;
+      const usable = statusAllowed && !!input && isNum(input.score) &&
+        isNum(relRaw) && relRaw >= VNEXT_MIN_RELIABILITY;
+      const reliability = usable ? clamp(relRaw, 0, 1) : 0;
+      const q = usable ? def.weight * (0.5 + 0.5 * reliability) : 0;
+      return { def, input, usable, reliability, q,
+        score: usable ? clamp(input!.score!, 0, 100) : null };
+    });
+    const D = rows.reduce((sum, r) => sum + r.q, 0);
+    const covered = rows.reduce((sum, r) => sum + (r.usable ? r.def.weight : 0), 0);
+    coveredTotal += covered;
+    const catScore = D > 0
+      ? rows.reduce((sum, r) => sum + (r.score == null ? 0 : r.q * r.score), 0) / D
+      : null;
+    categories[cat] = { score: catScore, coverage: catWeight > 0 ? covered / catWeight : 0 };
+
+    for (const r of rows) {
+      const alpha = r.usable && D > 0 ? (catWeight * r.q) / D : 0;
+      const rawContribution = r.score == null ? null : alpha * (r.score - VNEXT_REFERENCE_SCORE);
       evaluations.push({
-        metricId: def.metricId, categoryId: cat,
-        score: usable ? clamp(input!.score!, 0, 100) : null,
-        source: def.source, featureRefs: def.requiredFeatures, reliability,
-        effectiveWeight: effW, observations: input?.observations ?? [],
-        limitations: usable ? (input?.limitations ?? []) : ["측정 불가 또는 미검증 Metric"],
-        explanationKey: usable ? `${def.metricId}:${(input!.score! >= 80 ? "high" : input!.score! >= 60 ? "mid" : "low")}` : null,
-        contribution: usable ? effW * (clamp(input!.score!, 0, 100) - VNEXT_REFERENCE_SCORE) : null,
+        metricId: r.def.metricId, categoryId: cat, score: r.score,
+        status: r.def.status,
+        source: r.def.source, featureRefs: r.def.requiredFeatures,
+        reliability: r.reliability, alpha, effectiveWeight: alpha,
+        observations: r.input?.observations ?? [],
+        limitations: r.usable ? (r.input?.limitations ?? [])
+          : r.def.status === "unavailable"
+            ? ["unavailable Metric은 어떤 모드에서도 점수화하지 않음"]
+            : r.def.status === "experimental" && mode === "production"
+              ? ["experimental Metric은 production 모드에서 차단됨 (shadow 명시 시에만 허용)"]
+              : ["측정 불가 또는 신뢰도 부족"],
+        explanationKey: r.score == null ? null
+          : `${r.def.metricId}:${r.score >= 80 ? "high" : r.score >= 60 ? "mid" : "low"}`,
+        rawContribution, finalContribution: null, contribution: rawContribution,
       });
     }
-    const score = den > 0 ? num / den : null;
-    categories[cat] = { score, coverage: catWeight > 0 ? covered / catWeight : 0 };
-    if (score != null) { rawWeighted += CATEGORY_WEIGHTS[cat] * score; rawWeightSum += CATEGORY_WEIGHTS[cat]; }
   }
-  const coverage = evaluations.reduce((s, e) => s + (e.score != null ? (metricById(e.metricId)?.weight ?? 0) : 0), 0);
-  const rawScore = rawWeightSum > 0 ? rawWeighted / rawWeightSum : null;
+
+  const coverage = coveredTotal; // 전체 Metric 가중치 합 = 1
+  const partialReasons: string[] = [];
+  if (coverage + EPS < VNEXT_MIN_TOTAL_COVERAGE) {
+    partialReasons.push(`전체 coverage ${coverage.toFixed(3)} < ${VNEXT_MIN_TOTAL_COVERAGE}`);
+  }
+  for (const cat of Object.keys(CATEGORY_WEIGHTS) as VNextCategoryId[]) {
+    const c = categories[cat];
+    if (c.score == null) partialReasons.push(`${cat} 카테고리 측정 불가`);
+    else if (c.coverage + EPS < VNEXT_MIN_CATEGORY_COVERAGE) {
+      partialReasons.push(`${cat} coverage ${c.coverage.toFixed(3)} < ${VNEXT_MIN_CATEGORY_COVERAGE}`);
+    }
+  }
+  const partial = partialReasons.length > 0;
+  const rawScore = partial ? null
+    : (Object.keys(CATEGORY_WEIGHTS) as VNextCategoryId[])
+        .reduce((sum, cat) => sum + CATEGORY_WEIGHTS[cat] * categories[cat].score!, 0);
+  const calibratedScore = rawScore == null ? null : calibrateVNext(rawScore);
+  const calibratedReferenceScore = calibrateVNext(VNEXT_REFERENCE_SCORE);
+
+  // Calibration 기여도 분배: final = rawContribution * scale,
+  // scale = (calibrated - calibrate(reference)) / (raw - reference).
+  // calibrate가 단조이므로 분자/분모 부호가 같아 scale >= 0 (강점/개선 부호 유지),
+  // sum(finalContribution) = calibrated - calibrate(reference).
+  // 분모 0(raw == reference): calibrated == calibrate(reference)라 합은 0이어야
+  // 하므로 scale=1로 두어 raw 기여도의 상대 구조를 그대로 유지한다.
+  let calibrationScale: number | null = null;
+  if (rawScore != null && calibratedScore != null) {
+    const denom = rawScore - VNEXT_REFERENCE_SCORE;
+    calibrationScale = Math.abs(denom) < EPS
+      ? 1
+      : (calibratedScore - calibratedReferenceScore) / denom;
+    for (const e of evaluations) {
+      e.finalContribution = e.rawContribution == null ? null : e.rawContribution * calibrationScale;
+    }
+  }
+
   return {
-    version: VNEXT_VERSION, calibrationVersion: VNEXT_CALIBRATION_VERSION,
-    evaluations, categories, coverage,
-    partial: coverage < 0.6,
-    rawScore, calibratedScore: rawScore == null ? null : calibrateVNext(rawScore),
+    version: VNEXT_VERSION, calibrationVersion: VNEXT_CALIBRATION_VERSION, mode,
+    evaluations, categories, coverage, partial, partialReasons,
+    rawScore, calibratedScore, calibrationScale, calibratedReferenceScore,
     strengths: rankContributions(evaluations, "strength"),
     improvements: rankContributions(evaluations, "improvement"),
   };

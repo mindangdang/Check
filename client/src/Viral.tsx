@@ -117,7 +117,7 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
       const res = await api.analyzeContent({
         consent: true,
         image: { dataBase64: btoa(bin), mimeType: blob.type || "image/jpeg" },
-        desiredStyleId: null,
+        desiredStyleId: null, measurementId,
       });
       setAnalysis(res.analysis);
     } catch { setError("분석에 실패했어요. 잠시 후 다시 시도해주세요."); }
