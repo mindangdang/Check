@@ -28,10 +28,6 @@ import {
   visualFromLegacy,
 } from "../server/src/shared/scoring";
 import { verdictBandFor, verdictTextFor } from "../server/src/shared/verdict";
-import {
-  initialVisionJobState,
-  visionJobReducer,
-} from "../server/src/shared/vision";
 
 const root = join(import.meta.dir, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
