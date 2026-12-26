@@ -34,14 +34,18 @@ describe("카메라 억까", () => {
 
 describe("content analysis strict", () => {
   const valid = {
-    schemaVersion: "content-1.0.0", status: "success",
+    schemaVersion: "content-1.1.0", status: "success",
     currentStyle: { styleIds: ["fresh"], evidence: ["밝은 톤"] }, tags: ["neujoh", "cheongryang"],
     styleRecommendations: [{ styleId: "nerd", reason: "단정함", actions: ["가르마 정리"], confidence: "medium" }],
     potentialUnlocks: [{ feature: "눈매", observation: "앞머리가 가림", action: "중앙 가르마", expectedVisualEffect: "선명해짐", estimatedSeconds: 30, confidence: "high" }],
     cameraAnalysis: { verdict: "mixed_factors", observations: ["조명 약함"], recommendations: ["빛 쪽으로"], limitations: [] },
+    topFixes: [1,2,3].map((i) => ({ title: `고칠 것 ${i}`, observation: "관찰", steps: ["단계1", "단계2"], expectedVisualEffect: "또렷해짐", estimatedSeconds: 60, expectedScoreGain: { min: 1, max: 3 }, confidence: "medium" })),
+    totalExpectedScoreGain: { min: 2, max: 6 },
     limitations: [],
   };
   test("유효 응답 통과", () => expect(validateContentAnalysis(valid)).not.toBeNull());
+  test("topFixes 3개 아니면 거부", () =>
+    expect(validateContentAnalysis({ ...valid, topFixes: valid.topFixes.slice(0, 1) })).toBeNull());
   test("허용 외 style/tag 거부", () => {
     expect(validateContentAnalysis({ ...valid, tags: ["unknown-tag"] })).toBeNull();
     expect(validateContentAnalysis({ ...valid, extra: 1 })).toBeNull();

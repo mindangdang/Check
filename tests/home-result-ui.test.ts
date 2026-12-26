@@ -45,7 +45,7 @@ describe("홈 목업 구조", () => {
 });
 
 describe("결과 목업 구조", () => {
-  test("점수 → 팩폭 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 수정하고 다시 분석 순서", () => {
+  test("점수 → 팩폭 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 다시 찍어보기 순서", () => {
     const result = app.slice(
       app.indexOf("const resultSection"),
       app.indexOf("const profileForm"),
@@ -55,7 +55,7 @@ describe("결과 목업 구조", () => {
       "hr-verdict-big",
       "점수 상세보기",
       "<ViralPanel",
-      "수정하고 다시 분석",
+      "다시 찍어보기",
       "hr-compare",
     ];
     // 삭제 항목: 키워드/점수예측/스크롤 유도/밀어서 보기

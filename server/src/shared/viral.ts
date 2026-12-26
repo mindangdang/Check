@@ -2,8 +2,8 @@
 // VLM은 시각 관찰/추천만, 점수·갭·문구·대결·Wrapped는 여기서 결정적으로 계산.
 import { z } from "zod";
 
-export const CONTENT_SCHEMA_VERSION = "content-1.0.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.0.0";
+export const CONTENT_SCHEMA_VERSION = "content-1.1.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.1.0";
 
 /* ---------- Style / Tag Registry ---------- */
 export interface StyleDef { styleId: string; displayName: string; description: string; visualCharacteristics: string[]; hairReferences: string[]; makeupReferences: string[]; outfitReferences: string[]; referenceAssetIds: string[]; compatibleTags: string[]; }
@@ -111,6 +111,17 @@ export const contentAnalysisSchema = z.object({
     observations: z.array(z.string().max(200)).max(6), recommendations: z.array(z.string().max(200)).max(6),
     limitations: z.array(z.string().max(200)).max(4),
   }).strict(),
+  topFixes: z.array(z.object({
+    title: z.string().min(1).max(80), observation: z.string().min(1).max(300),
+    steps: z.array(z.string().min(1).max(200)).min(2).max(4),
+    expectedVisualEffect: z.string().min(1).max(300),
+    estimatedSeconds: z.number().int().min(5).max(3600),
+    expectedScoreGain: z.object({ min: z.number().int().min(0).max(15), max: z.number().int().min(0).max(15) }).strict()
+      .refine((g) => g.min <= g.max, "min<=max"),
+    confidence: conf,
+  }).strict()).length(3),
+  totalExpectedScoreGain: z.object({ min: z.number().int().min(0).max(25), max: z.number().int().min(0).max(25) }).strict()
+    .refine((g) => g.min <= g.max, "min<=max"),
   limitations: z.array(z.string().max(200)).max(5),
 }).strict();
 export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
@@ -125,7 +136,8 @@ export function buildContentPrompt(desiredStyleId: string | null): string {
     `허용 tagId: ${TAG_IDS.join(", ")}`,
     desiredStyleId ? `사용자 추구미: ${desiredStyleId} (불가능하다고 단정 금지, 도달 방법 제시)` : "추구미 미선택: 추천만 제시, 임의 단정 금지",
     "키워드는 실제 관찰 근거가 있는 것만 2~4개. 근거 없으면 tags를 줄이고 status=partial.",
-    "잠재력 해금: 가장 인상적인 특징, 가려지는 이유, 즉각 행동, 예상 시각 효과, 소요 시간. 예상 점수 상승 금지.",
+    "잠재력 해금: 가장 인상적인 특징, 가려지는 이유, 즉각 행동, 예상 시각 효과, 소요 시간.",
+    "topFixes: 지금 고칠 것 정확히 3개. 각 항목은 관찰 근거, 2~4단계의 세세한 실행 방법, 예상 시각 효과, 소요 시간, 고친 뒤 다시 찍었을 때 점수 상승 예상 범위(expectedScoreGain min/max, 보장 아님, 보수적으로)를 포함. totalExpectedScoreGain은 3개를 다 했을 때 합산 예상 범위(단순 합보다 보수적으로). status=unassessable이면 촬영 조건 개선 3개로 채운다.",
     "카메라 분석: 각도/프레이밍/조명/그림자/선명도 관찰 근거로만 판정. 낮은 점수로 카메라 문제 추론 금지.",
     "타인 평가 생성 금지. 외모 결함 나열·성형 강요·정신건강 진단 금지. 한국어로.",
     `schemaVersion은 "${CONTENT_SCHEMA_VERSION}" 고정.`,

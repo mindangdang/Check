@@ -2567,6 +2567,48 @@ body{
 .mock-confirm-del{background:var(--red);color:#fff;border:0}
 .mock-confirm-del:disabled{opacity:.5;cursor:default}
 .mock-version{text-align:center;font-size:12px;color:var(--ink-3);font-weight:500;padding:2px 0 4px}
+
+/* MY 스타일링 취향 박스 내부: 그룹 간격·타이포·칩·추가설정·저장 버튼 통일 */
+.taste-box{padding:20px 18px 18px}
+.taste-desc{margin-top:6px;font-size:12.5px;line-height:1.55;color:var(--ink-3);font-weight:500}
+.taste-box .profile-form{display:flex;flex-direction:column;gap:2px;margin-top:6px}
+.taste-box .field{padding:14px 0 4px;border-top:1px solid var(--line)}
+.taste-box .field:first-child{border-top:0}
+.taste-box .field legend{float:left;width:100%;font-size:13.5px;font-weight:800;letter-spacing:-.02em;color:var(--ink);margin-bottom:10px}
+.taste-box .field .chips{clear:both}
+.taste-box .chips{gap:7px}
+.taste-box .chip{
+  min-height:38px;padding:8px 13px;border-radius:999px;
+  background:rgba(255,255,255,.75);border:1px solid var(--line);
+  font-size:13.5px;font-weight:700;letter-spacing:-.02em;color:var(--ink-2);
+  transition:background .15s,color .15s,border-color .15s;
+}
+@media (prefers-color-scheme:dark){.taste-box .chip{background:rgba(255,255,255,.06)}}
+.taste-box .chip[aria-pressed="true"]{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+.taste-box .context-fold{margin-top:14px;border-top:1px solid var(--line);padding-top:4px}
+.taste-box .context-fold>summary{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  min-height:44px;font-size:13.5px;font-weight:800;letter-spacing:-.02em;
+  color:var(--ink);cursor:pointer;list-style:none;
+}
+.taste-box .context-fold>summary::-webkit-details-marker{display:none}
+.taste-box .context-fold>summary::after{
+  content:"";flex:none;width:8px;height:8px;margin-right:4px;
+  border-right:2px solid var(--ink-3);border-bottom:2px solid var(--ink-3);
+  transform:rotate(45deg);transition:transform .18s;
+}
+.taste-box .context-fold[open]>summary::after{transform:rotate(225deg)}
+.taste-box .context-chips{display:flex;flex-direction:column;gap:4px;padding-bottom:6px}
+.taste-box .context-label{margin:12px 0 8px;font-size:13px;font-weight:800;letter-spacing:-.02em;color:var(--ink)}
+.taste-box .context-label:first-child{margin-top:4px}
+.taste-box .context-label span{font-size:12px;font-weight:500;color:var(--ink-3)}
+.taste-box .context-chips .fold{margin-top:10px}
+.taste-box .context-chips .fold>summary{min-height:40px;font-size:13px;font-weight:700;color:var(--ink-2);cursor:pointer}
+.taste-box .context-chips .row{margin-top:10px;align-items:center;gap:10px;flex-wrap:wrap}
+.taste-box .context-chips .status{font-size:12px;line-height:1.5;color:var(--ink-3)}
+.taste-save-row{margin-top:16px}
+.taste-save{width:100%;min-height:50px;border-radius:15px;font-size:15.5px;font-weight:800;letter-spacing:-.02em}
+@media (prefers-reduced-motion:reduce){.taste-box .chip,.taste-box .context-fold>summary::after{transition:none}}
 .chips .chip[aria-pressed="true"]{background:var(--ink);color:var(--paper)}
 
 /* 탭바 */
@@ -2797,8 +2839,8 @@ body{
 /* 팩폭 중심문장: .hr-score .verdict(17px)보다 우선 */
 .hr-score .verdict.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
 /* 최초 목업 번호 카드 (점수 상세보기/남이 보는 내 얼굴/숨은 느좋력) */
+.hr-result .hr-num-card{margin-top:0}
 .hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
-.hr-score .hr-num-card{margin-top:14px;background:var(--hr-btn-bg);box-shadow:none}
 .hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
 .hr-num-head::-webkit-details-marker{display:none}
 .hr-num{flex:none;width:40px;height:40px;border-radius:50%;background:var(--hr-gray);color:var(--hr-ink-2);display:grid;place-items:center;font-size:16px;font-weight:800}
@@ -2832,3 +2874,5 @@ body{
 .hr-mirror-toggle[aria-pressed="true"]{background:var(--hr-ink);color:var(--hr-paper);border-color:var(--hr-ink)}
 .hr-diff-chips{display:flex;flex-wrap:wrap;gap:7px}
 .hr-diff-chips span{padding:7px 11px;border-radius:99px;background:var(--hr-gray);font-size:12.5px;font-weight:600;color:var(--hr-ink-2)}
+
+.advisor.hr-num-card{margin-top:0;border-top:1px solid var(--hr-glass-line);padding-top:6px}

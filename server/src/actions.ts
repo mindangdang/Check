@@ -4965,7 +4965,7 @@ export const Actions = {
       }
       const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null), {
         schema: contentAnalysisSchema,
-        system: "너는 스타일링 관찰자다. 점수·타인 평가·예상 점수 상승을 만들지 않는다.",
+        system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 점수 상승은 topFixes의 보수적 예상 범위만 허용하며 보장으로 표현하지 않는다.",
         images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType === 'image/png' ? 'image/png' as const : 'image/jpeg' as const }],
         timeout_secs: 50,
       });

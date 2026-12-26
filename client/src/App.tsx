@@ -3182,7 +3182,9 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-          {/* L4 상세 접기 */}
+          </section>
+
+          {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
           <details className="hr-num-card result-details">
             <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
             {display.categoryScores && (
@@ -3274,8 +3276,6 @@ export function App() {
             </p>
           </details>
 
-          </section>
-
           {display.score != null && (
             <ViralPanel measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
@@ -3293,6 +3293,10 @@ export function App() {
               stylingOnly={session.stylingOnly}
               onFeedback={submitFeedback}
               visionConfigured={visionConfigured}
+              imgUrl={displayImg}
+              score={display.score}
+              recaptureBusy={busy || cameraOpening}
+              onRecapture={() => requireGender(() => recaptureAfterFix())}
             />
           )}
           {!viewingRecord && inference?.applied ? (
@@ -3457,21 +3461,13 @@ export function App() {
             </div>
           )}
 
-          {/* 5. 수정하고 다시 분석 */}
-          <button
-            className="hr-recheck"
-            type="button"
-            disabled={busy || cameraOpening}
-            onClick={() =>
-              requireGender(() =>
-                viewingRecord ? void openCamera() : recaptureAfterFix(),
-              )
-            }
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3v4h-4" /></svg>
-            {cameraOpening ? "카메라 권한 확인 중…" : "수정하고 다시 분석"}
-          </button>
-          {/* 6. 평소와 비교 (수정하고 다시 분석 아래, 최근 7일 실데이터) */}
+          {viewingRecord && (
+            <button className="hr-recheck" type="button" disabled={busy || cameraOpening}
+              onClick={() => requireGender(() => void openCamera())}>
+              {cameraOpening ? "카메라 권한 확인 중…" : "다시 찍어보기"}
+            </button>
+          )}
+          {/* 6. 평소와 비교 (최근 7일 실데이터) */}
           <section
             className="hr-glass hr-compare compare-card"
             aria-label="평소와 비교"
@@ -4806,19 +4802,26 @@ export function App() {
         )}
       </section>
 
-      <section className="section mock-glass" aria-labelledby="profileTitle">
-        <h2 id="profileTitle" className="mock-sec-title">
-          스타일링 취향
-        </h2>
-        <p className="hint">
+      <section
+        className="section mock-glass taste-box"
+        aria-labelledby="profileTitle"
+      >
+        <div className="mock-sec-head">
+          <h2 id="profileTitle" className="mock-sec-title">
+            스타일링 취향
+          </h2>
+          <span className="mock-sec-note">추천 맞춤용</span>
+        </div>
+        <p className="taste-desc">
           추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 위에서 개인화를
           삭제할 수 있어요.
         </p>
         {profileForm()}
-        <div className="row">
+        {contextSettings}
+        <div className="taste-save-row">
           <button
             type="button"
-            className="btn btn-primary btn-small"
+            className="btn btn-primary taste-save"
             disabled={saveProfileMutation.isPending}
             onClick={() => {
               if (
@@ -4845,8 +4848,6 @@ export function App() {
           </button>
         </div>
       </section>
-
-      {contextSettings}
 
       <section className="section mock-glass" aria-labelledby="legalTitle">
         <h2 id="legalTitle" className="mock-sec-title">
