@@ -2821,8 +2821,12 @@ export function App() {
             </>}
           </details>
 
+          {/* key 접두사 필수: 같은 Fragment 형제인 ChallengeCard와 key가
+            겹치면(둘 다 measurementId) React reconciliation이 ViralPanel
+            fiber를 매 렌더 새로 만들고 옛 DOM을 지우지 않아 박스 2·3이
+            Orphan DOM으로 누적된다 (2026-12-27 실측 재현). */}
           {(display.evaluation || display.score != null) && (
-            <ViralPanel key={display.measurementId} advice={sharedAdvice} measurementId={display.measurementId}
+            <ViralPanel key={`viral-${display.measurementId}`} advice={sharedAdvice} measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
               forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
@@ -3095,7 +3099,7 @@ export function App() {
           </button>
           {/* 7. 친구 대결 (결과 화면 맨 아래) */}
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
-            <ChallengeCard key={display.measurementId} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
+            <ChallengeCard key={`challenge-${display.measurementId}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
         </>
       )}

@@ -2680,7 +2680,6 @@ body{
   outline:2px solid var(--hr-ink);outline-offset:2px;
 }
 .hr-glass{
-  isolation:isolate;transform:translateZ(0);-webkit-transform:translateZ(0);
   background:var(--hr-glass);
   backdrop-filter:blur(16px) saturate(1.5);
   -webkit-backdrop-filter:blur(16px) saturate(1.5);
@@ -2843,12 +2842,8 @@ body{
 .hr-result .hr-num-card{margin-top:0}
 /* 박스 2·3 래퍼: display-contents 금지(WebKit 반복 페인트 버그).
    부모 .hr-result gap(16px)과 내부 gap을 같게 유지해 간격 동일. */
-/* PR #20 이후 결과 화면 유리 카드 수 증가(실험 평가 카드·TOP3 상시 렌더)로
-   iOS WebKit backdrop-filter 페인트 타일이 박스 2·3 쌍을 반복 렌더링.
-   유리 효과는 유지하고 카드마다 독립 합성 레이어를 강제해 타일 반복을 차단. */
-.hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0;isolation:isolate}
-.hr-result{isolation:isolate}
-.hr-num-card{isolation:isolate;transform:translateZ(0);-webkit-transform:translateZ(0);background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
+.hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}
+.hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
 .hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
 .hr-num-head::-webkit-details-marker{display:none}
 .hr-num{flex:none;width:40px;height:40px;border-radius:50%;background:var(--hr-gray);color:var(--hr-ink-2);display:grid;place-items:center;font-size:16px;font-weight:800}

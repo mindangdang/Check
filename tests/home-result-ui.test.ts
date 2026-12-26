@@ -126,13 +126,13 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).not.toContain("display:contents");
     expect(viral).toContain('className="hr-viral-panel"');
     expect(css).toContain(
-      ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0;isolation:isolate}",
+      ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}",
     );
     // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회.
     // 유리 효과(backdrop-filter+반투명 배경)는 Owner 지시로 복원 유지.
     expect(css).toContain("--hr-glass:rgba(255,255,255,.62)");
     expect(css).toContain(
-      ".hr-num-card{isolation:isolate;transform:translateZ(0);-webkit-transform:translateZ(0);background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5)",
+      ".hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5)",
     );
     // 박스 1 상세 가시성 계약
     expect(css).toContain(
@@ -141,6 +141,17 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(viral.match(/num=\{2\}/g)?.length).toBe(1);
     expect(viral.match(/num=\{3\}/g)?.length).toBe(1);
     expect(app.match(/<ViralPanel/g)?.length).toBe(1);
+  });
+
+  test("박스 2·3 Orphan 누적 회귀: 형제 컴포넌트 key 중복 금지", () => {
+    // 근본 원인(2026-12-27 실측): ViralPanel과 ChallengeCard가 같은
+    // Fragment 형제인데 둘 다 key={display.measurementId}라 중복 key
+    // 충돌로 ViralPanel이 매 렌더 새로 마운트되고 옛 DOM이 Orphan으로
+    // 누적됐다. key는 측정 단위 리마운트를 유지하되 접두사로 고유해야 한다.
+    expect(app).not.toContain("<ViralPanel key={display.measurementId}");
+    expect(app).not.toContain("<ChallengeCard key={display.measurementId}");
+    expect(app).toContain("<ViralPanel key={`viral-${display.measurementId}`}");
+    expect(app).toContain("<ChallengeCard key={`challenge-${display.measurementId}`}");
   });
 
   test("점수 상세 텍스트는 박스 1 안에만, 메인엔 점수+팩폭+오늘 상태만", () => {
