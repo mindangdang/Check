@@ -7,7 +7,7 @@ import { buildLocalAdvice, type StylingProfile } from "./advisor";
 import { canonicalJsonStringify, sha256Hex } from "./learnedEngine";
 
 export const CONTENT_SCHEMA_VERSION = "content-1.3.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.3.2";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.4.0";
 
 /* ---------- Style / Tag Registry ---------- */
 export interface StyleDef { styleId: string; displayName: string; description: string; visualCharacteristics: string[]; hairReferences: string[]; makeupReferences: string[]; outfitReferences: string[]; referenceAssetIds: string[]; compatibleTags: string[]; }
@@ -474,7 +474,11 @@ export function buildContentPrompt(
     `허용 region: ${CONTENT_REGION_IDS.join(", ")}`,
     desiredStyleId ? `사용자 추구미: ${JSON.stringify(desiredStyleId)} (불가능하다고 단정 금지, 도달 방법 제시)` : "추구미 미선택: 추천만 제시, 임의 단정 금지",
     "키워드는 실제 관찰 근거가 있는 것만 2~4개. 근거 없으면 tags를 줄이고 status=partial.",
-    "잠재력 해금: 가장 인상적인 특징, 가려지는 이유, 즉각 행동, 예상 시각 효과, 소요 시간(15~300초).",
+    "세부 얼굴 관찰: 사진에서 충분히 보이는 영역만 선별해 관찰하라. 눈(눈꺼풀 개방도·눈매 방향·나른하거나 졸려 보이는 인상·시선·눈 주변 선명도), 눈썹(형태·숱·정돈·눈과의 거리·앞머리 가림), 눈 밑(그림자·색 대비·피곤해 보이는 인상), 코(시각적 입체감·그림자·원근 왜곡), 입술(혈색·색 대비·건조해 보이는 표현·입 주변 긴장), 얼굴형(윤곽·볼륨감·헤어와의 조화), 얼굴 여백(이목구비 배치·헤어/구도에 따른 인상), 피부(붉은기·유분광·질감), 표정(시선·입 주변 긴장·자연스러운 인상), 전체 인상(나른함·청량함·시크함·부드러움·선명함·담백함). 모든 영역을 강제로 나열하지 말고 가장 유의미한 것만 골라라.",
+    "관찰과 해석 구분: 현재 사진에서 보이는 시각적 특징, 본래 특징일 가능성, 일시적 표정/상태 영향, 조명·각도·원근·헤어 영향, 단일 사진으로 판단 어려운 부분을 구분하라. 졸려 보인다는 관찰을 수면 부족·건강·질환으로 단정하지 마라. 얼굴 특징 자체를 결점으로 규정하지 말고, 원하는 인상에 따라 매력으로 활용하거나 다르게 표현하는 방법을 제시하라. 측정되지 않은 특징을 측정값처럼 주장하지 마라.",
+    "잠재력 해금(potentialUnlocks): 일반적인 칭찬 금지. 구체적인 얼굴 특징 + 실제 관찰 근거 + 그 특징이 만드는 매력적인 인상 + 매력이 가려지는 이유(있다면) + 활용/강조 방법을 담아라. 예: 가로로 긴 눈매와 낮은 눈꺼풀 개방도는 무심하고 여유로운 분위기, 부드럽게 이어지는 턱선은 편안하고 담백한 인상, 과하게 강조되지 않은 이목구비 배치는 미니멀하고 세련된 분위기로 해석할 수 있다. 단, 실제 관찰 근거 없이 예시를 복사하지 마라. 무조건적 칭찬·타인 반응 단정 금지.",
+    "topFixes는 일반적인 헤어 정리·조명 변경보다 이목구비와 현재 표현 상태에 근거한 개인화 조언을 우선하라. 각 항목: 구체적 개선 포인트, 관찰 근거, 현재 인상에 미치는 영향, 즉시 실행 단계, 예상 시각 변화, 소요 시간. 예: 앞머리 그림자가 눈을 가려 나른함이 강조되면 앞머리를 살짝 들어 올리고 시선을 렌즈에 맞추기, 눈썹이 가려져 이목구비가 흐리면 가르마를 벌려 눈썹 일부 노출하기, 입술 색 대비가 약하면 선호에 맞는 자연스러운 혈색 립 활용하기. 관찰되지 않은 특징을 복사하거나 개선 불필요한 특징을 억지로 찾지 마라. 조명/각도 조언은 실제 문제가 관찰되거나 더 효과적일 때만 우선하라. 같은 원인을 표현만 바꿔 반복하지 마라.",
+    "일관성: 숨은 느좋력과 topFixes 해석이 모순되지 않게 하라. 같은 특징(예: 나른한 눈매)은 매력으로 설명하되, 더 또렷한 인상을 원할 때의 표현 방법만 topFixes에 제시하라. 타고난 특징을 교정해야 한다는 전제, 부정적 자기인식 강화, 성형·시술·약물 권유 금지.",
     "topFixes 상태 계약: 근거 있는 수정이 3개면 topFixesStatus=complete, 1~2개뿐이면 partial(억지로 3개를 채우지 마라), 사진으로 판단 불가면 unassessable이고 topFixes는 빈 배열. 각 항목은 관찰 근거, 1~4단계 실행 방법, 예상 시각 효과, 소요 시간(15~300초), region을 포함하고 서로 중복되는 행동은 넣지 마라.",
     "status 계약: success는 topFixes 3개일 때만. unassessable이면 topFixes/potentialUnlocks/styleRecommendations/tags/currentStyle.styleIds를 모두 비우고 촬영 조건 개선 안내는 cameraAnalysis.recommendations와 limitations에만 쓴다. 그 외 부분적이면 status=partial.",
     "카메라 분석: 각도/프레이밍/조명/그림자/선명도 관찰 근거로만 판정. 낮은 점수로 카메라 문제 추론 금지.",
@@ -562,18 +566,24 @@ export function rankFixes(candidates: Fix[], context: AdviceMetricContext, profi
     const category = fix.region === "outfit" ? "fashion" : fix.region;
     if (profile?.excludedCategories.includes(category) ||
         (profile?.availableTimeSeconds && fix.estimatedSeconds > profile.availableTimeSeconds)) continue;
+    const metricRefs = fix.metricRefs?.length ? fix.metricRefs : null;
+    const featureRefs = fix.featureRefs?.length ? fix.featureRefs : null;
     const relevant = Object.entries(context.metrics).filter(([id, metric]) => {
       const def = METRIC_REGISTRY.find(m => m.metricId === id);
       return def && regionCategories[fix.region!]?.includes(def.categoryId) &&
-        (!fix.metricRefs || fix.metricRefs.includes(id)) &&
-        (!fix.featureRefs || metric.featureRefs?.some(k => fix.featureRefs!.includes(k)));
+        (!metricRefs || metricRefs.includes(id)) &&
+        (!featureRefs || metric.featureRefs?.some(k => featureRefs.includes(k)));
     });
-    if (fix.metricRefs?.some(ref => !relevant.some(([id]) => id === ref)) ||
-        fix.featureRefs?.some(ref => !relevant.some(([, m]) => m.featureRefs?.includes(ref)))) continue;
+    if (metricRefs?.some(ref => !relevant.some(([id]) => id === ref)) ||
+        featureRefs?.some(ref => !relevant.some(([, m]) => m.featureRefs?.includes(ref)))) continue;
     const gap = relevant.reduce((n, [, m]) => n + (100 - m.score!) * (m.effectiveWeight ?? 0) * (m.reliability ?? 0), 0);
     const feasible = fix.actionability === "high" ? 1 : fix.actionability === "low" ? 0.4 : 0.7;
     const confidence = fix.confidence === "high" ? 1 : fix.confidence === "medium" ? 0.7 : 0.4;
-    const priority = (gap + (fix.metricRefs || fix.featureRefs ? 0 : 1)) * feasible * confidence /
+    // 세부 이목구비 관찰(눈·눈썹·눈밑·코·입술·윤곽)을 일반 조언보다 우선.
+    // Metric에 직접 대응하지 않는 유효한 얼굴 관찰도 후보가 될 수 있다.
+    const specificity = ["eye", "brow", "underEye", "lip", "nose", "jaw", "contour", "cheek"].includes(fix.region) ? 1.5
+      : ["hair", "skin", "neck"].includes(fix.region) ? 1 : 0.6;
+    const priority = (gap + (metricRefs || featureRefs ? 0.5 : 1)) * specificity * feasible * confidence /
       (1 + fix.estimatedSeconds / 300);
     if (priority > 0) ranked.push({ fix, priority });
   }

@@ -779,13 +779,21 @@ class Worker:
     def scoring_ready(self) -> bool:
         return self.encoder_ready and self.artifact is not None and not self.reasons
 
+    @property
+    def vnext_ready(self) -> bool:
+        # A VNextRuntime shell without a validated head (no --vnext-head)
+        # cannot predict anything; it must not make analyze() return an
+        # empty "ok". Artifact absence stays fail-closed model_unavailable.
+        return self.encoder_ready and self.vnext is not None \
+            and self.vnext.head is not None
+
     def health(self) -> dict:
         return {
             "alive": True,
             "ready": self.scoring_ready,
             "encoderReady": self.encoder_ready,
             "scoringReady": self.scoring_ready,
-            "vnextReady": self.encoder_ready and self.vnext is not None,
+            "vnextReady": self.vnext_ready,
             "vnextApproved": self.encoder_ready and bool(self.vnext and self.vnext.approved),
             "vnextHead": self.vnext.head["checksum"]["value"] if self.vnext and self.vnext.head else None,
             "warmedUp": self.warmed_up,
@@ -853,7 +861,7 @@ class Worker:
                              "message": "explicit server-inference consent required"}
             return finish(base)
 
-        if not self.scoring_ready and not (self.encoder_ready and self.vnext):
+        if not self.scoring_ready and not self.vnext_ready:
             # Do not decode/process a photo we cannot score.
             base["error"] = {
                 "code": "model_unavailable",
@@ -873,7 +881,7 @@ class Worker:
         cropped = img.crop(box)
         pixel_values = preprocess(cropped, self.contract)
         embedding, norm_before, inference_ms = self._run_encoder(pixel_values)
-        if self.vnext:
+        if self.vnext_ready:
             try:
                 base["vnext"] = self.vnext.predict(embedding)
             except Exception:

@@ -1076,7 +1076,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     if (result.requestId !== job.id) bad("requestId mismatch");
     if (result.status === "ok") {
       if (result.score === null) {
-        if (!result.vnext || !lastHealth?.vnextReady) bad("missing prediction");
+        if (!result.vnext || !result.vnext.headChecksum || !lastHealth?.vnextReady || !lastHealth?.vnextHead) bad("missing prediction");
       } else if (!lastHealth?.scoringReady || !Number.isFinite(result.score)
           || result.score < 0 || result.score > 100) bad("score out of range");
       if (result.vnext && (!lastHealth?.vnextReady ||
@@ -1113,7 +1113,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
         return;
       }
       lastHealth = health;
-      if (!health.scoringReady && !health.vnextReady) {
+      if (!health.scoringReady && !(health.vnextReady && health.vnextHead)) {
         // Do not send the photo to a worker that cannot score it.
         settleJob(job, syntheticResult(job, "model_unavailable", "model_unavailable",
           health.reasons.join("; ") || "scoring model unavailable"));
