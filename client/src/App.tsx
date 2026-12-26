@@ -2613,7 +2613,7 @@ export function App() {
   const [confirmDeletePersonalization, setConfirmDeletePersonalization] =
     useState(false);
   const [confirmDev, setConfirmDev] = useState(false);
-  const [historyRange, setHistoryRange] = useState<7 | 30>(7);
+  const [historyRange, setHistoryRange] = useState<7 | 30 | 0>(7);
   const [legalOpen, setLegalOpen] = useState<"terms" | "privacy" | null>(null);
   // 개발자 전용 경로: #/dev 해시로만 열린다 (일반 화면·하단 네비에 없음)
   const [devRoute, setDevRoute] = useState<boolean>(
@@ -2628,7 +2628,7 @@ export function App() {
   const recentChart = checks
     .filter((c) => {
       const d = dayDiff(c.dateKey, todayKey);
-      return d >= 0 && d < historyRange;
+      return historyRange === 0 ? d >= 0 : d >= 0 && d < historyRange;
     })
     .slice()
     .reverse();
@@ -3956,7 +3956,7 @@ export function App() {
     <div className="screen">
       <header className="screen-head">
         <h1>기록</h1>
-        <p>하루 대표 측정값 하나만 저장돼요. 사진은 저장하지 않아요.</p>
+        <p>예전의 나와 지금의 나, 뭐가 달라졌을까?</p>
       </header>
 
       <LongTermSection toast={toast} guest={guestSession} />
@@ -3967,7 +3967,7 @@ export function App() {
         <div className="section-head">
           <h2 id="historyTitle">느좋력 추이</h2>
           <div className="segmented" role="group" aria-label="기간 선택">
-            {([7, 30] as const).map((d) => (
+            {([7, 30, 0] as const).map((d) => (
               <button
                 key={d}
                 type="button"
@@ -3975,11 +3975,18 @@ export function App() {
                 className={historyRange === d ? "active" : ""}
                 onClick={() => setHistoryRange(d)}
               >
-                {d}일
+                {d === 0 ? "전체" : `${d}일`}
               </button>
             ))}
           </div>
         </div>
+        {recentChart.length > 0 && (
+          <div className="mock-stats">
+            <div><span>평균</span><b>{Math.round(recentChart.reduce((a,c)=>a+c.score,0)/recentChart.length)}<small>점</small></b></div>
+            <div><span>최고</span><b>{Math.max(...recentChart.map(c=>c.score))}<small>점</small></b></div>
+            <div><span>최근</span><b>{recentChart[recentChart.length-1]!.score}<small>점</small></b></div>
+          </div>
+        )}
         {checks.length === 0 ? null : trend && trend.n30 >= 3 ? (
           <p className="evidence">
             최근 7일 평균 {trend.avg7 != null ? trend.avg7.toFixed(1) : "-"}점
@@ -4034,12 +4041,11 @@ export function App() {
         ) : (
           <>
             {recentChart.length > 0 ? (
-              <details className="fold chart-fold">
-                <summary>느좋력 그래프 보기</summary>
+              <div className="chart-wrap">
                 <div
                   className={"chart" + (historyRange === 30 ? " chart-dense" : "")}
                   role="img"
-                  aria-label={`최근 ${historyRange}일 느좋력 그래프`}
+                  aria-label="느좋력 그래프"
                 >
                   {recentChart.map((c, idx) => (
                     <div key={c.id} className="chart-col">
@@ -4067,9 +4073,9 @@ export function App() {
                     </span>
                   ))}
                 </div>
-              </details>
+              </div>
             ) : (
-              <div className="empty">최근 {historyRange}일 기록이 없어요.</div>
+              <div className="empty">이 기간 기록이 없어요.</div>
             )}
             <ul className="history-list">
               {checks.slice(0, 14).map((c) => (
@@ -4102,7 +4108,7 @@ export function App() {
                         {verdictForRecordAt(checks.indexOf(c))}
                       </span>
                     </span>
-                    <b>{c.score}점</b>
+                    <span className="hist-score"><b>{c.score}</b>{(() => { const i = checks.indexOf(c); const prev = checks[i+1]; if (!prev) return <small>–</small>; const d = c.score - prev.score; return <small className={d>0?"up":""}>{d>0?`▲ ${d}`:d<0?`▼ ${-d}`:"–"}</small>; })()}</span>
                   </button>
                   {confirmDeleteId === c.id ? (
                     <button
@@ -4152,7 +4158,7 @@ export function App() {
     <div className="screen">
       <header className="screen-head">
         <h1>MY</h1>
-        <p>취향과 동의, 내 데이터를 여기서 관리해요.</p>
+        <p>내 정보와 설정을 관리해요</p>
       </header>
 
       <section className="section" aria-labelledby="profileTitle">
@@ -4518,7 +4524,7 @@ export function App() {
         )}
       </div>
       </details>
-
+      <p className="mock-version">Check 1.0.0</p>
       <footer className="home-footer">{legalLinks}</footer>
     </div>
   );

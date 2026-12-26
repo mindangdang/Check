@@ -310,8 +310,9 @@ describe("frontend wiring (static)", () => {
     expect(appTsx).toContain("학습형 점수");
     expect(appTsx).toContain("analyzeInference");
   });
-  test("그래프 접기 + 장기기록 섹션 + 결과 순서", () => {
-    expect(appTsx).toContain("chart-fold");
+  test("그래프 노출(목업) + 장기기록 섹션 + 결과 순서", () => {
+    expect(appTsx).toContain("chart-wrap");
+    expect(appTsx).toContain("mock-stats");
     expect(appTsx).toContain("<LongTermSection");
     const core = longTermTsx.indexOf("<h3>핵심 답변</h3>");
     const top3 = longTermTsx.indexOf("<h3>변화 TOP 3</h3>");
