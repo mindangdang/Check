@@ -102,7 +102,7 @@ function RecommendationCard({
   };
   if (sent === "exclude") {
     return (
-      <article className="advice-rec">
+      <article className="advice-rec hr-top3-item">
         <p className="advice-feedback-done" role="status">
           알겠어요. 이 영역 추천은 앞으로 줄일게요.
         </p>
@@ -110,24 +110,18 @@ function RecommendationCard({
     );
   }
   return (
-    <article className="advice-rec">
-      <div className="advice-rec-head">
-        {rank != null && <span className="advice-rank">{rank}</span>}
-        <div className="advice-rec-title">
-          <b>{rec.title}</b>
-          <p className="advice-meta">
-            {recommendationCategoryLabel(rec.category)}
-            {rec.targetRegion ? ` · ${rec.targetRegion}` : ""}
-            {rec.estimatedTimeSeconds != null
-              ? ` · 약 ${timeLabel(rec.estimatedTimeSeconds)}`
-              : ""}
-          </p>
-        </div>
-      </div>
+    <article className="advice-rec hr-top3-item">
+      {rank != null && <span className="hr-top3-rank">{rank}</span>}
+      <div className="hr-top3-txt">
+        <p className="hr-top3-t1">{rec.title}</p>
+        <p className="advice-meta hr-top3-meta">
+          {recommendationCategoryLabel(rec.category)}
+          {rec.targetRegion ? ` · ${rec.targetRegion}` : ""}
+        </p>
       {rec.personalizationReason ? (
         <p className="advice-personal">{rec.personalizationReason}</p>
       ) : null}
-      {rec.reason ? <p className="advice-reason">{rec.reason}</p> : null}
+      {rec.reason ? <p className="advice-reason hr-top3-t2">{rec.reason}</p> : null}
       {Array.isArray(rec.instructions) && rec.instructions.length > 0 && (
         <ol className="advice-steps">
           {rec.instructions.map((s) => (
@@ -181,6 +175,12 @@ function RecommendationCard({
             ))}
           </div>
         ))}
+      </div>
+      {rec.estimatedTimeSeconds != null && (
+        <span className="hr-top3-time">
+          {timeLabel(rec.estimatedTimeSeconds)}
+        </span>
+      )}
     </article>
   );
 }
@@ -254,13 +254,16 @@ export function AdvisorPanel({
     vision.phase === "VISION_PENDING" || vision.phase === "VISION_RUNNING";
 
   return (
-    <div className="advisor glass-card">
-      <h3 className="advisor-title">
-        바로 바꿔볼 부분 TOP 3
-        <span className="advice-source">
-          {vision.advice ? "AI 맞춤 반영" : "기본 분석 기준"}
+    <section
+      className="advisor hr-glass hr-top3-card"
+      aria-label="바로 바꿔볼 부분 TOP 3"
+    >
+      <div className="hr-sec-head">
+        <h3 className="hr-sec-title">지금 고칠 것 TOP 3</h3>
+        <span className="hr-sec-note">
+          {vision.advice ? "AI 맞춤" : "기본 분석"}
         </span>
-      </h3>
+      </div>
       {vision.advice && (
         <p className="advice-context">
           AI 맞춤은 아래 추천에만 반영돼요. 대표 점수는 기본 분석 그대로예요.
@@ -290,7 +293,7 @@ export function AdvisorPanel({
       )}
 
       {top3.length > 0 ? (
-        <div className="advice-list">
+        <div className="advice-list hr-top3">
           {top3.map((r, i) => (
             <RecommendationCard
               key={r.category + r.title}
@@ -428,6 +431,6 @@ export function AdvisorPanel({
         </div>
       )}
 
-    </div>
+    </section>
   );
 }

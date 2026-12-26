@@ -29,6 +29,7 @@ import {
   MODEL_VERSION,
   NEUJOH_CATEGORY_LABELS,
   ablationScores,
+  addDays,
   buildFaceScoreResult,
   clamp,
   dateKeyOf,
@@ -335,6 +336,22 @@ function dateLabel(dateKey: string): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+/** 결과 상단 날짜: "12월 26일 토요일 · 오늘" (과거 기록은 날짜만) */
+function resultWhenLabel(dateKey: string, todayKey: string): string {
+  const d = new Date(`${dateKey}T00:00:00`);
+  const weekday = ["일", "월", "화", "수", "목", "금", "토"][d.getDay()];
+  const base = `${d.getMonth() + 1}월 ${d.getDate()}일 ${weekday}요일`;
+  return dateKey === todayKey ? `${base} · 오늘` : base;
+}
+
+/** 최근 기록 상대 날짜: 오늘/어제/그 외 M/D */
+function relativeDayLabel(dateKey: string, todayKey: string): string {
+  const diff = dayDiff(dateKey, todayKey);
+  if (diff === 0) return "오늘";
+  if (diff === 1) return "어제";
+  return dateLabel(dateKey);
+}
+
 function CountUp({ target }: { target: number }) {
   const [value, setValue] = useState(0);
   useEffect(() => {
@@ -354,6 +371,26 @@ function CountUp({ target }: { target: number }) {
     return () => cancelAnimationFrame(raf);
   }, [target]);
   return <>{value}</>;
+}
+
+/** 점수 바 (목업 .bar): 0에서 점수 너비까지 채워진다 */
+function ScoreBar({ score }: { score: number }) {
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const raf = requestAnimationFrame(() =>
+      setWidth(clamp(score, 0, 100)),
+    );
+    return () => cancelAnimationFrame(raf);
+  }, [score]);
+  return (
+    <div
+      className="hr-bar"
+      role="img"
+      aria-label={`느좋력 ${score}점 (100점 만점)`}
+    >
+      <i style={{ width: `${width}%` }} />
+    </div>
+  );
 }
 
 function CauseBar({
@@ -819,6 +856,9 @@ export function App() {
   );
   const [viewingId, setViewingId] = useState<number | null>(null);
   const resultRef = useRef<HTMLElement | null>(null);
+  // 홈/결과는 별도 화면이다. 새 세션 결과가 나오면 결과 화면을 열고,
+  // 결과 상단 "홈"으로 돌아가면 세션은 유지한 채 홈을 보여준다.
+  const [resultOpen, setResultOpen] = useState(true);
 
   // 카메라 환경 진단: 성공 기준은 팝업 표시가 아니라 스트림 확보와
   // preview 재생이다. 정책 차단 여부 등은 실패 후 원인 구분에만 쓴다.
@@ -848,6 +888,15 @@ export function App() {
     stylingOnly: boolean;
   } | null>(null);
   const cameraGenRef = useRef(0);
+
+  const sessionMeasurementId = session?.measurementId ?? null;
+  useEffect(() => {
+    if (sessionMeasurementId) setResultOpen(true);
+  }, [sessionMeasurementId]);
+  // 카메라/분석 오류는 홈의 재시도 버튼과 함께 보여준다
+  useEffect(() => {
+    if (cameraError || analysisError) setResultOpen(false);
+  }, [cameraError, analysisError]);
 
   const invalidate = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ["checks"] }),
@@ -2745,32 +2794,31 @@ export function App() {
       toast("AI 맞춤 스타일링을 켰어요. 다음 촬영부터 적용돼요");
     }
   };
+  // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
+  // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
+  const aiOn = visionConfigured && visionConsent;
+  const aiNote = !visionConfigured
+    ? "지금은 AI 맞춤 분석을 준비 중이에요"
+    : guestSession && !aiOn
+      ? "AI 맞춤은 로그인 후 이용할 수 있어요. 기본 분석은 바로 가능해요"
+      : aiOn
+        ? inferenceScoringReady()
+          ? "AI 맞춤을 켜면 결과 화면에서 직접 요청할 때만 분석해요"
+          : "AI 맞춤을 켜면 고칠 것 TOP 3까지 받아요"
+        : "AI 맞춤 없이 점수만 빠르게 확인해요";
   const aiToggle = (
-    <div className="ai-toggle-row">
-      <div className="ai-toggle-text">
-        <b>AI 맞춤 스타일링</b>
-        <span>
-          {!visionConfigured
-            ? "지금은 AI 맞춤 분석을 준비 중이에요"
-            : visionConsent
-              ? inferenceScoringReady()
-                ? "켜짐 · 결과 화면에서 직접 요청할 때만 분석해요"
-                : "켜짐 · 헤어·메이크업·분위기까지 봐요"
-              : "꺼짐 · 기본 분석만 기기 안에서 해요"}
-        </span>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={visionConfigured && visionConsent}
-        aria-label="AI 맞춤 스타일링"
-        disabled={!visionConfigured}
-        className={"switch" + (visionConfigured && visionConsent ? " on" : "")}
-        onClick={() => handleAiToggle(!visionConsent)}
-      >
-        <span className="switch-knob" aria-hidden="true" />
-      </button>
-    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={aiOn}
+      aria-label="AI 맞춤 스타일링"
+      disabled={!visionConfigured}
+      className="hr-ai-toggle"
+      onClick={() => handleAiToggle(!visionConsent)}
+    >
+      <span className="hr-ai-lbl">AI 맞춤</span>
+      <span className="hr-ai-switch" aria-hidden="true" />
+    </button>
   );
   const scoringToggle = inferenceEnabled() ? (
     <div className="ai-toggle-row">
@@ -2863,21 +2911,77 @@ export function App() {
       ? punchlineFor(display)
       : null;
 
+  /* 평소/최고/최근 7일: 같은 산정 방식(scoreKind) 기록만 비교한다.
+   * 가짜 데이터 없음 — 기록이 없으면 평소 값은 null로 비워둔다. */
+  const comparableRecords = display
+    ? checks.filter(
+        (c) => c.scoreKind === display.scoreKind && !c.corrupt,
+      )
+    : [];
+  const priorRecords = display
+    ? comparableRecords.filter((c) => c.dateKey !== display.dateKey)
+    : [];
+  const usualScore =
+    priorRecords.length > 0
+      ? Math.round(
+          priorRecords.reduce((s, c) => s + c.score, 0) / priorRecords.length,
+        )
+      : null;
+  const bestScore =
+    display?.score != null
+      ? Math.max(display.score, ...comparableRecords.map((c) => c.score))
+      : null;
+  const displayDateKey = display?.dateKey ?? todayKey;
+  const weekDays = Array.from({ length: 7 }, (_, i) => {
+    const dateKey = addDays(displayDateKey, i - 6);
+    const record =
+      comparableRecords.find((c) => c.dateKey === dateKey) ?? null;
+    const score =
+      dateKey === displayDateKey && display?.score != null
+        ? display.score
+        : (record?.score ?? null);
+    return { dateKey, score, isDisplayDay: dateKey === displayDateKey };
+  });
+  const weekScores = weekDays
+    .map((d) => d.score)
+    .filter((s): s is number => s != null);
+  const weekRank =
+    display?.score != null && weekScores.length > 1
+      ? weekScores.filter((s) => s > (display.score ?? 0)).length + 1
+      : null;
+
   const resultSection = display ? (
     <section
-      className="result"
+      className="result hr-result"
       aria-labelledby="resultTitle"
       ref={resultRef}
     >
-      <h2 id="resultTitle" className="result-title">
+      <h2 id="resultTitle" className="sr-only">
         {viewingRecord
           ? `${dateLabel(viewingRecord.dateKey)} 기록`
           : scanning
             ? "분석 중이에요"
             : "오늘 결과"}
       </h2>
+      <div className="hr-result-top">
+        <button
+          type="button"
+          className="hr-back"
+          onClick={() => {
+            if (viewingRecord) setViewingId(null);
+            else setResultOpen(false);
+            window.scrollTo({ top: 0 });
+          }}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7" /></svg>
+          {viewingRecord ? "기록" : "홈"}
+        </button>
+        <span className="hr-when">
+          {resultWhenLabel(displayDateKey, todayKey)}
+        </span>
+      </div>
       {displayImg && scanning && (
-        <div className="photo-box scanning">
+        <div className="hr-photo scanning">
           <img src={displayImg} alt="분석한 얼굴 사진" />
           <div className="scanline" />
         </div>
@@ -2917,11 +3021,84 @@ export function App() {
         </div>
       ) : (
         <>
-          {/* 1. 사진 */}
+          {/* 1. 사진 (공유 버튼/chip) */}
           {displayImg && (
-            <div className="glass-card photo-card">
-              <div className="photo-box">
-                <img src={displayImg} alt="분석한 얼굴 사진" />
+            <div className="hr-photo">
+              <img src={displayImg} alt="분석한 얼굴 사진" />
+              <span className="hr-photo-chip">
+                {session?.stylingOnly
+                  ? "고친 뒤 사진"
+                  : session?.awaitingSaveConfirm
+                    ? "날짜 미확인 사진"
+                    : "방금 체크한 사진"}
+              </span>
+              <button
+                type="button"
+                className="hr-photo-share"
+                aria-label="공유 카드 만들기"
+                aria-expanded={shareOpen}
+                onClick={() => setShareOpen(true)}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 15V4" /><path d="m7.5 8 4.5-4.5L16.5 8" /><path d="M5 13v6a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-6" /></svg>
+              </button>
+            </div>
+          )}
+          {shareOpen && (
+            <div className="share-sheet hr-share-sheet" role="dialog" aria-label="공유 미리보기">
+              <b>이렇게 공유돼요</b>
+              <p className="evidence">
+                오늘 느좋력 {display.score}점 · {verdictOf(display)}
+                {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
+                {shareIncludePhoto && displayImg
+                  ? " · 얼굴 사진 포함"
+                  : " · 사진 없이 점수만"}
+              </p>
+              <div className="chips" role="group" aria-label="공유 카드 포맷">
+                <button
+                  type="button"
+                  className="chip"
+                  aria-pressed={shareFormat === "story-9x16"}
+                  onClick={() => setShareFormat("story-9x16")}
+                >
+                  9:16 스토리
+                </button>
+                <button
+                  type="button"
+                  className="chip"
+                  aria-pressed={shareFormat === "square-1x1"}
+                  onClick={() => setShareFormat("square-1x1")}
+                >
+                  1:1 피드
+                </button>
+              </div>
+              {displayImg && (
+                <label className="eval-consent">
+                  <input
+                    type="checkbox"
+                    checked={shareIncludePhoto}
+                    onChange={(e) => setShareIncludePhoto(e.target.checked)}
+                  />
+                  얼굴 사진도 포함하기
+                </label>
+              )}
+              <div className="row">
+                <button
+                  className="btn btn-primary btn-small"
+                  type="button"
+                  onClick={() => {
+                    setShareOpen(false);
+                    void shareResult();
+                  }}
+                >
+                  공유하기
+                </button>
+                <button
+                  className="link-btn"
+                  type="button"
+                  onClick={() => setShareOpen(false)}
+                >
+                  취소
+                </button>
               </div>
             </div>
           )}
@@ -2967,34 +3144,62 @@ export function App() {
 
           {/* 2. 오늘 사진 찍으면? */}
           {forecastFor(display) && (
-            <section className="selfie-forecast glass-card" aria-label="셀카 예상">
-              <span className="selfie-forecast-label">오늘 사진 찍으면?</span>
-              <b>{forecastFor(display)?.headline}</b>
-              <p>{forecastFor(display)?.evidence}</p>
-              <p className="selfie-forecast-tip">
-                팁: {forecastFor(display)?.tip}
+            <section
+              className="selfie-forecast hr-glass hr-forecast"
+              aria-label="셀카 예상"
+            >
+              <p className="hr-forecast-q">오늘 사진 찍으면?</p>
+              <p className="hr-forecast-a">{forecastFor(display)?.headline}</p>
+              <p className="hr-forecast-sub">
+                {forecastFor(display)?.evidence} 팁:{" "}
+                {forecastFor(display)?.tip}
               </p>
             </section>
           )}
 
           {/* 3. 점수 + 점수 자세히 보기 */}
-          <section className="glass-card score-card" aria-label="느좋력 점수">
-            <div className="score-row">
-              <span className="score-num">
-                <CountUp target={display.score ?? 0} />
-              </span>
-              <span className="score-unit">점</span>
-              {scoreDelta != null && scoreDelta !== 0 && (
-                <span className="delta">
-                  지난 기록보다 {scoreDelta > 0 ? "+" : ""}
-                  {scoreDelta}점
-                </span>
-              )}
-              {resultCondition && <span className="delta">{resultCondition}</span>}
+          <section
+            className="hr-glass hr-score score-card"
+            aria-label="느좋력 점수"
+          >
+            <div className="hr-score-card">
+              <div className="hr-score-num">
+                <p className="hr-score-n">
+                  <CountUp target={display.score ?? 0} />
+                </p>
+                <p className="hr-score-u">느좋력</p>
+              </div>
+              <div className="hr-score-side">
+                <p className="verdict">{verdictOf(display)}</p>
+                <ScoreBar score={display.score ?? 0} />
+                <div className="hr-bar-meta">
+                  <span>
+                    {usualScore != null
+                      ? `평소 ${usualScore}`
+                      : "평소 기록 없음"}
+                  </span>
+                  <span>
+                    {bestScore != null ? `최고 ${bestScore}` : ""}
+                  </span>
+                </div>
+                {(scoreDelta != null && scoreDelta !== 0) ||
+                resultCondition ? (
+                  <p className="hr-score-delta">
+                    {scoreDelta != null && scoreDelta !== 0
+                      ? `지난 기록보다 ${scoreDelta > 0 ? "+" : ""}${scoreDelta}점`
+                      : ""}
+                    {scoreDelta != null &&
+                    scoreDelta !== 0 &&
+                    resultCondition
+                      ? " · "
+                      : ""}
+                    {resultCondition ?? ""}
+                  </p>
+                ) : null}
+              </div>
             </div>
-            <p className="verdict">{verdictOf(display)}</p>
             {display.scoreKind !== "basic" && (
-              <p className="verdict-sub">
+              <p className="verdict-sub hr-verdict-sub">
                 {display.scoreKind === "learned"
                   ? "검증된 학습형 모델이 산정한 느좋력이에요."
                   : display.scoreKind === "enhanced"
@@ -3125,46 +3330,6 @@ export function App() {
 
           </section>
 
-          {/* 4. 평소와 비교 */}
-          <section className="glass-card compare-card" aria-label="평소와 비교">
-            <h3 className="glass-card-title">평소와 비교</h3>
-            {isNum(display.conditionScore) ? (
-              <>
-                <p className="evidence">
-                  개인 컨디션 {Math.round(display.conditionScore)}점 (평소 =
-                  75점). 느좋력과는 따로 보는 값이에요.
-                </p>
-                {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
-                  (k, i) => {
-                    const s = display.categories[k];
-                    if (!isNum(s)) return null;
-                    return (
-                      <CauseBar
-                        key={k}
-                        name={`${CONFIG.categoryLabels[k]} 컨디션`}
-                        pctText={`${Math.round(s)}점`}
-                        widthPct={s}
-                        evidence={
-                          s < 75
-                            ? "평소보다 낮게 측정됐어요."
-                            : "평소 수준 이상으로 측정됐어요."
-                        }
-                        tone={i}
-                      />
-                    );
-                  },
-                )}
-              </>
-            ) : (
-              <p className="evidence">
-                서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면 평소
-                대비 변화를 비교할 수 있어요 (현재{" "}
-                {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}/
-                {CONFIG.baseline.requiredDays}일).
-              </p>
-            )}
-          </section>
-
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
           {!viewingRecord && session?.advice && (
@@ -3181,7 +3346,7 @@ export function App() {
           )}
           {!viewingRecord && inference?.applied ? (
             <section
-              className="glass-card inference-card"
+              className="hr-glass inference-card"
               aria-label="학습형 점수 적용 안내"
             >
               <h4 className="advisor-h4">학습형 점수</h4>
@@ -3195,7 +3360,7 @@ export function App() {
             </section>
           ) : !viewingRecord && inference ? (
             <section
-              className="glass-card inference-card"
+              className="hr-glass inference-card"
               aria-label="학습형 점수 (실험)"
             >
               <h4 className="advisor-h4">학습형 점수 (실험)</h4>
@@ -3239,7 +3404,7 @@ export function App() {
             visionConfigured &&
             !guestSession && (
               <section
-                className="glass-card"
+                className="hr-glass"
                 aria-label="AI 맞춤 스타일링 명시 요청"
               >
                 <p className="evidence">
@@ -3267,7 +3432,7 @@ export function App() {
 
           {/* before / after */}
           {!viewingRecord && stylingBefore && session?.stylingOnly && (
-            <div className="before-after glass-card">
+            <div className="before-after hr-glass">
               <h4 className="advisor-h4">고치기 전후</h4>
               <div className="ba-grid">
                 <figure>
@@ -3341,12 +3506,153 @@ export function App() {
             </div>
           )}
 
-          {/* 공유 / 기록 */}
-          <div className="result-actions">
+          {/* 5. 고치고 다시 체크 */}
+          <button
+            className="hr-recheck"
+            type="button"
+            disabled={busy || cameraOpening}
+            onClick={() =>
+              requireGender(() =>
+                viewingRecord ? void openCamera() : recaptureAfterFix(),
+              )
+            }
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3v4h-4" /></svg>
+            {cameraOpening ? "카메라 권한 확인 중…" : "고치고 다시 체크"}
+          </button>
+          {/* 6. 평소와 비교 (고치고 다시 체크 아래, 최근 7일 실데이터) */}
+          <section
+            className="hr-glass hr-compare compare-card"
+            aria-label="평소와 비교"
+          >
+            <div className="hr-sec-head">
+              <h3 className="hr-sec-title">평소와 비교</h3>
+              <span className="hr-sec-note">최근 7일</span>
+            </div>
+            <p className="hr-compare-headline">
+              {usualScore != null && display.score != null ? (
+                display.score === usualScore ? (
+                  <>평소와 <b>같은 점수예요.</b></>
+                ) : (
+                  <>
+                    평소보다{" "}
+                    <b>
+                      {Math.abs(display.score - usualScore)}점{" "}
+                      {display.score > usualScore ? "높아요." : "낮아요."}
+                    </b>
+                  </>
+                )
+              ) : (
+                "아직 평소와 비교할 기록이 부족해요."
+              )}
+              {weekRank != null
+                ? weekRank === 1
+                  ? " 이번 주 가장 좋은 날이에요."
+                  : ` 이번 주 ${weekRank}번째로 좋은 날이에요.`
+                : ""}
+            </p>
+            <div
+              className="hr-week"
+              role="img"
+              aria-label={`최근 7일 느좋력: ${weekDays
+                .map(
+                  (d) =>
+                    `${relativeDayLabel(d.dateKey, todayKey)} ${
+                      d.score != null ? `${d.score}점` : "기록 없음"
+                    }`,
+                )
+                .join(", ")}`}
+            >
+              {weekDays.map((d) => (
+                <div
+                  key={d.dateKey}
+                  className={
+                    "hr-week-col" + (d.isDisplayDay ? " is-today" : "")
+                  }
+                >
+                  <i
+                    style={{
+                      height:
+                        d.score != null
+                          ? `${clamp(Math.round((d.score - 45) * 1.5), 6, 56)}px`
+                          : "6px",
+                    }}
+                  />
+                  <span>
+                    {d.dateKey === todayKey
+                      ? "오늘"
+                      : ["일", "월", "화", "수", "목", "금", "토"][
+                          new Date(`${d.dateKey}T00:00:00`).getDay()
+                        ]}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <p className="hr-compare-foot">
+              {[
+                usualScore != null ? `평소 평균 ${usualScore}점` : null,
+                bestScore != null ? `최고 ${bestScore}점` : null,
+                prevRecord && display.score != null
+                  ? `${relativeDayLabel(prevRecord.dateKey, todayKey)} ${prevRecord.score}점에서 ${
+                      display.score === prevRecord.score
+                        ? "같은 점수예요"
+                        : `${Math.abs(display.score - prevRecord.score)}점 ${
+                            display.score > prevRecord.score
+                              ? "올랐어요"
+                              : "내렸어요"
+                          }`
+                    }`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+            {isNum(display.conditionScore) ? (
+              <>
+                <p className="evidence">
+                  개인 컨디션 {Math.round(display.conditionScore)}점 (평소 =
+                  75점). 느좋력과는 따로 보는 값이에요.
+                </p>
+                {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
+                  (k, i) => {
+                    const s = display.categories[k];
+                    if (!isNum(s)) return null;
+                    return (
+                      <CauseBar
+                        key={k}
+                        name={`${CONFIG.categoryLabels[k]} 컨디션`}
+                        pctText={`${Math.round(s)}점`}
+                        widthPct={s}
+                        evidence={
+                          s < 75
+                            ? "평소보다 낮게 측정됐어요."
+                            : "평소 수준 이상으로 측정됐어요."
+                        }
+                        tone={i}
+                      />
+                    );
+                  },
+                )}
+              </>
+            ) : (
+              <p className="evidence">
+                서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면 평소
+                대비 변화를 비교할 수 있어요 (현재{" "}
+                {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}/
+                {CONFIG.baseline.requiredDays}일).
+              </p>
+            )}
+          </section>
+
+          {/* 공유 / 저장 / 기록 (핵심 순서 뒤 보조 액션) */}
+          <div className="result-actions hr-result-actions">
             <button
               className="btn btn-ghost btn-small"
               type="button"
-              onClick={() => setShareOpen(true)}
+              onClick={() => {
+                setShareOpen(true);
+                resultRef.current?.scrollIntoView({ block: "start" });
+              }}
             >
               공유
             </button>
@@ -3363,6 +3669,7 @@ export function App() {
               onClick={() => {
                 setViewingId(null);
                 setTab("history");
+                window.scrollTo({ top: 0 });
               }}
             >
               기록 보기
@@ -3370,81 +3677,10 @@ export function App() {
           </div>
           <button
             type="button"
-            className="link-btn"
+            className="link-btn hr-copy-btn"
             onClick={() => void copyResult()}
           >
             결과 문구 복사
-          </button>
-          {shareOpen && (
-            <div className="share-sheet" role="dialog" aria-label="공유 미리보기">
-              <b>이렇게 공유돼요</b>
-              <p className="evidence">
-                오늘 느좋력 {display.score}점 · {verdictOf(display)}
-                {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
-                {shareIncludePhoto && displayImg
-                  ? " · 얼굴 사진 포함"
-                  : " · 사진 없이 점수만"}
-              </p>
-              <div className="chips" role="group" aria-label="공유 카드 포맷">
-                <button
-                  type="button"
-                  className="chip"
-                  aria-pressed={shareFormat === "story-9x16"}
-                  onClick={() => setShareFormat("story-9x16")}
-                >
-                  9:16 스토리
-                </button>
-                <button
-                  type="button"
-                  className="chip"
-                  aria-pressed={shareFormat === "square-1x1"}
-                  onClick={() => setShareFormat("square-1x1")}
-                >
-                  1:1 피드
-                </button>
-              </div>
-              {displayImg && (
-                <label className="eval-consent">
-                  <input
-                    type="checkbox"
-                    checked={shareIncludePhoto}
-                    onChange={(e) => setShareIncludePhoto(e.target.checked)}
-                  />
-                  얼굴 사진도 포함하기
-                </label>
-              )}
-              <div className="row">
-                <button
-                  className="btn btn-primary btn-small"
-                  type="button"
-                  onClick={() => {
-                    setShareOpen(false);
-                    void shareResult();
-                  }}
-                >
-                  공유하기
-                </button>
-                <button
-                  className="link-btn"
-                  type="button"
-                  onClick={() => setShareOpen(false)}
-                >
-                  취소
-                </button>
-              </div>
-            </div>
-          )}
-          <button
-            className="btn btn-primary btn-recheck"
-            type="button"
-            disabled={busy || cameraOpening}
-            onClick={() =>
-              requireGender(() =>
-                viewingRecord ? void openCamera() : recaptureAfterFix(),
-              )
-            }
-          >
-            고치고 다시 체크
           </button>
         </>
       )}
@@ -3664,20 +3900,27 @@ export function App() {
       </details>
   );
 
-  const homeSection = (
-    <div className="screen">
-      <header className="home-head">
-        <p className="logo">외모정병러를 위한 외모체크 앱. 외출전, 셀카전 언제든</p>
-        <h1 className="home-title">오늘 나 좀 느좋?</h1>
-        <p className="home-sub">
-          사진 한 장으로 오늘 인상과 바로 바꿀 스타일링을 확인해요.
-        </p>
-      </header>
+  /* 홈 최근 기록 카드: 오늘 결과 > 마지막 기록 순, 없으면 숨긴다 */
+  const recentScore = todayDisplay?.score ?? latestRecord?.score ?? null;
+  const recentTitle =
+    todayDisplay?.score != null
+      ? `오늘 느좋력 ${todayDisplay.score}점`
+      : latestRecord
+        ? `${relativeDayLabel(latestRecord.dateKey, todayKey)} 느좋력 ${latestRecord.score}점`
+        : null;
+  const recentSub =
+    todayDisplay?.score != null
+      ? `${verdictOf(todayDisplay)}${
+          forecastFor(todayDisplay)
+            ? ` · ${forecastFor(todayDisplay)?.headline}`
+            : ""
+        }`
+      : trend?.avg7 != null
+        ? `최근 7일 평균 ${Math.round(trend.avg7)}점 · 오늘은 어떨까요?`
+        : "오늘은 어떨까요?";
 
-      <figure className="meme-hero">
-        <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
-      </figure>
-
+  const homeNotices = (
+    <>
       {runtimeConfig?.staging ? (
         <p className="hint" role="note">
           테스트 환경이에요. 기록은 임시 저장되어 서버 재시작 시 사라질 수
@@ -3709,36 +3952,10 @@ export function App() {
         </div>
       )}
 
-      <button
-        className="btn btn-primary btn-cta"
-        type="button"
-        disabled={busy || cameraOpening}
-        onMouseEnter={preloadModel}
-        onFocus={preloadModel}
-        onTouchStart={preloadModel}
-        onClick={() => requireGender(() => void openCamera())}
-      >
-        {cameraOpening ? "카메라 권한 확인 중…" : "지금 외모 check"}
-      </button>
-      <div className="photo-ai-row">
-      <button
-        className="btn btn-ghost btn-photo"
-        type="button"
-        disabled={busy}
-        onMouseEnter={preloadModel}
-        onFocus={preloadModel}
-        onTouchStart={preloadModel}
-        onClick={() => requireGender(() => galleryRef.current?.click())}
-      >
-        사진으로 check
-      </button>
-        <div className="ai-box ai-box-compact">
-          {aiToggle}
-          {scoringToggle}
-        </div>
-      </div>
-      {aiDetails}
-
+    </>
+  );
+  const homeErrors = (
+    <>
       {cameraOpening && (
         <div className="notice" role="status">
           카메라 권한을 확인하고 있어요.
@@ -3898,36 +4115,115 @@ export function App() {
         </div>
       )}
 
-      {!viewingRecord && resultSection}
-
-      {todayDisplay?.score != null && !session && (
-        <button
-          type="button"
-          className="today-recent"
-          onClick={() => setTab("history")}
-        >
-          <span>
-            <b>오늘 느좋력 {todayDisplay.score}점</b>
-            <span className="today-recent-sub">
-              {verdictOf(todayDisplay)}
-              {forecastFor(todayDisplay)
-                ? ` · ${forecastFor(todayDisplay)?.headline}`
-                : ""}
-            </span>
-          </span>
-          <span aria-hidden="true">기록 보기 ›</span>
-        </button>
-      )}
-      {!todayDisplay && latestRecord && !session && (
-        <p className="hint">
-          마지막 기록은 {dateLabel(latestRecord.dateKey)} {latestRecord.score}
-          점이에요.
-        </p>
-      )}
-
-      <footer className="home-footer">{legalLinks}</footer>
-    </div>
+    </>
   );
+
+  const homeSection =
+    resultOpen && display && !viewingRecord ? (
+      <div className="screen hr-screen">
+        {resultSection}
+        <footer className="home-footer">{legalLinks}</footer>
+      </div>
+    ) : (
+      <div className="screen hr-screen">
+        <figure className="hr-meme">
+          <img src={memeMirrorUrl} alt="거울 보며 외모정병 온 밈" />
+        </figure>
+
+        <div className="hr-home-copy">
+          <h1>
+            외모정병러를 위한
+            <br />
+            외모체크 앱.
+          </h1>
+          <p>
+            <b>외출전, 셀카전 언제든.</b>
+            <br />
+            지금 얼굴, 사진으로 찍히면 어떨지 바로 확인해요.
+          </p>
+        </div>
+
+        {homeNotices}
+
+        {recentScore != null && recentTitle && (
+          <section className="hr-glass hr-recent" aria-label="최근 기록">
+            <button
+              type="button"
+              className="hr-last"
+              onClick={() => {
+                if (session && !session.saved && todayDisplay?.score != null) {
+                  setResultOpen(true);
+                } else {
+                  setTab("history");
+                }
+                window.scrollTo({ top: 0 });
+              }}
+            >
+              <svg className="hr-ring" viewBox="0 0 52 52" aria-hidden="true">
+                <circle className="hr-ring-bg" cx="26" cy="26" r="22" />
+                <circle
+                  className="hr-ring-fg"
+                  cx="26"
+                  cy="26"
+                  r="22"
+                  strokeDasharray="138.2"
+                  strokeDashoffset={138.2 * (1 - clamp(recentScore, 0, 100) / 100)}
+                />
+                <text x="26" y="32">
+                  {recentScore}
+                </text>
+              </svg>
+              <span className="hr-last-txt">
+                <span className="hr-last-t1">{recentTitle}</span>
+                <span className="hr-last-t2">{recentSub}</span>
+              </span>
+              <span className="hr-chev" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 5 7 7-7 7" /></svg>
+              </span>
+            </button>
+          </section>
+        )}
+
+        <div>
+          <div className="hr-check-row">
+            {aiToggle}
+            <button
+              className="hr-cta"
+              type="button"
+              disabled={busy || cameraOpening}
+              onMouseEnter={preloadModel}
+              onFocus={preloadModel}
+              onTouchStart={preloadModel}
+              onClick={() => requireGender(() => void openCamera())}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 8h3l2-2.5h6L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z" /><circle cx="12" cy="13.5" r="3.4" /></svg>
+              {cameraOpening ? "카메라 권한 확인 중…" : "외모 체크하기"}
+            </button>
+          </div>
+          <p className="hr-ai-note" role="status">
+            {aiNote}
+          </p>
+        </div>
+
+        <button
+          className="hr-gallery"
+          type="button"
+          disabled={busy}
+          onMouseEnter={preloadModel}
+          onFocus={preloadModel}
+          onTouchStart={preloadModel}
+          onClick={() => requireGender(() => galleryRef.current?.click())}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5" /><circle cx="9" cy="10" r="1.6" /><path d="m5 17.5 4.5-4 3 2.5 3-3L20 17.5" /></svg>
+          갤러리에서 고르기
+        </button>
+        {aiDetails}
+
+        {homeErrors}
+
+        <footer className="home-footer">{legalLinks}</footer>
+      </div>
+    );
 
   // 추이 차트: 산정 방식(scoreKind)이 다른 기록을 한 선으로 잇지 않는다.
   // 기간 안 가장 최근 기록과 같은 방식만 이어서 보여준다 (버전 분리).
@@ -5114,6 +5410,7 @@ export function App() {
               aria-current={tab === value ? "page" : undefined}
               onClick={() => {
                 if (value !== "history") setViewingId(null);
+                if (value === "home") setResultOpen(false);
                 setTab(value);
                 window.scrollTo({ top: 0 });
               }}

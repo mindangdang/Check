@@ -1,0 +1,116 @@
+// 홈·결과 목업(check-hom-mogeob v1) 실코드 이식 회귀 테스트 (소스 계약).
+// 실제 렌더/실기기 검증이 아니다 — screenshot은 별도로 확인한다.
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+
+const app = readFileSync("client/src/App.tsx", "utf8");
+const advisor = readFileSync("client/src/Advisor.tsx", "utf8");
+const css = readFileSync("client/src/theme.css", "utf8");
+
+describe("홈 목업 구조", () => {
+  test("밈(기존 파일 1회) → 카피 → 최근 기록 → AI 토글+CTA → 갤러리 순서", () => {
+    const home = app.slice(app.indexOf("const homeSection"));
+    const order = [
+      "hr-meme",
+      "외모정병러를 위한",
+      "외출전, 셀카전 언제든.",
+      "hr-recent",
+      "hr-check-row",
+      "외모 체크하기",
+      "갤러리에서 고르기",
+    ];
+    const idx = order.map((t) => home.indexOf(t));
+    expect(idx.every((v) => v >= 0)).toBe(true);
+    expect([...idx].sort((a, b) => a - b)).toEqual(idx);
+    // 밈은 기존 홈 파일 그대로, 목업 assets 사용 금지
+    expect(app).toContain('from "./assets/memes"');
+    expect(app).not.toContain("meme.webp");
+    expect(app.match(/memeMirrorUrl/g)?.length).toBe(2); // import + 사용 1회
+  });
+
+  test("AI 토글은 체크 버튼 옆 1개, aria-checked + 안내 문구 전환", () => {
+    expect(app.match(/\{aiToggle\}/g)?.length).toBe(1);
+    expect(app).toContain('role="switch"');
+    expect(app).toContain("aria-checked={aiOn}");
+    expect(app).toContain("AI 맞춤을 켜면 고칠 것 TOP 3까지 받아요");
+    expect(app).toContain("AI 맞춤 없이 점수만 빠르게 확인해요");
+    expect(css).toContain('.hr-ai-toggle[aria-checked="true"]{background:var(--hr-ink)');
+  });
+
+  test("최근 기록은 실데이터 ring, 없으면 숨김", () => {
+    expect(app).toContain("recentScore != null && recentTitle");
+    expect(app).toContain("hr-ring-fg");
+    expect(app).toContain("strokeDashoffset");
+  });
+});
+
+describe("결과 목업 구조", () => {
+  test("사진 → 오늘 사진 찍으면? → 점수 → TOP 3 → 다시 체크 → 평소와 비교 순서", () => {
+    const result = app.slice(
+      app.indexOf("const resultSection"),
+      app.indexOf("const profileForm"),
+    );
+    const order = [
+      "hr-photo",
+      "오늘 사진 찍으면?",
+      "hr-score-card",
+      "<AdvisorPanel",
+      "고치고 다시 체크",
+      "hr-compare",
+    ];
+    const idx = order.map((t) => result.indexOf(t));
+    expect(idx.every((v) => v >= 0)).toBe(true);
+    expect([...idx].sort((a, b) => a - b)).toEqual(idx);
+  });
+
+  test("사진 chip/공유, 점수 바 평소·최고, 최근 7일 막대는 실데이터", () => {
+    expect(app).toContain("방금 체크한 사진");
+    expect(app).toContain('aria-label="공유 카드 만들기"');
+    expect(app).toContain("usualScore");
+    expect(app).toContain("bestScore");
+    expect(app).toContain("weekDays");
+    expect(app).toContain("최근 7일");
+    // 가짜 예시 점수 하드코딩 금지
+    expect(app).not.toContain("어제 느좋력 76점");
+    expect(app).not.toContain("평소 72");
+  });
+
+  test("TOP 3 제목·rank·시간 chip", () => {
+    expect(advisor).toContain("지금 고칠 것 TOP 3");
+    expect(advisor).toContain("hr-top3-rank");
+    expect(advisor).toContain("hr-top3-time");
+  });
+});
+
+describe("목업 CSS 규격 (hr- scope)", () => {
+  test("토큰·glass·content 패딩·버튼 규격", () => {
+    for (const spec of [
+      "--hr-ink:#171717",
+      "--hr-ink-2:#5f5f5f",
+      "--hr-ink-3:#9a9a9a",
+      "--hr-paper:#f7f7f7",
+      "--hr-gray:#eeeeee",
+      "--hr-gray-2:#e3e3e3",
+      "blur(16px) saturate(1.5)",
+      "border-radius:26px",
+      "padding:14px 20px 22px",
+      "gap:16px",
+      "min-height:60px",
+      "border-radius:19px",
+      "min-height:52px",
+      "border-radius:17px",
+      "min-height:56px",
+      "border-radius:18px",
+      "font-size:58px",
+      "font-size:29px",
+    ]) {
+      expect(css).toContain(spec);
+    }
+  });
+
+  test("접근성: 44px 공유 버튼, reduced motion", () => {
+    expect(css).toContain("width:44px;height:44px;min-height:44px");
+    expect(css).toContain("@media (prefers-reduced-motion:reduce)");
+    expect(css).toContain(".hr-bar i{transition:none}");
+  });
+});
