@@ -23,12 +23,9 @@ describe("Vision/VLM 대표 점수 비(非)대체", () => {
     expect(app).not.toMatch(/score:\s*lite\.score/);
     expect(app).not.toMatch(/score:\s*out\.enhancedScore/);
     expect(app).not.toMatch(/scoreKind:\s*"enhanced"/);
-    // 별도 참고값으로는 보관한다
-    expect(app).toContain("enhancedScore: lite.score");
-    expect(app).toContain("enhancedScore: out.enhancedScore");
-    // 서버 기록을 적용해도 세션 대표 점수를 유지한다
-    expect(app).toContain("score: prev.result.score");
-    expect(app).toContain("scoreKind: prev.result.scoreKind");
+    // VLM은 대표 점수를 만들지 않고 enhancedScore는 비워둔다
+    expect(app).toContain("enhancedScore: null");
+    expect(app).not.toContain("dispatchVision");
   });
 
   test("서버 legacy Vision이 기록 대표 점수를 덮어쓰지 않는다", () => {
@@ -42,17 +39,16 @@ describe("Vision/VLM 대표 점수 비(非)대체", () => {
 
   test("Advisor는 조언 TOP 3를 유지하고 점수 대체 금지를 안내한다", () => {
     expect(advisor).toContain("바로 바꿔볼 부분 TOP 3");
-    expect(advisor).toContain("대표 점수는 기본 분석 그대로예요");
+    expect(advisor).toContain("지금 고칠 것 TOP 3");
     expect(advisor).not.toMatch(/scoreKind:\s*"enhanced"/);
   });
 });
 
 describe("재시도 상한", () => {
-  test("클라이언트 자동 재시도 없음 (VISION_MAX_ATTEMPTS=1)", () => {
-    expect(app).toContain("const VISION_MAX_ATTEMPTS = 1;");
-    expect(app).toContain("attempt < VISION_MAX_ATTEMPTS");
-    // 수동 재시도 버튼 경로는 유지된다
-    expect(app).toContain("manual: true");
+  test("클라이언트 자동 VLM dispatch 없음 (명시 요청만)", () => {
+    expect(app).not.toContain("dispatchVision");
+    expect(app).toContain("void api.analyzeContent({");
+    expect(app).toContain("결과 화면에서 직접 요청하면");
   });
 
   test("서버 Vision은 총 2회까지만 시도한다", () => {
@@ -67,8 +63,8 @@ describe("재시도 상한", () => {
 
 describe("학습형 점수 카드/토글", () => {
   test("실험 라벨을 달고 대표 점수 비(非)대체를 명시한다", () => {
-    expect(app).toContain("학습형 점수 (실험)");
-    expect(app).toContain("대표 점수를 대체하지 않으니");
+    expect(app).toContain("실험 평가 · VNext");
+    expect(app).toContain("승인된 모델은 대표 점수에 반영돼요");
   });
 
   test("채점 동의 토글은 inferenceEnabled일 때만 노출된다", () => {

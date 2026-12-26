@@ -32,7 +32,7 @@ describe("홈 목업 구조", () => {
     expect(app.match(/\{aiToggle\}/g)?.length).toBe(1);
     expect(app).toContain('role="switch"');
     expect(app).toContain("aria-checked={aiOn}");
-    expect(app).toContain("AI 맞춤을 켜면 고칠 것 TOP 3까지 받아요");
+    expect(app).toContain("결과 화면에서 직접 요청하면 숨은 느좋력과 TOP 3를 함께 분석해요");
     expect(app).toContain("AI 맞춤 없이 점수만 빠르게 확인해요");
     expect(css).toContain('.hr-ai-toggle[aria-checked="true"]{background:var(--hr-ink)');
   });
