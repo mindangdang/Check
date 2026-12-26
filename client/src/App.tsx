@@ -274,9 +274,8 @@ function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResu
 }
 
 function punchlineFor(r: DisplayResult): string {
-  if (r.evaluation) return r.evaluation.explanation[0] ?? r.evaluation.limitations[0] ?? "";
-  if (r.scoreKind === "basic")
-    return "기본 분석은 얼굴 조화·피부 표현만 본 점수예요. 헤어·스타일·분위기까지 보면 달라질 수 있어요.";
+  // 오늘 상태 요약은 한 줄 인상만. 점수 상세(explanation/limitations)는
+  // '1 점수 상세보기' 박스 안에서만 보여준다.
   const cats = r.categoryScores;
   if (cats) {
     const entries = (Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[])
@@ -2686,6 +2685,14 @@ export function App() {
                 <p className="verdict hr-verdict-big">{verdictOf(display)}</p>
                 {impressionSummary && <p className="hr-today-summary">오늘 상태: {impressionSummary}</p>}
                 <ScoreBar score={display.score ?? 0} />
+              </div>
+            </div>
+          </section>}
+          {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
+
+          {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
+          <details className="hr-num-card result-details">
+            <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
                 <div className="hr-bar-meta">
                   <span>
                     {usualScore != null
@@ -2710,8 +2717,6 @@ export function App() {
                     {resultCondition ?? ""}
                   </p>
                 ) : null}
-              </div>
-            </div>
             {display.scoreKind !== "basic" && (
               <p className="verdict-sub hr-verdict-sub">
                 {display.evaluation?.engine === "vnext"
@@ -2725,13 +2730,7 @@ export function App() {
             )}
             {display.evaluation?.explanation.map(t => <p key={t} className="evidence">{t}</p>)}
             {display.evaluation?.limitations.map(t => <p key={t} className="evidence">{t}</p>)}
-          </section>}
-          {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
-          {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
-
-          {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
-          <details className="hr-num-card result-details">
-            <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
+            {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
             {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
             {display.scoreKind !== "learned" && display.categoryScores && (
               <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
@@ -2816,12 +2815,12 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
+            {display.evaluation?.shadow && <>
+              <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
+              <EvaluationDetails value={display.evaluation.shadow} />
+            </>}
           </details>
 
-          {display.evaluation?.shadow && <details className="hr-num-card result-details">
-            <summary className="hr-num-head">실험 평가 · VNext</summary>
-            <EvaluationDetails value={display.evaluation.shadow} />
-          </details>}
           {(display.evaluation || display.score != null) && (
             <ViralPanel key={display.measurementId} advice={sharedAdvice} measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
