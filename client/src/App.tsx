@@ -4802,19 +4802,26 @@ export function App() {
         )}
       </section>
 
-      <section className="section mock-glass" aria-labelledby="profileTitle">
-        <h2 id="profileTitle" className="mock-sec-title">
-          스타일링 취향
-        </h2>
-        <p className="hint">
+      <section
+        className="section mock-glass taste-box"
+        aria-labelledby="profileTitle"
+      >
+        <div className="mock-sec-head">
+          <h2 id="profileTitle" className="mock-sec-title">
+            스타일링 취향
+          </h2>
+          <span className="mock-sec-note">추천 맞춤용</span>
+        </div>
+        <p className="taste-desc">
           추천을 나에게 맞추는 데만 써요. 언제든 바꾸거나 위에서 개인화를
           삭제할 수 있어요.
         </p>
         {profileForm()}
-        <div className="row">
+        {contextSettings}
+        <div className="taste-save-row">
           <button
             type="button"
-            className="btn btn-primary btn-small"
+            className="btn btn-primary taste-save"
             disabled={saveProfileMutation.isPending}
             onClick={() => {
               if (
@@ -4841,8 +4848,6 @@ export function App() {
           </button>
         </div>
       </section>
-
-      {contextSettings}
 
       <section className="section mock-glass" aria-labelledby="legalTitle">
         <h2 id="legalTitle" className="mock-sec-title">
