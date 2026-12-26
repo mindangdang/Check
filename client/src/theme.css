@@ -24,23 +24,23 @@
 
 :root {
   color-scheme: light dark;
-  --bg: #faf9f7;
+  --bg: #fafafa;
   --surface: #ffffff;
-  --surface2: #f3f1ee;
-  --ink: #161414;
-  --text: #161414;
-  --sub: #6f6a66;
-  --dim: #6f6a66;
-  --line: #e7e2dc;
-  --border: #e7e2dc;
-  --red: #161414;
-  --accent: #161414;
+  --surface2: #f0f0f0;
+  --ink: #171717;
+  --text: #171717;
+  --sub: #6b6b6b;
+  --dim: #6b6b6b;
+  --line: #e5e5e5;
+  --border: #e5e5e5;
+  --red: #171717;
+  --accent: #171717;
   --on-accent: #ffffff;
-  --red-soft: #f3f1ee;
-  --red-ink: #161414;
-  --amber: #161414;
-  --good: #161414;
-  --shadow: 0 10px 30px rgba(22, 20, 20, 0.07);
+  --red-soft: #f0f0f0;
+  --red-ink: #171717;
+  --amber: #171717;
+  --good: #171717;
+  --shadow: 0 10px 30px rgba(23, 23, 23, 0.07);
   --radius: 20px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface2);
@@ -51,22 +51,22 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121110;
-    --surface: #1c1a19;
-    --surface2: #262322;
-    --ink: #f5f2ef;
-    --text: #f5f2ef;
-    --sub: #a89f98;
-    --dim: #a89f98;
-    --line: #332f2c;
-    --border: #332f2c;
-    --red: #f5f2ef;
-    --accent: #f5f2ef;
+    --bg: #121212;
+    --surface: #1c1c1c;
+    --surface2: #262626;
+    --ink: #f5f5f5;
+    --text: #f5f5f5;
+    --sub: #a3a3a3;
+    --dim: #a3a3a3;
+    --line: #333333;
+    --border: #333333;
+    --red: #f5f5f5;
+    --accent: #f5f5f5;
     --on-accent: #ffffff;
-    --red-soft: #262322;
-    --red-ink: #f5f2ef;
-    --amber: #f5f2ef;
-    --good: #f5f2ef;
+    --red-soft: #262626;
+    --red-ink: #f5f5f5;
+    --amber: #f5f5f5;
+    --good: #f5f5f5;
     --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
   }
 }
@@ -759,7 +759,7 @@ h1.page-title {
 .modal {
   position: fixed;
   inset: 0;
-  background: #0a0909;
+  background: #0a0a0a;
   z-index: 50;
   padding: 16px;
   display: flex;
@@ -895,7 +895,7 @@ h1.page-title {
 }
 .btn-white {
   background: #fff;
-  color: #161414;
+  color: #171717;
 }
 .modal-actions .btn[disabled] {
   opacity: 0.45;
@@ -906,7 +906,7 @@ h1.page-title {
   color: var(--amber);
 }
 .btn-dark {
-  background: #2a2726;
+  background: #2a2a2a;
   color: #fff;
   border: 1px solid #444;
 }
@@ -1561,7 +1561,7 @@ svg {
 
 /* ================================================================
  * 3탭 IA (홈/기록/MY) + 온보딩 + 개인화
- * warm white + ink, minimal amber. 중첩 카드·배지 최소화.
+ * neutral gray + ink, minimal amber. 중첩 카드·배지 최소화.
  * ================================================================ */
 .app-shell {
   min-height: 100dvh;
@@ -2172,20 +2172,12 @@ svg {
 .meme-hero figcaption, .meme-result figcaption {
   color: var(--sub); font-size: 13px; margin-top: 8px; font-weight: 600;
 }
-.meme-empty {
-  width: 100%; max-width: 320px; display: block; margin: 0 auto 12px;
-  border-radius: 16px; aspect-ratio: 4 / 3; object-fit: cover;
-}
-.hist-thumb {
-  width: 44px; height: 44px; border-radius: 10px; object-fit: cover;
-  flex: none; background: var(--surface2);
-}
 
 /* UX audit fixes */
 .meme-hero img { aspect-ratio: 16 / 9; }
 .camera-overlay { background: #000; }
 .switch { min-height: 44px; }
-.share-sheet { margin-top: 12px; padding: 14px; border: 1px solid var(--line, #e5e0d8); border-radius: 14px; display: grid; gap: 10px; }
+.share-sheet { margin-top: 12px; padding: 14px; border: 1px solid var(--line, #e5e5e5); border-radius: 14px; display: grid; gap: 10px; }
 .context-fold { margin-top: 12px; }
 .result { scroll-margin-top: 12px; }
 @media (prefers-reduced-motion: reduce) {
@@ -2276,7 +2268,7 @@ svg {
   margin-top: 14px;
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, var(--surface) 65%, transparent),
-    0 12px 32px rgba(22, 20, 20, 0.06);
+    0 12px 32px rgba(23, 23, 23, 0.06);
 }
 .glass-card-title { font-size: 16px; font-weight: 800; margin: 0 0 8px; letter-spacing: -0.01em; }
 .photo-card { padding: 10px; }
@@ -2286,7 +2278,6 @@ svg {
 .advisor.glass-card { border-top: 1px solid color-mix(in srgb, var(--ink) 10%, transparent); padding-top: 18px; }
 .btn-recheck { width: 100%; min-height: 54px; margin-top: 18px; border-radius: 16px; font-size: 16px; }
 .logo { line-height: 1.45; }
-.hist-thumb-empty { display: inline-block; background: var(--surface2); }
 @media (prefers-reduced-transparency: reduce) {
   .glass-card { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
 }

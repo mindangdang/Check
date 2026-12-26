@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { memeMirrorUrl, memeScreamUrl, memeShrekUrl } from "./assets/memes";
+import { memeMirrorUrl } from "./assets/memes";
 import {
   analyzeInference,
   inferenceEnabled,
@@ -248,12 +248,6 @@ function fromRecord(c: CheckRecord): DisplayResult {
 }
 
 /** 점수대별 반응 짤 (무채색 UI, 색·웃음은 짤에서만) */
-/** 기록 썸네일용. 홈 히어로 밈(memeMirror)은 홈 맨 위에서만 쓴다. */
-function memeForScore(score: number): { src: string | null } {
-  if (score >= 85) return { src: memeShrekUrl };
-  if (score >= 50) return { src: null };
-  return { src: memeScreamUrl };
-}
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
  * re-render·재조회·공유 카드에서 같은 문구가 유지된다. 대표 점수
@@ -4028,7 +4022,6 @@ export function App() {
           <div className="empty">저장된 기록을 불러오는 중이에요…</div>
         ) : checks.length === 0 ? (
           <div className="empty">
-            <img className="meme-empty" src={memeScreamUrl} alt="외모정병 짤" />
             <p>아직 기록이 없어요.</p>
             <button
               type="button"
@@ -4095,11 +4088,6 @@ export function App() {
                       );
                     }}
                   >
-                    {memeForScore(c.score).src ? (
-                      <img className="hist-thumb" src={memeForScore(c.score).src ?? undefined} alt="" aria-hidden="true" />
-                    ) : (
-                      <span className="hist-thumb hist-thumb-empty" aria-hidden="true" />
-                    )}
                     <span className="hist-date">
                       {dateLabel(c.dateKey)} {fmtTime(new Date(c.updatedAt))}
                       {c.scoreKind === "basic"

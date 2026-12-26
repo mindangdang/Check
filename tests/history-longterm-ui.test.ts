@@ -20,3 +20,19 @@ describe("기록 탭 장기비교 노출 / MY 토글", () => {
     expect(lt).toContain("② 지금 사진 첨부·촬영");
   });
 });
+
+describe("기록 탭 사진 제거 / 중립 그레이", () => {
+  const css = readFileSync("client/src/theme.css", "utf8");
+  test("기록 목록·빈 상태에 사진 썸네일이 없다", () => {
+    expect(app).not.toContain("hist-thumb");
+    expect(app).not.toContain("meme-empty");
+    expect(css).not.toContain(".hist-thumb");
+  });
+  test("모래색 팔레트가 없고 중립 그레이를 쓴다", () => {
+    for (const sand of ["#faf9f7", "#f3f1ee", "#6f6a66", "#e7e2dc", "#f5f2ef", "#a89f98"]) {
+      expect(css.toLowerCase()).not.toContain(sand);
+    }
+    expect(css).toContain("--bg: #fafafa");
+    expect(css).toContain("--sub: #6b6b6b");
+  });
+});
