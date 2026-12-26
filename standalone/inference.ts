@@ -145,6 +145,8 @@ export interface WorkerHealth {
 
 export interface InferenceHealth extends WorkerHealth {
   enabled: boolean;
+  /** localFeatures가 worker까지 전달되는지 (기본 false = strip) */
+  allowLocalFeatures: boolean;
   queueDepth: number;
   running: number;
   circuitOpen: boolean;
@@ -173,6 +175,12 @@ export interface InferenceConfig {
   expectedModelSha256?: string | null;
   /** Internal research/smoke only. Refused in production by the env factory. */
   allowResearchOnly?: boolean;
+  /**
+   * 클라이언트 파생 localFeatures를 worker에 전달할지 여부. 기본 false:
+   * production에서는 클라이언트 값을 신뢰하지 않고 조용히 strip한다.
+   * env factory는 INFERENCE_ALLOW_LOCAL_FEATURES=1일 때만 true로 만든다.
+   */
+  allowLocalFeatures?: boolean;
   /** If set, requests must carry exactly this consentVersion. */
   requiredConsentVersion?: string | null;
   maxConcurrency?: number; // default 1 (worker itself is serial)
@@ -213,6 +221,7 @@ interface ResolvedConfig {
   artifactPath: string | null;
   expectedModelSha256: string | null;
   allowResearchOnly: boolean;
+  allowLocalFeatures: boolean;
   requiredConsentVersion: string | null;
   maxConcurrency: number;
   maxQueue: number;
@@ -261,6 +270,7 @@ function resolveConfig(config: InferenceConfig): ResolvedConfig {
     artifactPath: config.artifactPath ?? null,
     expectedModelSha256: config.expectedModelSha256 ?? null,
     allowResearchOnly: config.allowResearchOnly ?? false,
+    allowLocalFeatures: config.allowLocalFeatures ?? false,
     requiredConsentVersion: config.requiredConsentVersion ?? null,
     maxConcurrency: boundedInt(config.maxConcurrency, 1, 1, 4, "maxConcurrency"),
     maxQueue: boundedInt(config.maxQueue, 8, 0, 64, "maxQueue"),
@@ -327,6 +337,8 @@ export function inferenceConfigFromEnv(
       join(dataDir, "model-artifact", "active.json"),
     expectedModelSha256: env.INFERENCE_MODEL_SHA256 ?? null,
     allowResearchOnly,
+    // localFeatures는 명시 opt-in 없이는 strip된다 (production 포함).
+    allowLocalFeatures: env.INFERENCE_ALLOW_LOCAL_FEATURES === "1",
     requiredConsentVersion:
       env.INFERENCE_CONSENT_VERSION ?? "scoring-transmission-v1",
     maxConcurrency: intEnv("INFERENCE_MAX_CONCURRENCY"),
@@ -429,20 +441,118 @@ export function validateInferenceImage(
   return { mimeType, width, height, bytes: buf.length };
 }
 
-function validateBbox(bbox: HeadBbox): void {
+export function validateHeadBbox(bbox: HeadBbox): void {
   const fail = (message: string): never => {
     throw new InferenceError("invalid_request", message);
   };
-  if (!bbox || typeof bbox !== "object") fail("headBbox required for canonical crop");
+  if (!bbox || typeof bbox !== "object" || Array.isArray(bbox)) {
+    fail("headBbox required for canonical crop");
+  }
   const { x0, y0, x1, y1 } = bbox;
   if (![x0, y0, x1, y1].every((v) => typeof v === "number" && Number.isFinite(v))) {
     fail("headBbox must be finite numbers");
   }
   const eps = 1e-6;
-  if (x0 < -eps || y0 < -eps || x1 > 1 + eps || y1 > 1 + eps || x1 <= x0 || y1 <= y0) {
+  if (
+    x0 < -eps || y0 < -eps || x0 > 1 + eps || y0 > 1 + eps ||
+    x1 < -eps || y1 < -eps || x1 > 1 + eps || y1 > 1 + eps ||
+    x1 <= x0 || y1 <= y0
+  ) {
     fail("headBbox out of normalized range");
   }
   if (x1 - x0 < 0.03 || y1 - y0 < 0.03) fail("headBbox too small");
+  if (x1 - x0 > 1 + eps || y1 - y0 > 1 + eps) fail("headBbox too large");
+}
+
+export const DEFAULT_INFERENCE_IMAGE_LIMITS = {
+  maxBase64Chars: 2_000_000,
+  maxImageBytes: 1_500_000,
+  maxPixels: 16_777_216,
+  maxDimension: 4096,
+} as const;
+
+export interface InferenceInputValidationOptions {
+  requiredConsentVersion?: string | null;
+  /** false(기본)면 localFeatures를 검증 없이 strip해 null로 돌려준다. */
+  allowLocalFeatures?: boolean;
+  imageLimits?: {
+    maxBase64Chars: number;
+    maxImageBytes: number;
+    maxPixels: number;
+    maxDimension: number;
+  };
+}
+
+/**
+ * 동의 + 입력 검증의 단일 경로. app.ts가 idempotent replay보다 먼저
+ * 호출하고, analyze()도 queueing 전에 같은 검증을 수행한다.
+ * 실패 시 InferenceError(consent_required | invalid_request)를 던진다.
+ * 반환값 localFeatures는 worker에 실제로 전달해도 되는 값이다
+ * (allowLocalFeatures가 아니면 항상 null).
+ */
+export function validateInferenceRequestInput(
+  input: {
+    consent?: unknown;
+    consentVersion?: unknown;
+    image?: unknown;
+    headBbox?: unknown;
+    gender?: unknown;
+    localFeatures?: unknown;
+  },
+  options: InferenceInputValidationOptions = {},
+): { localFeatures: Record<string, number | null> | null } {
+  // Consent first, before image validation.
+  if (input.consent !== true) {
+    throw new InferenceError(
+      "consent_required",
+      "explicit server-inference consent required",
+    );
+  }
+  if (
+    options.requiredConsentVersion &&
+    input.consentVersion !== options.requiredConsentVersion
+  ) {
+    throw new InferenceError(
+      "consent_required",
+      `consentVersion must be ${options.requiredConsentVersion}`,
+    );
+  }
+  const image = (input.image ?? {}) as { dataBase64: unknown; mimeType: unknown };
+  validateInferenceImage(image, options.imageLimits ?? DEFAULT_INFERENCE_IMAGE_LIMITS);
+  validateHeadBbox(input.headBbox as HeadBbox);
+  if (
+    input.gender !== undefined &&
+    input.gender !== null &&
+    input.gender !== "male" &&
+    input.gender !== "female"
+  ) {
+    throw new InferenceError("invalid_request", "gender must be male|female|null");
+  }
+  if (!options.allowLocalFeatures) {
+    // production 기본값: 클라이언트 파생값을 신뢰하지 않는다.
+    // 검증 오류로 만들지 않고 조용히 strip한다.
+    return { localFeatures: null };
+  }
+  if (input.localFeatures == null) return { localFeatures: null };
+  if (typeof input.localFeatures !== "object" || Array.isArray(input.localFeatures)) {
+    throw new InferenceError("invalid_request", "localFeatures must be an object or null");
+  }
+  const entries = Object.entries(input.localFeatures as Record<string, unknown>);
+  if (
+    entries.length > 32 ||
+    entries.some(
+      ([k, v]) =>
+        k.length === 0 ||
+        k.length > 40 ||
+        (v !== null &&
+          (typeof v !== "number" || !Number.isFinite(v) || Math.abs(v) > 1_000_000)),
+    )
+  ) {
+    throw new InferenceError("invalid_request", "localFeatures invalid");
+  }
+  return {
+    localFeatures: input.localFeatures as Record<string, number | null>,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -613,6 +723,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     return {
       ...health,
       enabled: cfg.enabled,
+      allowLocalFeatures: cfg.allowLocalFeatures,
       queueDepth: queue.length,
       running: running.size,
       circuitOpen: Date.now() < circuitOpenUntil,
@@ -1062,34 +1173,24 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
       return Promise.resolve(syntheticResult(stub, "model_unavailable",
         "model_unavailable", "inference_disabled"));
     }
-    // Consent first, before image validation or queueing.
-    if ((request as { consent?: unknown }).consent !== true) {
-      return Promise.resolve(syntheticResult(stub, "consent_required",
-        "consent_required", "explicit server-inference consent required"));
-    }
-    if (cfg.requiredConsentVersion
-        && request.consentVersion !== cfg.requiredConsentVersion) {
-      return Promise.resolve(syntheticResult(stub, "consent_required",
-        "consent_required",
-        `consentVersion must be ${cfg.requiredConsentVersion}`));
-    }
+    // Consent + input validation before queueing (app.ts runs the same
+    // helper before idempotent replay). localFeatures is stripped here
+    // unless explicitly allowed, so it never reaches the worker.
+    let effectiveRequest: InferenceRequest;
     try {
-      validateInferenceImage(request.image ?? { dataBase64: null, mimeType: null }, cfg);
-      validateBbox(request.headBbox);
-      if (request.gender !== undefined && request.gender !== null
-          && request.gender !== "male" && request.gender !== "female") {
-        throw new InferenceError("invalid_request", "gender must be male|female|null");
-      }
-      if (request.localFeatures != null) {
-        const entries = Object.entries(request.localFeatures);
-        if (entries.length > 32 || entries.some(([k, v]) =>
-          k.length > 40 || (v !== null && !Number.isFinite(v)))) {
-          throw new InferenceError("invalid_request", "localFeatures invalid");
-        }
-      }
+      const validated = validateInferenceRequestInput(request, {
+        requiredConsentVersion: cfg.requiredConsentVersion,
+        allowLocalFeatures: cfg.allowLocalFeatures,
+        imageLimits: cfg,
+      });
+      effectiveRequest = { ...request, localFeatures: validated.localFeatures };
     } catch (error) {
-      return Promise.resolve(syntheticResult(stub, "invalid_request",
-        "invalid_request", error instanceof Error ? error.message : "invalid request"));
+      const code =
+        error instanceof InferenceError && error.code === "consent_required"
+          ? "consent_required"
+          : "invalid_request";
+      return Promise.resolve(syntheticResult(stub, code, code,
+        error instanceof Error ? error.message : "invalid request"));
     }
     const subjectId = request.subjectId ?? null;
     if (subjectId && (subjectCounts.get(subjectId) ?? 0) >= cfg.maxPerSubject) {
@@ -1105,7 +1206,7 @@ export function createInferenceService(config: InferenceConfig): InferenceServic
     return new Promise<AnalysisResult>((resolve) => {
       const job: Job = {
         id,
-        request,
+        request: effectiveRequest,
         enqueuedAt,
         deadline: enqueuedAt + timeoutMs,
         subjectId,

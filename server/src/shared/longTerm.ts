@@ -99,9 +99,20 @@ export interface LongTermImprovement {
   reason: string;
   estimatedMinutes: number | null;
 }
+export const LONGTERM_COMPARISON_STATUSES = [
+  "comparable",
+  "partially_comparable",
+  "no_significant_change",
+  "not_comparable",
+] as const;
+export type LongTermComparisonStatus =
+  (typeof LONGTERM_COMPARISON_STATUSES)[number];
+
 export interface LongTermResult {
   schemaVersion: typeof LONGTERM_RESULT_SCHEMA_VERSION;
   questionId: LongTermQuestionId;
+  /** 비교 가능성 판정. 구 결과에는 없을 수 있어 optional (하위호환). */
+  status?: LongTermComparisonStatus;
   coreAnswer: string;
   changesTop3: LongTermChange[];
   improvements: LongTermImprovement[];
@@ -127,8 +138,9 @@ function str(v: unknown, min: number, max: number): v is string {
 
 /**
  * strict schema + semantic validation. zod 스키마를 통과해도 여기서
- * 다시 검사한다: 질문 일치, TOP3 정확히 3개 이하·중복 factor 금지,
- * 금지 표현(시술/진단/비하/나이 추정), 촬영조건 분리 존재.
+ * 다시 검사한다: 질문 일치, TOP3 0~3개·중복 factor 금지, 금지 표현
+ * (시술/진단/비하/나이 추정). 변화가 없거나 비교가 어려우면
+ * changesTop3/improvements/captureDifferences는 비어 있을 수 있다.
  */
 export function validateLongTermResult(
   input: unknown,
@@ -137,10 +149,18 @@ export function validateLongTermResult(
   const issues: string[] = [];
   if (!isRecord(input)) return { ok: false, issues: ["result not object"] };
   if (input.questionId !== questionId) issues.push("questionId mismatch");
+  if (
+    input.status !== undefined &&
+    !(LONGTERM_COMPARISON_STATUSES as readonly string[]).includes(
+      String(input.status),
+    )
+  ) {
+    issues.push("status invalid");
+  }
   if (!str(input.coreAnswer, 10, 600)) issues.push("coreAnswer invalid");
   const changes = input.changesTop3;
-  if (!Array.isArray(changes) || changes.length < 1 || changes.length > 3) {
-    issues.push("changesTop3 must be 1..3");
+  if (!Array.isArray(changes) || changes.length > 3) {
+    issues.push("changesTop3 must be 0..3");
   } else {
     const factors = new Set<string>();
     for (const c of changes) {
@@ -155,23 +175,23 @@ export function validateLongTermResult(
     }
   }
   const improvements = input.improvements;
-  if (!Array.isArray(improvements) || improvements.length < 1 || improvements.length > 5) {
-    issues.push("improvements must be 1..5");
+  if (!Array.isArray(improvements) || improvements.length > 5) {
+    issues.push("improvements must be 0..5");
   } else {
     for (const im of improvements) {
       if (!isRecord(im) || !str(im.action, 3, 200) || !str(im.reason, 3, 300) ||
           !(im.estimatedMinutes === null ||
             (typeof im.estimatedMinutes === "number" &&
-              im.estimatedMinutes >= 1 && im.estimatedMinutes <= 1440))) {
+              im.estimatedMinutes >= 0.25 && im.estimatedMinutes <= 5))) {
         issues.push("improvement item invalid");
         break;
       }
     }
   }
   if (!Array.isArray(input.captureDifferences) ||
-      input.captureDifferences.length < 1 ||
+      input.captureDifferences.length > 6 ||
       !input.captureDifferences.every((s) => str(s, 3, 300))) {
-    issues.push("captureDifferences required (촬영 조건 분리 필수)");
+    issues.push("captureDifferences must be 0..6");
   }
   if (!Array.isArray(input.limitations) ||
       !input.limitations.every((s) => str(s, 3, 300))) {
@@ -191,6 +211,9 @@ export function validateLongTermResult(
     result: {
       schemaVersion: LONGTERM_RESULT_SCHEMA_VERSION,
       questionId,
+      ...(input.status !== undefined
+        ? { status: input.status as LongTermComparisonStatus }
+        : {}),
       coreAnswer: input.coreAnswer as string,
       changesTop3: changes as LongTermChange[],
       improvements: improvements as LongTermImprovement[],
@@ -215,9 +238,10 @@ export function buildLongTermPrompt(args: {
     "",
     "규칙:",
     "- 핵심 답변(coreAnswer)을 먼저 2~4문장으로 답하라. 단정하지 말고 관찰 근거를 함께 말하라.",
-    "- 변화 요인(changesTop3)은 최대 3개, 영향이 큰 순서로. 각 요인은 attribution으로 실제 변화 가능성(likely_real)/촬영 조건 영향(likely_capture)/판단 어려움(uncertain)을 구분하라.",
-    "- 촬영 조건 차이(captureDifferences)에 조명·각도·거리·렌즈·화질·표정·헤어·메이크업 차이를 실제 변화와 분리해 적어라. 차이가 없어 보여도 그 사실을 적어라.",
-    "- 개선(improvements)은 지금 바꿀 수 있는 것만: 헤어, 그루밍, 피부 표현, 자세, 착장, 촬영 방법. 시술·성형·다이어트·건강 진단은 제안하지 마라.",
+    "- 비교 가능성(status)을 comparable/partially_comparable/no_significant_change/not_comparable 중 하나로 판정하라. 뚜렷한 변화가 없으면 no_significant_change로 두고 억지로 변화 요인을 만들지 마라.",
+    "- 변화 요인(changesTop3)은 0~3개, 영향이 큰 순서로. 각 요인은 attribution으로 실제 변화 가능성(likely_real)/촬영 조건 영향(likely_capture)/판단 어려움(uncertain)을 구분하라.",
+    "- 촬영 조건 차이(captureDifferences)는 0~6개로, 조명·각도·거리·렌즈·화질·표정·헤어·메이크업 차이를 실제 변화와 분리해 적어라.",
+    "- 개선(improvements)은 0~5개, 지금 바꿀 수 있는 것만: 헤어, 그루밍, 피부 표현, 자세, 착장, 촬영 방법. estimatedMinutes는 0.25~5 사이거나 null로 둔다. 시술·성형·다이어트·건강 진단은 제안하지 마라.",
     "- 실제 나이, 건강 상태, 신체 치수를 추정하지 마라. 외모 등급·비하 표현을 쓰지 마라.",
     "- 날짜가 미상/연월이면 기간을 단정하지 마라.",
     "- confidence는 검증된 확률이 아니라 근거 충분성 heuristic(0..1)이다.",

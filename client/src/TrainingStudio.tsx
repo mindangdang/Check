@@ -111,6 +111,17 @@ export function TrainingStudio({ toast }: { toast: (m: string) => void }) {
   // 키보드 단축키: ← A 우세, → B 우세, ↓ 비슷함, Space 보류(다음 쌍)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 입력 필드 포커스 중에는 단축키를 가로채지 않는다 (텍스트 편집 우선).
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      )
+        return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const pair = suggested[0];
       if (!pair) return;
       if (e.key === "ArrowLeft") void label(pair, 1);

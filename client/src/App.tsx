@@ -43,7 +43,6 @@ import {
   type VisualKey,
 } from "./face/scoring";
 import {
-  VISION_MAX_ATTEMPTS,
   classifyVisionFailure,
   initialVisionJobState,
   visionJobReducer,
@@ -169,6 +168,10 @@ interface DisplayResult {
   poseQuality: number | null;
 }
 
+/** 클라이언트 자동 재시도 없음: 총 1회만 시도하고, 재시도는 사용자가
+ * 버튼으로 명시적으로 요청할 때만 한다 (서버 내부 재시도와 별개). */
+const VISION_MAX_ATTEMPTS = 1;
+
 function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string): DisplayResult {
   return {
     status: r.status,
@@ -252,8 +255,8 @@ function memeForScore(score: number): { src: string | null } {
 }
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
- * re-render·재조회·공유 카드에서 같은 문구가 유지되고, Vision으로
- * 구간이 바뀔 때만 갱신된다 (shared/verdict.ts, LLM 없음). */
+ * re-render·재조회·공유 카드에서 같은 문구가 유지된다. Vision/VLM은
+ * 대표 점수를 바꾸지 않으므로 문구도 바뀌지 않는다 (shared/verdict.ts). */
 function verdictFor(
   r: Pick<DisplayResult, "score" | "measurementId">,
   gender: VerdictGender | null,
@@ -889,7 +892,7 @@ export function App() {
    * 촬영 전 동의가 있으면 로컬 기본 결과가 나오는 즉시(저장 완료를
    * 기다리지 않고) Vision 분석을 백그라운드로 시작한다. 기본 점수
    * 화면은 Vision 응답에 차단되지 않는다. 동일 measurementId 중복
-   * 요청 방지, 이전 촬영 결과 폐기, bounded retry, timeout, 동의
+   * 요청 방지, 이전 촬영 결과 폐기, 자동 재시도 없음(수동만), timeout, 동의
    * 철회를 상태 머신(shared/vision.ts)으로 관리한다. */
   const visionPayloadRef = useRef<{
     measurementId: string;
@@ -1024,23 +1027,21 @@ export function App() {
             persisted: lite.persisted,
             error: null,
           }));
-          if (lite.complete && lite.score != null) {
-            setSession((prev) =>
-              !prev || prev.measurementId !== measurementId
-                ? prev
-                : {
-                    ...prev,
-                    result: {
-                      ...prev.result,
-                      score: lite.score as number,
-                      enhancedScore: lite.score,
-                      scoreKind: "enhanced" as const,
-                      visionStatus: "ready",
-                    },
+          // VLM은 조언(TOP 3)만 반영한다. 대표 점수(score/scoreKind)는
+          // 기본 분석 그대로 두고, VLM 점수는 enhancedScore 별도 참고값으로만 둔다.
+          setSession((prev) =>
+            !prev || prev.measurementId !== measurementId
+              ? prev
+              : {
+                  ...prev,
+                  result: {
+                    ...prev.result,
+                    enhancedScore: lite.score,
+                    visionStatus: lite.complete ? "ready" : "partial",
                   },
-            );
-            toast("AI 스타일 분석이 완료됐어요");
-          }
+                },
+          );
+          if (liteAdvice) toast("AI 스타일 분석이 완료됐어요");
           return;
         }
         const out = await Promise.race([
@@ -1087,38 +1088,35 @@ export function App() {
           persisted: out.persisted,
           error: null,
         });
-        // 점진적 결과: 기본 점수 → Vision-enhanced 점수로 전환하되
-        // 어떤 항목이 추가됐는지 UI가 설명한다.
+        // Vision은 조언(TOP 3)과 카테고리 참고값만 반영한다. 대표
+        // 점수(score/scoreKind)는 기본 분석 그대로이며, enhancedScore는
+        // 별도 참고값으로만 보관한다 (서버 기록도 대표 점수를 덮지 않음).
         setSession((prev) => {
           if (!prev || prev.measurementId !== measurementId) return prev;
           if (out.record && out.persisted) {
             return {
               ...prev,
-              result: fromRecord(out.record),
+              result: {
+                ...fromRecord(out.record),
+                // 구 기록/서버 응답이 enhanced를 대표로 실어 보내도
+                // 현재 세션의 기본 대표 점수를 유지한다.
+                score: prev.result.score,
+                scoreKind: prev.result.scoreKind,
+                enhancedScore: out.enhancedScore,
+                categoryScores: out.categoryScores,
+              },
               saved: true,
               pendingSave: null,
               saveError: null,
-            };
-          }
-          if (out.complete && out.enhancedScore != null) {
-            return {
-              ...prev,
-              result: {
-                ...prev.result,
-                score: out.enhancedScore,
-                enhancedScore: out.enhancedScore,
-                scoreKind: "enhanced" as const,
-                categoryScores: out.categoryScores,
-                visionStatus: "ready",
-              },
             };
           }
           return {
             ...prev,
             result: {
               ...prev.result,
+              enhancedScore: out.enhancedScore,
               categoryScores: out.categoryScores,
-              visionStatus: "partial",
+              visionStatus: out.complete ? "ready" : "partial",
             },
           };
         });
@@ -1130,8 +1128,8 @@ export function App() {
         if (visionJobRef.current.phase === "VISION_CANCELLED") return;
         const message = e instanceof Error ? e.message : "";
         const failure = classifyVisionFailure(message);
-        // 재시도 가능한 일시적 실패만 한 번 자동 재시도 (bounded retry).
-        // 미설정/인증 실패는 재시도해도 같으므로 즉시 종료한다.
+        // 자동 재시도 없음(VISION_MAX_ATTEMPTS=1): 실패하면 기본 결과와
+        // 로컬 추천을 그대로 두고, 사용자가 버튼으로만 다시 시도한다.
         if (attempt < VISION_MAX_ATTEMPTS && failure.retryable) {
           dispatchVisionJob({ type: "vision_failed", measurementId });
           dispatchVisionJob({ type: "vision_retry", measurementId });
@@ -1679,10 +1677,7 @@ export function App() {
           const canonical = await saveMutation.mutateAsync(pendingSave);
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
-            // Vision이 먼저 완료돼 enhanced가 표시 중이면 기본 점수로 되돌리지 않는다
-            if (prev.result.scoreKind === "enhanced" && !canonical.keptExisting) {
-              return { ...prev, saved: true, pendingSave: null, saveError: null };
-            }
+            // Vision은 대표 점수를 바꾸지 않으므로 canonical 기본 기록을 그대로 적용한다.
             return {
               ...prev,
               result: fromRecord(canonical.check),
@@ -2928,11 +2923,6 @@ export function App() {
                 {display.scoreKind === "enhanced"
                   ? "헤어·스타일·분위기까지 포함한 느좋력이에요."
                   : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
-                {!viewingRecord &&
-                vision.phase === "VISION_READY" &&
-                display.localScore != null
-                  ? ` (기본 ${display.localScore}점 → AI 맞춤 포함)`
-                  : ""}
               </p>
             )}
           {/* L2 오늘의 인상 */}
@@ -3115,9 +3105,9 @@ export function App() {
           {!viewingRecord && inference && (
             <section
               className="glass-card inference-card"
-              aria-label="학습형 점수"
+              aria-label="학습형 점수 (실험)"
             >
-              <h4 className="advisor-h4">학습형 점수</h4>
+              <h4 className="advisor-h4">학습형 점수 (실험)</h4>
               {inference.phase === "running" ? (
                 <p className="evidence" role="status">
                   서버 모델이 분석 중이에요…
@@ -3132,7 +3122,8 @@ export function App() {
                     <span className="score-unit">점</span>
                   </p>
                   <p className="evidence">
-                    학습형 모델 점수예요. 위 기본 점수와는 별도로 봐주세요.
+                    실험용 학습형 모델 점수예요. 대표 점수를 대체하지 않으니
+                    위 기본 점수와는 별도로 봐주세요.
                     {inference.result.model?.modelVersion
                       ? ` (${inference.result.model.modelVersion})`
                       : ""}

@@ -958,6 +958,9 @@ function sanitizedTokenCount(v: unknown): number | null {
     : null;
 }
 
+/** 서버 Vision 총 시도 횟수 상한 (최초 1회 + 재시도 최대 1회). */
+export const VISION_SERVER_MAX_ATTEMPTS = 2;
+
 async function completeWithinBudget<T>(
   config: VisionConfig,
   userId: string,
@@ -988,9 +991,9 @@ async function completeWithinBudget<T>(
   if (captions) content.push({ type: "text", text: captions });
 
   let lastError: AnalysisError | null = null;
-  // bounded retry: 분류상 재시도 가치가 있는 실패만 최대 2회 재시도하되,
-  // 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // bounded retry: 분류상 재시도 가치가 있는 실패만 총 2회까지 시도하되
+  // (재시도 최대 1회), 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
+  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
       lastError ??= new AnalysisError(
@@ -1183,7 +1186,7 @@ async function completeWithinBudget<T>(
                 "Vision 분석 연결에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
                 { cause: e },
               );
-      if (!isInternallyRetryable(lastError.code) || attempt >= 2) break;
+      if (!isInternallyRetryable(lastError.code) || attempt >= VISION_SERVER_MAX_ATTEMPTS - 1) break;
       const backoff = 500 * (attempt + 1);
       if (deadline - Date.now() <= backoff + 5_000) break;
       await new Promise((r) => setTimeout(r, backoff));

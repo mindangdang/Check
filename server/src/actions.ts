@@ -2846,7 +2846,7 @@ export const Actions = {
 
   analyzeStyleVision: defineAction({
     description:
-      "촬영 전 명시적으로 동의한 경우에만 얼굴·스타일 ROI 사진을 플랫폼 멀티모달 모델로 분석해 rubric 기반 Vision 카테고리 점수와 스타일링 조언을 반환한다. 사진은 저장하지 않으며, 저장된 기록이 있으면 서버가 로컬 점수를 재계산해 enhanced 점수를 canonical하게 적용한다.",
+      "촬영 전 명시적으로 동의한 경우에만 얼굴·스타일 ROI 사진을 플랫폼 멀티모달 모델로 분석해 rubric 기반 Vision 카테고리 참고값과 스타일링 조언을 반환한다. 사진은 저장하지 않으며, enhancedScore는 snapshot에 별도 참고값으로만 보관하고 기록의 대표 점수(score/scoreKind)는 덮어쓰지 않는다.",
     request: z
       .object({
         consent: z.literal(true),
@@ -3367,7 +3367,9 @@ export const Actions = {
               ...snap,
               v3: {
                 ...v3,
-                scoreKind: combined.complete ? "enhanced" : "basic",
+                // 대표 점수 종류는 기본 분석 그대로 유지한다. Vision
+                // 완료 여부와 무관하게 enhanced로 승격하지 않는다.
+                scoreKind: v3.scoreKind === "legacy" ? "legacy" : "basic",
                 enhancedScore: combined.enhancedScore,
                 categoryScores: combined.categories,
                 visionCategories: combined.visionCategories,
@@ -3386,9 +3388,8 @@ export const Actions = {
             const updated = await db
               .update(schema.checks)
               .set({
-                ...(combined.complete && combined.enhancedScore != null
-                  ? { score: combined.enhancedScore, status: "valid" as const }
-                  : {}),
+                // 대표 점수(score/status)는 덮어쓰지 않는다.
+                // enhancedScore·categoryScores는 snapshot 별도 필드에만 둔다.
                 snapshot: JSON.stringify(nextSnap),
                 revision: sql`${schema.checks.revision} + 1`,
                 updatedAt: new Date(),
@@ -4562,6 +4563,14 @@ export const Actions = {
         const outputSchema = z
           .object({
             questionId: z.enum(["older", "head-size", "uglier"]),
+            status: z
+              .enum([
+                "comparable",
+                "partially_comparable",
+                "no_significant_change",
+                "not_comparable",
+              ])
+              .optional(),
             coreAnswer: z.string().min(10).max(600),
             changesTop3: z
               .array(
@@ -4578,7 +4587,7 @@ export const Actions = {
                   })
                   .strict(),
               )
-              .min(1)
+              .min(0)
               .max(3),
             improvements: z
               .array(
@@ -4586,13 +4595,13 @@ export const Actions = {
                   .object({
                     action: z.string().min(3).max(200),
                     reason: z.string().min(3).max(300),
-                    estimatedMinutes: z.number().min(1).max(1440).nullable(),
+                    estimatedMinutes: z.number().min(0.25).max(5).nullable(),
                   })
                   .strict(),
               )
-              .min(1)
+              .min(0)
               .max(5),
-            captureDifferences: z.array(z.string().min(3).max(300)).min(1).max(6),
+            captureDifferences: z.array(z.string().min(3).max(300)).min(0).max(6),
             limitations: z.array(z.string().min(3).max(300)).max(6),
             confidence: z.number().min(0).max(1),
           })
@@ -4627,6 +4636,30 @@ export const Actions = {
           fail(
             "VISION_FAILED",
             `비교 결과 검증에 실패했어요 (${validated.issues.join("; ")}). 다시 시도해주세요.`,
+          );
+        // VLM 호출 중 사진이 교체·삭제·날짜 변경됐으면 이 결과는 옛
+        // 입력에 대한 것이므로 저장도 반환도 하지 않는다.
+        const [pastNow] = await db
+          .select()
+          .from(schema.longtermPhotos)
+          .where(eq(schema.longtermPhotos.id, args.pastPhotoId));
+        const [currentNow] = await db
+          .select()
+          .from(schema.longtermPhotos)
+          .where(eq(schema.longtermPhotos.id, args.currentPhotoId));
+        const unchanged = (
+          before: typeof past,
+          after: typeof pastNow,
+        ) =>
+          Boolean(after) &&
+          after!.sha256 === before!.sha256 &&
+          after!.revision === before!.revision &&
+          after!.datePrecision === before!.datePrecision &&
+          after!.dateKey === before!.dateKey;
+        if (!unchanged(past, pastNow) || !unchanged(current, currentNow))
+          fail(
+            "REVISION_CONFLICT",
+            "비교하는 동안 사진이 변경됐어요. 결과를 저장하지 않았으니 새로고침 후 다시 비교해주세요.",
           );
         const id = `lt-${cacheKey.slice(0, 32)}`;
         await db

@@ -132,7 +132,7 @@ describe("long-term contract", () => {
     const bad = { ...good, coreAnswer: "보톡스 시술을 고려해보세요. 인상이 달라요." };
     expect(validateLongTermResult(bad, "older").ok).toBe(false);
     const noCapture = { ...good, captureDifferences: [] };
-    expect(validateLongTermResult(noCapture, "older").ok).toBe(false);
+    expect(validateLongTermResult(noCapture, "older").ok).toBe(true); // captureDifferences 0개 허용 (Final Hardening D2)
   });
   test("cache key는 사진·질문·날짜가 바뀌면 달라진다", () => {
     const base = {

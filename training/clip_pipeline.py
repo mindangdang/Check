@@ -1,6 +1,8 @@
-"""단일 CLIP Encoder + Preference Head 파이프라인 (CPU-only).
+"""단일 Encoder + Preference Head 파이프라인 (CPU-only).
 
-모델: openai/clip-vit-base-patch32 (research model)
+기본 모델: google/siglip2-base-patch16-224 (Apache-2.0, 768d,
+production 후보). --encoder clip-vit-b-32를 명시하면 연구용
+openai/clip-vit-base-patch32 (512d) 경로를 쓴다.
 - 공식 모델 카드: "Any deployed use case ... is currently out of scope"
   → 공개 서비스 production 사용 금지. 연구/내부 검증용으로만 유지하고,
   production 전환 시 Owner 승인 후 호환 Encoder(예: LAION CLIP ViT-B-32
@@ -34,8 +36,9 @@
     "anchors": [{"id", "score": 0..100}]}
   faceBbox: [x, y, width, height] (0..1 normalized) 또는
     {"x", "y", "width", "height", "coordinateSpace": "normalized"|"pixel"}
-  embeddings.json: {"<sampleId>": [512 floats]} 또는 {"embeddings": {...}}
-  text-embeddings.json: {"<prompt>": [512 floats]} 또는
+  embeddings.json: {"<sampleId>": [768 floats]} 또는 {"embeddings": {...}}
+    (기본 SigLIP2 768d; clip-vit-b-32 명시 시 512d)
+  text-embeddings.json: {"<prompt>": [768 floats]} 또는
     {"embeddings": {...}} 또는 [{"prompt", "embedding"}]
 """
 from __future__ import annotations
@@ -68,7 +71,7 @@ FEATURE_SCHEMA_VERSION = "clip-feature-v1"
 SEMANTIC_BANK_VERSION = "semantic-bank-v1"
 ABLATION_VERSION = "ablation-v1"
 GOLDEN_FIXTURE_VERSION = "golden-fixture-v1"
-EMBEDDING_DIM = 512
+EMBEDDING_DIM = 768  # 기본 SigLIP2; set_encoder()가 계약 dim으로 교체
 SPLIT_NAMES = ("train", "val", "calibration", "test")
 SPLIT_RATIOS = {"train": 0.60, "val": 0.15, "calibration": 0.10, "test": 0.15}
 MIN_TRAIN_PAIRS = 10
@@ -107,7 +110,7 @@ MANIFEST = {
     "revision": "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268",
     "onnxSource": "onnx-community/clip-vit-base-patch32-ONNX",
     "onnxRevision": "b318363e9c2fe791fd691d44862bb4cd4d7accc5",
-    "embeddingDim": EMBEDDING_DIM,
+    "embeddingDim": 512,
     "preprocessing": {"size": 224, "crop": "center", "resample": "bicubic",
                       "mean": [0.48145466, 0.4578275, 0.40821073],
                       "std": [0.26862954, 0.26130258, 0.27577711]},
@@ -131,7 +134,10 @@ URLS = {
     "clip-full-int8.onnx": f"https://huggingface.co/{MANIFEST['onnxSource']}/resolve/{MANIFEST['onnxRevision']}/onnx/model_int8.onnx",
 }
 
-ENCODER_ID = "clip-vit-b-32"
+# 기본 encoder는 production 후보 SigLIP2다. CLIP은 연구용으로
+# --encoder clip-vit-b-32를 명시할 때만 쓴다 (RESEARCH_ONLY).
+DEFAULT_ENCODER = "siglip2-base-patch16-224"
+ENCODER_ID = DEFAULT_ENCODER
 CONTRACT = ENCODERS[ENCODER_ID]
 _CLIP_MANIFEST = MANIFEST
 
@@ -178,6 +184,9 @@ def set_encoder(encoder_id):
             "files": _manifest_files(CONTRACT),
         }
     return CONTRACT
+
+
+set_encoder(DEFAULT_ENCODER)
 
 
 # ---------- 오류 (오류코드 명시 예외) ----------
@@ -1002,8 +1011,10 @@ def _require_count(actual, minimum, code, what, extra=None):
 
 
 # ---------- embeddings 입력 검증 ----------
-def validate_embeddings(samples, embs, dim=EMBEDDING_DIM):
+def validate_embeddings(samples, embs, dim=None):
     """missing/extra/dim/finite/zero-norm 검증 후 L2 정규화 dict 반환."""
+    if dim is None:
+        dim = EMBEDDING_DIM  # 호출 시점 encoder dim (기본값 바인딩 금지)
     want = {s["id"] for s in samples}
     got = set(embs)
     if want - got:
@@ -1044,7 +1055,7 @@ def load_embeddings_file(path, samples):
         raw = raw["embeddings"]
     if not isinstance(raw, dict):
         _fail(DatasetIntegrityError, "EMBEDDINGS_SCHEMA_INVALID",
-              "embeddings는 {sampleId: [512 floats]} 형식이어야 함", {"path": str(path)})
+              f"embeddings는 {{sampleId: [{EMBEDDING_DIM} floats]}} 형식이어야 함", {"path": str(path)})
     try:
         raw_embs = {k: np.asarray(v, dtype=np.float64) for k, v in raw.items()}
     except (TypeError, ValueError) as e:
@@ -1090,7 +1101,7 @@ def get_embs_with_report(a, samples):
     return validate_embeddings(samples, embs), provenance
 
 
-# ---------- heads (512d embedding only) ----------
+# ---------- heads (embedding only; 기본 768d) ----------
 def prototype(samples, embs):
     """train split sample만으로 만드는 prototype head (호출 측 책임)."""
     def proto(tier, gender=None):
@@ -1377,7 +1388,7 @@ def _normalize_text_embeddings(raw):
     if isinstance(raw, dict):
         return raw
     _fail(DatasetIntegrityError, "TEXT_EMBEDDINGS_SCHEMA_INVALID",
-          "text embeddings는 {prompt: [512 floats]} 형식이어야 함")
+          f"text embeddings는 {{prompt: [{EMBEDDING_DIM} floats]}} 형식이어야 함")
 
 
 def load_text_embeddings(path):
@@ -2032,7 +2043,7 @@ def cmd_download(_a):
 
 
 def _prepare(a, need_embeddings=True):
-    set_encoder(getattr(a, "encoder", None) or "clip-vit-b-32")
+    set_encoder(getattr(a, "encoder", None) or DEFAULT_ENCODER)
     samples, pairs, anchors = load_dataset(a.data)
     report = validate_dataset(samples, pairs, anchors)
     if getattr(a, "check_images", False):
@@ -2311,7 +2322,7 @@ def generate_text_embeddings(prompts):
 
 
 def cmd_semantic_bank(a):
-    set_encoder(getattr(a, "encoder", "clip-vit-b-32") or "clip-vit-b-32")
+    set_encoder(getattr(a, "encoder", DEFAULT_ENCODER) or DEFAULT_ENCODER)
     if getattr(a, "generate", False):
         text_embs = generate_text_embeddings(semantic_prompts())
         if getattr(a, "text_embeddings_out", None):
@@ -2406,7 +2417,7 @@ def cmd_label(a):
 def cmd_bench(a):
     from PIL import Image
 
-    set_encoder(getattr(a, "encoder", None) or "clip-vit-b-32")
+    set_encoder(getattr(a, "encoder", None) or DEFAULT_ENCODER)
     rng = np.random.default_rng(0)
     imgs = [Image.fromarray(rng.integers(0, 255, (400, 300, 3), dtype=np.uint8))
             for _ in range(10)]
@@ -2444,7 +2455,7 @@ def _default_args(**over):
             "min_test_pairs": MIN_TEST_PAIRS, "text_embeddings": None,
             "candidate_embeddings": None, "cache_dir": None,
             "crop_mode": "auto", "check_images": False,
-            "encoder": "clip-vit-b-32", "layout": "embedding",
+            "encoder": DEFAULT_ENCODER, "layout": "embedding",
             "semantic_generate": False}
     base.update(over)
     return SimpleNamespace(**base)
@@ -2591,7 +2602,7 @@ def cmd_smoke(_a):
             if a_arr.shape != (1, 3, 224, 224) or not np.allclose(a_arr, b_arr):
                 _fail(PipelineError, "SMOKE_FAILED",
                       f"preprocess parity 불일치: {enc_id}")
-        set_encoder("clip-vit-b-32")
+        set_encoder(DEFAULT_ENCODER)
         print("crop+preprocess golden parity OK (clip/siglip2)")
         if crop_info["appliedMode"] != "head-aware" or cropped.size[0] != cropped.size[1]:
             _fail(PipelineError, "SMOKE_FAILED", "head-aware crop 실패")
@@ -2618,9 +2629,10 @@ def cmd_smoke(_a):
         if calls["n"] != 2 or rep3["invalidCacheEntries"] != 1:
             _fail(PipelineError, "SMOKE_FAILED", "손상 cache 재계산 실패")
         # cache key는 quant/crop/bbox가 바뀌면 달라진다
+        # (기본 SigLIP2는 fp32만 provisioning되므로 quant 값만 바꿔 비교)
         cfg = feature_config("fp32")
         material = cache_key_material(info["imageSha256"], cfg, crop_info)
-        if cache_key(info["imageSha256"], feature_config("int8"), crop_info) == \
+        if cache_key(info["imageSha256"], {**cfg, "quant": "int8"}, crop_info) == \
                 canonical_sha256(material):
             _fail(PipelineError, "SMOKE_FAILED", "quant가 cache key에 반영되지 않음")
         print("image-validation+head-crop+cache OK")
@@ -2683,7 +2695,7 @@ def _add_common(p, out_default="training/data/artifact.json"):
     p.add_argument("--crop-mode", default="auto",
                    choices=["auto", "head-aware", "center"])
     p.add_argument("--check-images", action="store_true")
-    p.add_argument("--encoder", default="clip-vit-b-32",
+    p.add_argument("--encoder", default=DEFAULT_ENCODER,
                    choices=sorted(ENCODERS))
     p.add_argument("--layout", default="embedding", choices=sorted(LAYOUTS))
     p.add_argument("--semantic-generate", action="store_true",
@@ -2696,9 +2708,9 @@ def main(argv=None):
     for name in ("download", "smoke", "setup"):
         sub.add_parser(name)
     p = sub.add_parser("bench")
-    p.add_argument("--encoder", default="clip-vit-b-32", choices=sorted(ENCODERS))
+    p.add_argument("--encoder", default=DEFAULT_ENCODER, choices=sorted(ENCODERS))
     p = sub.add_parser("provision")
-    p.add_argument("--encoder", default="siglip2-base-patch16-224",
+    p.add_argument("--encoder", default=DEFAULT_ENCODER,
                    choices=sorted(ENCODERS))
     p.add_argument("--vision-only", action="store_true")
     p.add_argument("--force", action="store_true")
@@ -2712,7 +2724,7 @@ def main(argv=None):
     p.add_argument("--generate", action="store_true",
                    help="text tower ONNX로 prompt embedding 직접 생성")
     p.add_argument("--text-embeddings-out")
-    p.add_argument("--encoder", default="clip-vit-b-32", choices=sorted(ENCODERS))
+    p.add_argument("--encoder", default=DEFAULT_ENCODER, choices=sorted(ENCODERS))
     p.add_argument("--out", default="training/data/semantic-bank.json")
     p = sub.add_parser("golden-fixture")
     p.add_argument("--out-dir", "--out", dest="out_dir",
