@@ -1765,15 +1765,22 @@ const evaluateCheck = defineAction({
       const unavailable = (): never => fail("CANONICAL_SCORE_UNAVAILABLE", "사진과 분석 결과를 확인할 수 없어요. 다시 check해주세요.");
       const [rowInference] = args.measurementId ? await db.select().from(schema.canonicalInferenceResults)
         .where(eq(schema.canonicalInferenceResults.measurementId, args.measurementId)) : [];
-      const persisted = rowInference?.status === "ok" ? parseJsonField<{
-        requestId: string; status: string; score: number | null; imageSha256?: string;
+      const persistedRaw = rowInference?.status === "ok" ? parseJsonField<{
+        requestId?: string; status: string; score: number | null; imageSha256?: string;
         model: Record<string, unknown>; vnext?: VNextPrediction; embedding?: { sha256: string };
         crop?: { bboxNormalized: {x0: number; x1: number; y0: number; y1: number};
           cropBoxPixels: {x0: number; x1: number; y0: number}; imageSize: {width: number; height: number} };
       } | null>(rowInference.result, null).value : null;
-      if (rowInference?.status === "ok" && (!persisted || persisted.status !== "ok" ||
-          persisted.requestId !== args.measurementId || persisted.score !== rowInference.score ||
-          (persisted.imageSha256 && persisted.imageSha256 !== args.imageSha256))) unavailable();
+      // 행 자체가 measurementId로 조회되므로 requestId가 없는 구 행도
+      // 같은 측정에 묶인다. requestId가 있으면 반드시 일치해야 한다.
+      // 무결성이 깨진 행은 canonical 적용 시에만 차단하고, 플래그가
+      // 없으면 legacy 저장을 막지 않되 파생 정보(crop/vnext)는 쓰지 않는다.
+      const persistedValid = !!persistedRaw && persistedRaw.status === "ok" &&
+        (persistedRaw.requestId == null || persistedRaw.requestId === args.measurementId) &&
+        persistedRaw.score === rowInference?.score &&
+        (!persistedRaw.imageSha256 || persistedRaw.imageSha256 === args.imageSha256);
+      if (args.applyCanonicalScore && rowInference?.status === "ok" && !persistedValid) unavailable();
+      const persisted = persistedValid ? persistedRaw : null;
       if (args.applyCanonicalScore) {
         if (!persisted || !rowInference || !isNum(rowInference.score) ||
             rowInference.score < 0 || rowInference.score > 100) unavailable();

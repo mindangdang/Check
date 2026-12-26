@@ -995,8 +995,11 @@ async function completeWithinBudget<T>(
   let lastError: AnalysisError | null = null;
   // bounded retry: 분류상 재시도 가치가 있는 실패만 총 2회까지 시도하되
   // (재시도 최대 1회), 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
-  const maxAttempts = options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  const maxAttempts = Math.max(
+    1,
+    Math.min(options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS, VISION_SERVER_MAX_ATTEMPTS),
+  );
+  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS && attempt < maxAttempts; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
       lastError ??= new AnalysisError(

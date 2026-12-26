@@ -401,12 +401,14 @@ export function validateContentSemantics(
   analysis.topFixes = analysis.topFixes.filter((fix, i) => {
     const titleKey = `t:${normalizeActionText(fix.title)}`;
     const stepsKey = `s:${fix.steps.map(normalizeActionText).join("|")}`;
-    const effectKey = `e:${normalizeActionText(fix.expectedVisualEffect)}`;
-    if (seenFix.has(titleKey) || seenFix.has(stepsKey) || seenFix.has(effectKey)) {
+    // 예상 효과가 같다는 것만으로는 동일 행동이 아니다 (서로 다른
+    // 행동이 같은 시각 효과를 낼 수 있다). 제목 또는 실행 단계가
+    // 같을 때만 중복으로 본다.
+    if (seenFix.has(titleKey) || seenFix.has(stepsKey)) {
       issues.push({ code: "DUPLICATE_ACTION_REMOVED", severity: "warning", path: `topFixes[${i}]`, message: `duplicate action removed: ${fix.title}` });
       return false;
     }
-    seenFix.add(titleKey); seenFix.add(stepsKey); seenFix.add(effectKey);
+    seenFix.add(titleKey); seenFix.add(stepsKey);
     const seenStep = new Set<string>();
     fix.steps = fix.steps.filter((step) => {
       const key = normalizeActionText(step);
