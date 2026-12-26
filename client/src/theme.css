@@ -2832,3 +2832,5 @@ body{
 .hr-mirror-toggle[aria-pressed="true"]{background:var(--hr-ink);color:var(--hr-paper);border-color:var(--hr-ink)}
 .hr-diff-chips{display:flex;flex-wrap:wrap;gap:7px}
 .hr-diff-chips span{padding:7px 11px;border-radius:99px;background:var(--hr-gray);font-size:12.5px;font-weight:600;color:var(--hr-ink-2)}
+
+.advisor.hr-num-card{margin-top:14px;border-top:1px solid var(--hr-glass-line);padding-top:6px}

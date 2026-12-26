@@ -127,7 +127,7 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
   };
   return (
-    <section aria-label="바이럴 콘텐츠" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <section aria-label="바이럴 콘텐츠" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {imgUrl && (
         <NumCard num={2} title="남이 보는 내 얼굴" sub="내가 보는 나랑 얼마나 다른지"
           open={open === "perspective"} onToggle={() => toggle("perspective", "camera_analysis_opened")}>

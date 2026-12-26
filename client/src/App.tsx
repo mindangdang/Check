@@ -3293,6 +3293,10 @@ export function App() {
               stylingOnly={session.stylingOnly}
               onFeedback={submitFeedback}
               visionConfigured={visionConfigured}
+              imgUrl={displayImg}
+              score={display.score}
+              recaptureBusy={busy || cameraOpening}
+              onRecapture={() => requireGender(() => recaptureAfterFix())}
             />
           )}
           {!viewingRecord && inference?.applied ? (
@@ -3457,21 +3461,13 @@ export function App() {
             </div>
           )}
 
-          {/* 5. 수정하고 다시 분석 */}
-          <button
-            className="hr-recheck"
-            type="button"
-            disabled={busy || cameraOpening}
-            onClick={() =>
-              requireGender(() =>
-                viewingRecord ? void openCamera() : recaptureAfterFix(),
-              )
-            }
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 3v4h-4" /></svg>
-            {cameraOpening ? "카메라 권한 확인 중…" : "수정하고 다시 분석"}
-          </button>
-          {/* 6. 평소와 비교 (수정하고 다시 분석 아래, 최근 7일 실데이터) */}
+          {viewingRecord && (
+            <button className="hr-recheck" type="button" disabled={busy || cameraOpening}
+              onClick={() => requireGender(() => void openCamera())}>
+              {cameraOpening ? "카메라 권한 확인 중…" : "다시 찍어보기"}
+            </button>
+          )}
+          {/* 6. 평소와 비교 (최근 7일 실데이터) */}
           <section
             className="hr-glass hr-compare compare-card"
             aria-label="평소와 비교"
