@@ -190,6 +190,8 @@ export interface VisionState {
   advice: AppearanceAdvice | null;
   rubric: VisionRubric | null;
   categoryScores: Record<NeujohCategoryKey, number | null> | null;
+  /** Vision/VLM 별도 참고값. 대표 점수를 대체하지 않으며 이 패널은
+   * 점수가 아니라 조언(TOP 3)만 표시한다. */
   enhancedScore: number | null;
   complete: boolean;
   persisted: boolean;
@@ -259,6 +261,11 @@ export function AdvisorPanel({
           {vision.advice ? "AI 맞춤 반영" : "기본 분석 기준"}
         </span>
       </h3>
+      {vision.advice && (
+        <p className="advice-context">
+          AI 맞춤은 아래 추천에만 반영돼요. 대표 점수는 기본 분석 그대로예요.
+        </p>
+      )}
       {stylingOnly && (
         <p className="advice-context">
           수정 후 다시 찍은 사진이에요. 일일 기록에는 반영되지 않아요.

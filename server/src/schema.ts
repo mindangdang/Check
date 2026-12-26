@@ -187,3 +187,64 @@ export const learnedModels = sqliteTable("learned_models", {
   active: integer("active").notNull().default(0),
   createdAt: integer("created_at").notNull(),
 });
+
+/** 장기기록 사진 (과거/현재). 일일 checks·baseline과 완전히 분리되며
+ * 어떤 기준선 계산도 이 테이블을 읽지 않는다 (baseline 오염 금지).
+ * 사진은 저장 동의(photoStorage) 후에만, 다운스케일 JPEG로만 보관한다.
+ * 학습 이용은 별도 동의(trainingConsent) 없이는 금지다. */
+export const longtermPhotos = sqliteTable("longterm_photos", {
+  id: text("id").primaryKey(),
+  kind: text("kind", { enum: ["past", "current"] }).notNull(),
+  datePrecision: text("date_precision", {
+    enum: ["exact", "month", "unknown"],
+  }).notNull(),
+  dateKey: text("date_key"),
+  exifDateKey: text("exif_date_key"),
+  imageBase64: text("image_base64").notNull(),
+  thumbBase64: text("thumb_base64").notNull(),
+  mimeType: text("mime_type").notNull().default("image/jpeg"),
+  sha256: text("sha256").notNull(),
+  width: integer("width").notNull(),
+  height: integer("height").notNull(),
+  storageConsentVersion: text("storage_consent_version").notNull(),
+  trainingConsent: integer("training_consent", { mode: "boolean" })
+    .notNull()
+    .default(false),
+  trainingConsentVersion: text("training_consent_version"),
+  revision: integer("revision").notNull().default(1),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** 장기기록 VLM 비교 결과 cache. 사진 삭제 시 파생 결과도 함께 삭제한다.
+ * cache_key는 사진 해시·날짜·질문·프롬프트·모델 버전을 모두 포함한다. */
+export const longtermComparisons = sqliteTable("longterm_comparisons", {
+  id: text("id").primaryKey(),
+  cacheKey: text("cache_key").notNull().unique(),
+  questionId: text("question_id").notNull(),
+  pastPhotoId: text("past_photo_id").notNull(),
+  currentPhotoId: text("current_photo_id").notNull(),
+  pastSha256: text("past_sha256").notNull(),
+  currentSha256: text("current_sha256").notNull(),
+  promptVersion: text("prompt_version").notNull(),
+  modelVersion: text("model_version").notNull(),
+  result: text("result").notNull(),
+  createdAt: integer("created_at").notNull(),
+});
+
+/** canonical inference 결과 저장 (멱등성). measurement_id가 키이며
+ * 같은 키·다른 payload는 충돌, 같은 payload는 저장 결과 replay다.
+ * 사진·embedding 원본은 저장하지 않는다 (해시·점수·모델 snapshot만). */
+export const canonicalInferenceResults = sqliteTable(
+  "canonical_inference_results",
+  {
+    measurementId: text("measurement_id").primaryKey(),
+    payloadHash: text("payload_hash").notNull(),
+    status: text("status").notNull(),
+    score: integer("score"),
+    result: text("result").notNull(),
+    modelSha256: text("model_sha256"),
+    artifactSha256: text("artifact_sha256"),
+    createdAt: integer("created_at").notNull(),
+  },
+);

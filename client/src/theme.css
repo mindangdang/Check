@@ -2305,3 +2305,42 @@ svg {
 .ai-box-compact .ai-toggle-text span { font-size: 11px; line-height: 1.35; }
 .ai-box-compact { flex-basis: 52%; }
 .ai-box-compact .ai-toggle-text b, .ai-box-compact .ai-toggle-text span { word-break: keep-all; }
+
+/* 학습형 점수 카드 + 장기기록 (무채색, 색은 사진에서만) */
+.inference-card { margin-top: 12px; padding: 16px; }
+.inference-score { font-size: 40px; font-weight: 800; margin: 4px 0; }
+.lt-photo-list {
+  list-style: none; padding: 0; margin: 8px 0 16px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.lt-photo {
+  border: 1px solid var(--line); border-radius: 14px; padding: 8px;
+  background: var(--surface);
+}
+.lt-photo.selected { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
+.lt-photo-main {
+  display: flex; flex-direction: column; gap: 4px; width: 100%;
+  background: none; border: 0; padding: 0; text-align: left;
+  color: var(--text); font: inherit; cursor: pointer;
+}
+.lt-photo-main img {
+  width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 10px;
+}
+.lt-photo-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.lt-photo-actions select, .lt-photo-actions input[type="date"],
+.lt-photo-actions input[type="month"] {
+  width: 100%; padding: 6px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface); color: var(--text);
+}
+.lt-pending { margin: 12px 0; }
+.lt-questions { flex-wrap: wrap; }
+.lt-result { margin-top: 16px; padding: 16px; }
+.lt-result h3 { margin: 16px 0 6px; }
+.lt-result h3:first-child { margin-top: 0; }
+.lt-changes { padding-left: 20px; }
+.lt-attribution {
+  margin-left: 8px; font-size: 12px; color: var(--sub);
+  border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px;
+}
+.chart-fold { margin: 8px 0; }

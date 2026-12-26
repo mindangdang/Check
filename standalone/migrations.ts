@@ -109,6 +109,12 @@ export function detectBaseline(db: SqliteAdapter): string[] {
     tableExists(db, "learned_models")
   )
     applied.push("0007");
+  if (
+    tableExists(db, "longterm_photos") &&
+    tableExists(db, "longterm_comparisons") &&
+    tableExists(db, "canonical_inference_results")
+  )
+    applied.push("0008");
   return applied;
 }
 

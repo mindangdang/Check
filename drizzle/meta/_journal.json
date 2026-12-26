@@ -50,6 +50,13 @@
       "when": 1798200000000,
       "tag": "0007_learned_engine_training",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798300000000,
+      "tag": "0008_longterm_canonical",
+      "breakpoints": true
     }
   ]
 }

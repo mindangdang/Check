@@ -4,6 +4,11 @@
 // 학습 이용 권한이 확보된 사진만 등록할 것 (usagePermission 필수).
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
+import {
+  activateArtifact,
+  inferenceHealth,
+  rollbackArtifact,
+} from "./inferenceClient";
 
 type Sample = Awaited<ReturnType<typeof api.listTrainingSamples>>["samples"][number];
 type Model = Awaited<ReturnType<typeof api.listLearnedModels>>["models"][number];
@@ -56,10 +61,11 @@ export function TrainingStudio({ toast }: { toast: (m: string) => void }) {
     if (form.embeddingJson.trim()) {
       try {
         const v = JSON.parse(form.embeddingJson) as unknown;
-        if (!Array.isArray(v) || v.length !== 512) throw new Error("dim");
+        if (!Array.isArray(v) || (v.length !== 512 && v.length !== 768))
+          throw new Error("dim");
         embedding = v as number[];
       } catch {
-        toast("embedding은 512차원 JSON 배열이어야 해요.");
+        toast("embedding은 512(CLIP) 또는 768(SigLIP2)차원 JSON 배열이어야 해요.");
         return;
       }
     }
@@ -105,6 +111,17 @@ export function TrainingStudio({ toast }: { toast: (m: string) => void }) {
   // 키보드 단축키: ← A 우세, → B 우세, ↓ 비슷함, Space 보류(다음 쌍)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // 입력 필드 포커스 중에는 단축키를 가로채지 않는다 (텍스트 편집 우선).
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT")
+      )
+        return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const pair = suggested[0];
       if (!pair) return;
       if (e.key === "ArrowLeft") void label(pair, 1);
@@ -177,7 +194,7 @@ export function TrainingStudio({ toast }: { toast: (m: string) => void }) {
         <input placeholder="스타일 태그 (쉼표 구분)" value={form.styleTags} onChange={(e) => setForm({ ...form, styleTags: e.target.value })} />
         <input placeholder="출처 (sourceType)" value={form.sourceType} onChange={(e) => setForm({ ...form, sourceType: e.target.value })} />
         <input placeholder="사용 권한 근거 (필수)" value={form.usagePermission} onChange={(e) => setForm({ ...form, usagePermission: e.target.value })} />
-        <textarea placeholder="embedding JSON 512차원 (선택 — Python 파이프라인 출력)" value={form.embeddingJson} onChange={(e) => setForm({ ...form, embeddingJson: e.target.value })} />
+        <textarea placeholder="embedding JSON 512/768차원 (선택 — Python 파이프라인 출력)" value={form.embeddingJson} onChange={(e) => setForm({ ...form, embeddingJson: e.target.value })} />
         <button disabled={busy} onClick={() => void register()}>샘플 등록</button>
       </div>
       <ul>
@@ -241,6 +258,108 @@ export function TrainingStudio({ toast }: { toast: (m: string) => void }) {
         ))}
       </ul>
       <button onClick={() => void activate(null)}>legacy로 rollback</button>
+
+      <h3>Python 파이프라인 연결</h3>
+      <p>
+        데이터셋을 export해 <code>training/clip_pipeline.py</code>로 학습하고,
+        canonical artifact를 import·활성화합니다. 품질 검증 전 artifact는
+        서버가 활성화를 거부합니다.
+      </p>
+      <div className="row">
+        <button
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            void api
+              .exportTrainingDataset({})
+              .then((dataset) => {
+                const blob = new Blob([JSON.stringify(dataset, null, 2)], {
+                  type: "application/json",
+                });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "training-dataset.json";
+                a.click();
+                URL.revokeObjectURL(url);
+                toast(
+                  `데이터셋 export 완료 (샘플 ${dataset.sampleCount}, 쌍 ${dataset.pairCount})`,
+                );
+              })
+              .catch(() => toast("export에 실패했어요."))
+              .finally(() => setBusy(false));
+          }}
+        >
+          데이터셋 JSON export
+        </button>
+        <label className="btn btn-ghost btn-small">
+          canonical artifact import
+          <input
+            type="file"
+            accept="application/json"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              setBusy(true);
+              void file
+                .text()
+                .then(async (text) => {
+                  const imported = await api.importCanonicalArtifact({
+                    artifactJson: text,
+                  });
+                  toast(
+                    `artifact 등록: ${imported.modelVersion} (${imported.status})`,
+                  );
+                  const health = await activateArtifact(text);
+                  toast(
+                    health.ready
+                      ? "runtime 활성화 완료"
+                      : `활성화됐지만 준비 안 됨: ${JSON.stringify(health.reasons)}`,
+                  );
+                  await reload();
+                })
+                .catch((err: unknown) =>
+                  toast(
+                    err instanceof Error ? err.message : "import에 실패했어요.",
+                  ),
+                )
+                .finally(() => setBusy(false));
+            }}
+          />
+        </label>
+        <button
+          disabled={busy}
+          onClick={() => {
+            void rollbackArtifact()
+              .then((h) =>
+                toast(
+                  h.ready
+                    ? "이전 artifact로 rollback했어요."
+                    : "rollback했어요 (활성 artifact 없음/준비 안 됨).",
+                ),
+              )
+              .catch((err: unknown) =>
+                toast(err instanceof Error ? err.message : "rollback 실패"),
+              );
+          }}
+        >
+          runtime rollback
+        </button>
+        <button
+          disabled={busy}
+          onClick={() => {
+            void inferenceHealth()
+              .then((h) => toast(`inference health: ${JSON.stringify(h)}`))
+              .catch((err: unknown) =>
+                toast(err instanceof Error ? err.message : "health 실패"),
+              );
+          }}
+        >
+          inference health
+        </button>
+      </div>
     </section>
   );
 }
