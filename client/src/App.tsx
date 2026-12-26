@@ -3125,46 +3125,6 @@ export function App() {
 
           </section>
 
-          {/* 4. 평소와 비교 */}
-          <section className="glass-card compare-card" aria-label="평소와 비교">
-            <h3 className="glass-card-title">평소와 비교</h3>
-            {isNum(display.conditionScore) ? (
-              <>
-                <p className="evidence">
-                  개인 컨디션 {Math.round(display.conditionScore)}점 (평소 =
-                  75점). 느좋력과는 따로 보는 값이에요.
-                </p>
-                {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
-                  (k, i) => {
-                    const s = display.categories[k];
-                    if (!isNum(s)) return null;
-                    return (
-                      <CauseBar
-                        key={k}
-                        name={`${CONFIG.categoryLabels[k]} 컨디션`}
-                        pctText={`${Math.round(s)}점`}
-                        widthPct={s}
-                        evidence={
-                          s < 75
-                            ? "평소보다 낮게 측정됐어요."
-                            : "평소 수준 이상으로 측정됐어요."
-                        }
-                        tone={i}
-                      />
-                    );
-                  },
-                )}
-              </>
-            ) : (
-              <p className="evidence">
-                서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면 평소
-                대비 변화를 비교할 수 있어요 (현재{" "}
-                {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}/
-                {CONFIG.baseline.requiredDays}일).
-              </p>
-            )}
-          </section>
-
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
           {!viewingRecord && session?.advice && (
@@ -3446,6 +3406,46 @@ export function App() {
           >
             고치고 다시 체크
           </button>
+          {/* 평소와 비교 (고치고 다시 체크 아래) */}
+          <section className="glass-card compare-card" aria-label="평소와 비교">
+            <h3 className="glass-card-title">평소와 비교</h3>
+            {isNum(display.conditionScore) ? (
+              <>
+                <p className="evidence">
+                  개인 컨디션 {Math.round(display.conditionScore)}점 (평소 =
+                  75점). 느좋력과는 따로 보는 값이에요.
+                </p>
+                {(["puffiness", "skin", "fatigue"] as CategoryKey[]).map(
+                  (k, i) => {
+                    const s = display.categories[k];
+                    if (!isNum(s)) return null;
+                    return (
+                      <CauseBar
+                        key={k}
+                        name={`${CONFIG.categoryLabels[k]} 컨디션`}
+                        pctText={`${Math.round(s)}점`}
+                        widthPct={s}
+                        evidence={
+                          s < 75
+                            ? "평소보다 낮게 측정됐어요."
+                            : "평소 수준 이상으로 측정됐어요."
+                        }
+                        tone={i}
+                      />
+                    );
+                  },
+                )}
+              </>
+            ) : (
+              <p className="evidence">
+                서로 다른 {CONFIG.baseline.requiredDays}일 기록이 쌓이면 평소
+                대비 변화를 비교할 수 있어요 (현재{" "}
+                {Math.min(display.baselineDays, CONFIG.baseline.requiredDays)}/
+                {CONFIG.baseline.requiredDays}일).
+              </p>
+            )}
+          </section>
+
         </>
       )}
     </section>
