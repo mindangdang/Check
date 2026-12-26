@@ -3965,6 +3965,8 @@ export function App() {
         <p>하루 대표 측정값 하나만 저장돼요. 사진은 저장하지 않아요.</p>
       </header>
 
+      <LongTermSection toast={toast} guest={guestSession} />
+
       {viewingRecord && resultSection}
 
       <section className="section" aria-labelledby="historyTitle">
@@ -4155,7 +4157,6 @@ export function App() {
         )}
       </section>
 
-      <LongTermSection toast={toast} guest={guestSession} />
     </div>
   );
 
@@ -4206,7 +4207,6 @@ export function App() {
 
       <section className="section" aria-labelledby="aiTitle">
         <h2 id="aiTitle" className="sr-only">AI 맞춤 스타일링 설정</h2>
-        {aiToggle}
         {scoringToggle}
         {aiDetails}
       </section>
