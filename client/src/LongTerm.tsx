@@ -284,11 +284,15 @@ export function LongTermSection({
     return (
       <section className="section" aria-labelledby="longtermTitle">
         <div className="section-head">
-          <h2 id="longtermTitle">장기기록 비교</h2>
+          <h2 id="longtermTitle">예전 사진과 비교하기</h2>
         </div>
-        <div className="empty">
-          과거 사진과 지금을 비교하는 기능은 로그인 후 이용할 수 있어요.
+        <p className="evidence">예전 사진을 첨부하고 지금 사진과 비교해, 왜 달라 보이는지 질문별로 설명해요.</p>
+        <div className="chips lt-questions" role="group" aria-label="비교 질문">
+          {LONGTERM_QUESTIONS.map((q) => (
+            <button key={q.id} type="button" className="chip" aria-pressed={questionId === q.id} onClick={() => setQuestionId(q.id)}>{q.text}</button>
+          ))}
         </div>
+        <div className="empty">사진 첨부와 비교는 로그인 후 이용할 수 있어요. 예전 사진 1장과 지금 사진 1장이 필요해요.</div>
       </section>
     );
   }
@@ -390,7 +394,7 @@ export function LongTermSection({
   return (
     <section className="section" aria-labelledby="longtermTitle">
       <div className="section-head">
-        <h2 id="longtermTitle">장기기록 비교</h2>
+        <h2 id="longtermTitle">예전 사진과 비교하기</h2>
       </div>
       <p className="evidence">
         과거 사진과 지금 사진을 나란히 보고, 왜 달라 보이는지 질문별로
@@ -398,6 +402,22 @@ export function LongTermSection({
         않아요. 사진은 축소본만 내 계정 저장소에 보관되고, 삭제하면 비교
         결과까지 함께 지워져요.
       </p>
+
+      <h3>무엇이 궁금해요?</h3>
+      <div className="chips lt-questions" role="group" aria-label="비교 질문">
+        {LONGTERM_QUESTIONS.map((q) => (
+          <button
+            key={q.id}
+            type="button"
+            className="chip"
+            aria-pressed={questionId === q.id}
+            onClick={() => setQuestionId(q.id)}
+          >
+            {q.text}
+          </button>
+        ))}
+      </div>
+      <p className="evidence">① 예전 사진 첨부 → ② 지금 사진 첨부 → ③ 아래에서 비교하기</p>
 
       <label className="eval-consent">
         <input
@@ -414,14 +434,14 @@ export function LongTermSection({
           className="btn btn-ghost btn-small"
           onClick={() => pastInput.current?.click()}
         >
-          과거 사진 추가 (여러 장)
+          ① 예전 사진 첨부
         </button>
         <button
           type="button"
           className="btn btn-ghost btn-small"
           onClick={() => currentInput.current?.click()}
         >
-          현재 사진 추가·촬영
+          ② 지금 사진 첨부·촬영
         </button>
       </div>
       <input
@@ -554,7 +574,7 @@ export function LongTermSection({
         </div>
       )}
 
-      <h3>과거 사진 {pastPhotos.length}장</h3>
+      <h3>예전 사진 {pastPhotos.length}장</h3>
       {pastPhotos.length === 0 ? (
         <div className="empty">등록된 과거 사진이 없어요.</div>
       ) : (
@@ -564,7 +584,7 @@ export function LongTermSection({
           )}
         </ul>
       )}
-      <h3>현재 사진 {currentPhotos.length}장</h3>
+      <h3>지금 사진 {currentPhotos.length}장</h3>
       {currentPhotos.length === 0 ? (
         <div className="empty">
           현재 사진을 추가하거나, 등록된 사진 중 골라주세요.
@@ -577,20 +597,6 @@ export function LongTermSection({
         </ul>
       )}
 
-      <h3>무엇이 궁금해요?</h3>
-      <div className="chips lt-questions" role="group" aria-label="비교 질문">
-        {LONGTERM_QUESTIONS.map((q) => (
-          <button
-            key={q.id}
-            type="button"
-            className="chip"
-            aria-pressed={questionId === q.id}
-            onClick={() => setQuestionId(q.id)}
-          >
-            {q.text}
-          </button>
-        ))}
-      </div>
       <label className="eval-consent">
         <input
           type="checkbox"
