@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   VERDICT_BANDS,
   VERDICT_POOLS,
+  MEME_VERDICTS,
   verdictBandFor,
   verdictPoolFor,
   verdictTextFor,
@@ -80,7 +81,7 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictTextFor(input)).toBe(a);
     expect(verdictTextFor({ ...input, score: 90 })).toBe(a); // 같은 구간
     const otherBand = verdictTextFor({ ...input, score: 70 });
-    expect(verdictPoolFor(70, "male")).toContain(otherBand);
+    expect(MEME_VERDICTS["65-74"]).toContain(otherBand);
     expect(otherBand).not.toBe(a);
   });
 

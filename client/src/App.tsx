@@ -3182,7 +3182,9 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-          {/* L4 상세 접기 */}
+          </section>
+
+          {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
           <details className="hr-num-card result-details">
             <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
             {display.categoryScores && (
@@ -3273,8 +3275,6 @@ export function App() {
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
           </details>
-
-          </section>
 
           {display.score != null && (
             <ViralPanel measurementId={display.measurementId}
