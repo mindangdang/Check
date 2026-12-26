@@ -61,8 +61,8 @@ function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   );
 }
 
-export function ViralPanel({ score, measurementId, imgUrl, guest, forecastHeadline }: {
-  score: number; measurementId: string | null; imgUrl: string | null;
+export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline }: {
+  measurementId: string | null; imgUrl: string | null;
   guest: boolean; forecastHeadline?: string | null;
 }) {
   const [analysis, setAnalysis] = useState<ContentAnalysis | null>(null);
@@ -70,7 +70,6 @@ export function ViralPanel({ score, measurementId, imgUrl, guest, forecastHeadli
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
-  const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
 
   async function runAnalysis() {
     if (!imgUrl || !consent || busy) return;
@@ -88,15 +87,6 @@ export function ViralPanel({ score, measurementId, imgUrl, guest, forecastHeadli
       setAnalysis(res.analysis);
     } catch { setError("분석에 실패했어요. 잠시 후 다시 시도해주세요."); }
     finally { setBusy(false); }
-  }
-  async function createChallenge() {
-    try {
-      const res = await api.createChallenge({
-        score, tags: [], styleId: null, selfEstimate: null, shareConsent: true,
-      });
-      setChallengeUrl(`${location.origin}${location.pathname}#challenge=${res.token}`);
-      trackAnalytics("challenge_created");
-    } catch { setError("대결 링크 생성에 실패했어요."); }
   }
   const toggle = (key: string, event: Parameters<typeof trackAnalytics>[0]) => {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
@@ -134,17 +124,35 @@ export function ViralPanel({ score, measurementId, imgUrl, guest, forecastHeadli
           </div>
         </>
       )}
-      {!guest && (
-        <div className="hr-glass" style={{ padding: 16 }}>
-          <h3>친구 대결</h3>
-          <p>{pickPhrase("challenge", measurementId ?? "").text}</p>
-          {!challengeUrl
-            ? <button type="button" className="btn" onClick={() => void createChallenge()}>대결 링크 만들기 (점수만 공유)</button>
-            : <p><a href={challengeUrl}>{challengeUrl}</a>{" "}
-                <button type="button" className="link-btn" onClick={() => void navigator.clipboard?.writeText(challengeUrl)}>복사</button></p>}
-        </div>
-      )}
     </section>
+  );
+}
+
+// 친구 대결은 결과 화면 맨 아래에 따로 렌더링한다 (App.tsx).
+export function ChallengeCard({ score, measurementId }: {
+  score: number; measurementId: string | null;
+}) {
+  const [challengeUrl, setChallengeUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  async function createChallenge() {
+    try {
+      const res = await api.createChallenge({
+        score, tags: [], styleId: null, selfEstimate: null, shareConsent: true,
+      });
+      setChallengeUrl(`${location.origin}${location.pathname}#challenge=${res.token}`);
+      trackAnalytics("challenge_created");
+    } catch { setError("대결 링크 생성에 실패했어요."); }
+  }
+  return (
+    <div className="hr-glass" style={{ padding: 16 }}>
+      <h3>친구 대결</h3>
+      <p>{pickPhrase("challenge", measurementId ?? "").text}</p>
+      {!challengeUrl
+        ? <button type="button" className="btn" onClick={() => void createChallenge()}>대결 링크 만들기 (점수만 공유)</button>
+        : <p><a href={challengeUrl}>{challengeUrl}</a>{" "}
+            <button type="button" className="link-btn" onClick={() => void navigator.clipboard?.writeText(challengeUrl)}>복사</button></p>}
+      {error && <p role="alert">{error}</p>}
+    </div>
   );
 }
 

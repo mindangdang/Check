@@ -7,7 +7,7 @@ import {
   type InferenceResult,
 } from "./inferenceClient";
 import { LongTermSection } from "./LongTerm";
-import { ViralPanel, WrappedCard } from "./Viral";
+import { ChallengeCard, ViralPanel, WrappedCard } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -3317,7 +3317,7 @@ export function App() {
           </section>
 
           {display.score != null && (
-            <ViralPanel score={display.score} measurementId={display.measurementId}
+            <ViralPanel measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
               forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
@@ -3673,6 +3673,10 @@ export function App() {
           >
             결과 문구 복사
           </button>
+          {/* 7. 친구 대결 (결과 화면 맨 아래) */}
+          {display.score != null && !guestSession && (
+            <ChallengeCard score={display.score} measurementId={display.measurementId} />
+          )}
         </>
       )}
     </section>
