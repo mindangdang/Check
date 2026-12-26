@@ -248,3 +248,44 @@ export const canonicalInferenceResults = sqliteTable(
     createdAt: integer("created_at").notNull(),
   },
 );
+
+/** 친구 대결: 토큰 해시만 저장, allowlist 정보만 공개. 원본 사진 없음. */
+export const viralChallenges = sqliteTable("viral_challenges", {
+  id: text("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  ownerScore: integer("owner_score").notNull(),
+  ownerTags: text("owner_tags").notNull().default("[]"),
+  ownerStyleId: text("owner_style_id"),
+  ownerSelfEstimate: integer("owner_self_estimate"),
+  modelVersion: text("model_version"),
+  calibrationVersion: text("calibration_version"),
+  shareConsent: integer("share_consent", { mode: "boolean" }).notNull().default(false),
+  challengerScore: integer("challenger_score"),
+  challengerTags: text("challenger_tags"),
+  challengerStyleId: text("challenger_style_id"),
+  challengerSelfEstimate: integer("challenger_self_estimate"),
+  challengerModelVersion: text("challenger_model_version"),
+  challengerCalibrationVersion: text("challenger_calibration_version"),
+  challengerConsent: integer("challenger_consent", { mode: "boolean" }).notNull().default(false),
+  expiresAt: integer("expires_at").notNull(),
+  revokedAt: integer("revoked_at"),
+  createdAt: integer("created_at").notNull(),
+});
+
+/** 친구 평가 요청: 사진 공유 동의 후에만, 실제 친구 입력만 저장. */
+export const viralFriendEvals = sqliteTable("viral_friend_evals", {
+  id: text("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  photoShareConsent: integer("photo_share_consent", { mode: "boolean" }).notNull().default(false),
+  scores: text("scores").notNull().default("[]"),
+  expiresAt: integer("expires_at").notNull(),
+  revokedAt: integer("revoked_at"),
+  createdAt: integer("created_at").notNull(),
+});
+
+/** 콘텐츠 분석 cache: 사진 해시+모델+프롬프트+스키마+추구미 키. 실패 미저장. */
+export const contentAnalyses = sqliteTable("content_analyses", {
+  cacheKey: text("cache_key").primaryKey(),
+  result: text("result").notNull(),
+  createdAt: integer("created_at").notNull(),
+});

@@ -7,6 +7,7 @@ import {
   type InferenceResult,
 } from "./inferenceClient";
 import { LongTermSection } from "./LongTerm";
+import { SelfEstimateInput, ViralPanel, WrappedCard } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
@@ -610,6 +611,7 @@ export function App() {
       return false;
     }
   });
+  const [selfEstimate, setSelfEstimate] = useState<number | null>(null);
   const visionConsentRef = useRef(visionConsent);
   visionConsentRef.current = visionConsent;
   // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
@@ -3330,6 +3332,10 @@ export function App() {
 
           </section>
 
+          {display.score != null && (
+            <ViralPanel score={display.score} measurementId={display.measurementId}
+              imgUrl={displayImg} selfEstimate={selfEstimate} guest={guestSession} />
+          )}
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
           {!viewingRecord && session?.advice && (
@@ -4185,6 +4191,7 @@ export function App() {
         )}
 
         <div>
+          <SelfEstimateInput value={selfEstimate} onChange={setSelfEstimate} />
           <div className="hr-check-row">
             {aiToggle}
             <button
@@ -4283,6 +4290,7 @@ export function App() {
       </header>
 
       <LongTermSection toast={toast} guest={guestSession} />
+      {!guestSession && <WrappedCard />}
 
       {viewingRecord && resultSection}
 

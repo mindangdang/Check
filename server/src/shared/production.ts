@@ -45,6 +45,12 @@ export const ANALYTICS_EVENTS = [
   "share_completed",
   "share_downloaded",
   "share_cancelled",
+  "self_estimate_submitted", "content_analysis_requested",
+  "style_recommendation_opened", "potential_unlock_opened",
+  "camera_analysis_opened", "perspective_simulation_viewed",
+  "share_card_generated", "share_action_requested",
+  "challenge_created", "challenge_opened", "challenge_completed",
+  "wrapped_viewed",
 ] as const;
 export type AnalyticsEventName = (typeof ANALYTICS_EVENTS)[number];
 

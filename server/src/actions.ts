@@ -130,6 +130,10 @@ import {
   validatePhotoDate,
   type LongTermQuestionId,
 } from "./shared/longTerm";
+import {
+  buildContentPrompt, challengeComparable, contentAnalysisSchema,
+  contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis,
+} from "./shared/viral";
 import { CONSENT_VERSIONS } from "./shared/encoderContract";
 
 
@@ -2272,6 +2276,9 @@ export const Actions = {
         db.delete(schema.canonicalInferenceResults),
         db.delete(schema.longtermComparisons),
         db.delete(schema.longtermPhotos),
+        db.delete(schema.viralChallenges),
+        db.delete(schema.viralFriendEvals),
+        db.delete(schema.contentAnalyses),
         bumpRevisionStatement(ctx, null),
       ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
       ctx.invalidateQueries();
@@ -4936,4 +4943,197 @@ export const Actions = {
       };
     },
   }),
+  /* ---------- Viral: 통합 콘텐츠 분석 (VLM 1회, 캐시) ---------- */
+  analyzeContent: defineAction({
+    description: "명시 동의 시 사진 1장을 VLM 1회로 분석해 키워드·추구미·잠재력·카메라 판정을 반환한다. 대표 점수는 만들지 않는다.",
+    request: z.object({
+      consent: z.literal(true),
+      image: z.object({ dataBase64: z.string().min(100).max(2_000_000), mimeType: z.string() }).strict(),
+      desiredStyleId: z.string().max(40).nullable().optional(),
+    }).strict(),
+    response: z.object({ analysis: contentAnalysisSchema, cached: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const photoHash = await sha256OfBase64(args.image.dataBase64);
+      const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity ?? "unknown";
+      const cacheKey = contentCacheKeyMaterial({ photoHash, modelIdentity, desiredStyleId: args.desiredStyleId ?? null });
+      const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
+      if (hit) {
+        const cached = validateContentAnalysis(parseJsonField(hit.result, null).value);
+        if (cached) return { analysis: cached, cached: true };
+      }
+      const raw = await ctx.inference.complete(buildContentPrompt(args.desiredStyleId ?? null), {
+        schema: contentAnalysisSchema,
+        system: "너는 스타일링 관찰자다. 점수·타인 평가·예상 점수 상승을 만들지 않는다.",
+        images: [{ dataBase64: args.image.dataBase64, mimeType: args.image.mimeType === 'image/png' ? 'image/png' as const : 'image/jpeg' as const }],
+        timeout_secs: 50,
+      });
+      const analysis = validateContentAnalysis(raw);
+      if (!analysis) fail("VISION_INVALID_OUTPUT", "분석 결과를 검증하지 못했어요.");
+      if (analysis!.status !== "unassessable") {
+        await db.insert(schema.contentAnalyses)
+          .values({ cacheKey, result: JSON.stringify(analysis), createdAt: Date.now() })
+          .onConflictDoNothing();
+      }
+      return { analysis: analysis!, cached: false };
+    },
+  }),
+
+  createChallenge: defineAction({
+    description: "친구 대결 링크 생성. allowlist 정보만, 토큰 해시만 저장, 7일 만료.",
+    request: z.object({
+      score: z.number().int().min(0).max(100), tags: z.array(z.string().max(30)).max(4),
+      styleId: z.string().max(40).nullable().optional(), selfEstimate: z.number().int().min(0).max(100).nullable().optional(),
+      modelVersion: z.string().max(80).nullable().optional(), calibrationVersion: z.string().max(40).nullable().optional(),
+      shareConsent: z.literal(true),
+    }).strict(),
+    response: z.object({ token: z.string(), expiresAt: z.number() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const token = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const tokenHash = await sha256OfBase64(btoa(token));
+      const expiresAt = Date.now() + 7 * 86400_000;
+      await db.insert(schema.viralChallenges).values({
+        id: crypto.randomUUID(), tokenHash, ownerScore: args.score,
+        ownerTags: JSON.stringify(args.tags), ownerStyleId: args.styleId ?? null,
+        ownerSelfEstimate: args.selfEstimate ?? null, modelVersion: args.modelVersion ?? null,
+        calibrationVersion: args.calibrationVersion ?? null, shareConsent: true,
+        expiresAt, createdAt: Date.now(),
+      });
+      return { token, expiresAt };
+    },
+  }),
+
+  getChallenge: defineAction({
+    description: "대결 링크 조회 (allowlist만, 만료/철회 시 null).",
+    request: z.object({ token: z.string().min(16).max(128) }).strict(),
+    response: z.object({ challenge: z.object({
+      ownerScore: z.number(), ownerTags: z.array(z.string()), ownerStyleId: z.string().nullable(),
+      challengerScore: z.number().nullable(), comparable: z.boolean().nullable(),
+    }).nullable() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const tokenHash = await sha256OfBase64(btoa(args.token));
+      const [row] = await db.select().from(schema.viralChallenges).where(eq(schema.viralChallenges.tokenHash, tokenHash));
+      if (!row || row.revokedAt || row.expiresAt < Date.now() || !row.shareConsent) return { challenge: null };
+      return { challenge: {
+        ownerScore: row.ownerScore, ownerTags: parseJsonField<string[]>(row.ownerTags, []).value,
+        ownerStyleId: row.ownerStyleId, challengerScore: row.challengerConsent ? row.challengerScore : null,
+        comparable: row.challengerScore == null ? null : challengeComparable(
+          { modelVersion: row.modelVersion, calibrationVersion: row.calibrationVersion },
+          { modelVersion: row.challengerModelVersion, calibrationVersion: row.challengerCalibrationVersion }),
+      } };
+    },
+  }),
+
+  joinChallenge: defineAction({
+    description: "친구가 자기 결과로 대결 참여 (멱등: 재참여 시 기존 결과 유지).",
+    request: z.object({
+      token: z.string().min(16).max(128), score: z.number().int().min(0).max(100),
+      tags: z.array(z.string().max(30)).max(4), styleId: z.string().max(40).nullable().optional(),
+      selfEstimate: z.number().int().min(0).max(100).nullable().optional(),
+      modelVersion: z.string().max(80).nullable().optional(), calibrationVersion: z.string().max(40).nullable().optional(),
+      shareConsent: z.literal(true),
+    }).strict(),
+    response: z.object({ ok: z.boolean(), alreadyJoined: z.boolean() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const tokenHash = await sha256OfBase64(btoa(args.token));
+      const [row] = await db.select().from(schema.viralChallenges).where(eq(schema.viralChallenges.tokenHash, tokenHash));
+      if (!row || row.revokedAt || row.expiresAt < Date.now()) fail("CHALLENGE_NOT_FOUND", "대결 링크가 만료됐거나 철회됐어요.");
+      if (row!.challengerScore != null) return { ok: true, alreadyJoined: true };
+      await db.update(schema.viralChallenges).set({
+        challengerScore: args.score, challengerTags: JSON.stringify(args.tags),
+        challengerStyleId: args.styleId ?? null, challengerSelfEstimate: args.selfEstimate ?? null,
+        challengerModelVersion: args.modelVersion ?? null,
+        challengerCalibrationVersion: args.calibrationVersion ?? null, challengerConsent: true,
+      }).where(eq(schema.viralChallenges.id, row!.id));
+      return { ok: true, alreadyJoined: false };
+    },
+  }),
+
+  revokeChallenge: defineAction({
+    description: "대결 링크 철회.",
+    request: z.object({ token: z.string().min(16).max(128) }).strict(),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const tokenHash = await sha256OfBase64(btoa(args.token));
+      await db.update(schema.viralChallenges).set({ revokedAt: Date.now() })
+        .where(eq(schema.viralChallenges.tokenHash, tokenHash));
+      return { ok: true };
+    },
+  }),
+
+  createFriendEval: defineAction({
+    description: "친구 평가 요청 링크 (사진 공유 동의 필수).",
+    request: z.object({ photoShareConsent: z.literal(true) }).strict(),
+    response: z.object({ token: z.string(), expiresAt: z.number() }),
+    async handler(ctx) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const token = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const expiresAt = Date.now() + 7 * 86400_000;
+      await db.insert(schema.viralFriendEvals).values({
+        id: crypto.randomUUID(), tokenHash: await sha256OfBase64(btoa(token)),
+        photoShareConsent: true, expiresAt, createdAt: Date.now(),
+      });
+      return { token, expiresAt };
+    },
+  }),
+
+  submitFriendEval: defineAction({
+    description: "실제 친구 평가 제출 (0~100, 최대 20건).",
+    request: z.object({ token: z.string().min(16).max(128), score: z.number().int().min(0).max(100) }).strict(),
+    response: z.object({ ok: z.boolean(), count: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const tokenHash = await sha256OfBase64(btoa(args.token));
+      const [row] = await db.select().from(schema.viralFriendEvals).where(eq(schema.viralFriendEvals.tokenHash, tokenHash));
+      if (!row || row.revokedAt || row.expiresAt < Date.now() || !row.photoShareConsent)
+        fail("EVAL_NOT_FOUND", "평가 링크가 만료됐거나 철회됐어요.");
+      const scores = parseJsonField<number[]>(row!.scores, []).value;
+      if (scores.length >= 20) fail("EVAL_FULL", "평가가 가득 찼어요.");
+      scores.push(args.score);
+      await db.update(schema.viralFriendEvals).set({ scores: JSON.stringify(scores) })
+        .where(eq(schema.viralFriendEvals.id, row!.id));
+      return { ok: true, count: scores.length };
+    },
+  }),
+
+  getFriendEval: defineAction({
+    description: "친구 평가 집계 (실제 입력만, 없으면 null).",
+    request: z.object({ token: z.string().min(16).max(128) }).strict(),
+    response: z.object({ count: z.number(), average: z.number().nullable() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const tokenHash = await sha256OfBase64(btoa(args.token));
+      const [row] = await db.select().from(schema.viralFriendEvals).where(eq(schema.viralFriendEvals.tokenHash, tokenHash));
+      if (!row) return { count: 0, average: null };
+      const scores = parseJsonField<number[]>(row.scores, []).value;
+      return { count: scores.length, average: scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : null };
+    },
+  }),
+
+  monthlyWrapped: defineAction({
+    description: "실기록 기반 월간 Wrapped (모델버전 그룹 분리).",
+    request: z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }).strict(),
+    response: z.object({ wrapped: z.object({
+      month: z.string(), modelVersion: z.string(), count: z.number(), average: z.number(),
+      bestScore: z.number(), bestDate: z.string(), topTag: z.string().nullable(),
+      topStyleId: z.string().nullable(), phrase: z.string(),
+    }).nullable() }),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.checks)
+        .where(and(gte(schema.checks.dateKey, `${args.month}-01`), lte(schema.checks.dateKey, `${args.month}-31`)));
+      return { wrapped: monthlyWrapped(rows.map((r) => ({ dateKey: r.dateKey, score: r.score, modelVersion: r.modelVersion })), args.month) };
+    },
+  }),
+
 } satisfies ActionsModule;
