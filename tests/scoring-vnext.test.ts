@@ -88,14 +88,13 @@ describe("Scoring VNext aggregate math / coverage / modes", () => {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 
-  test("feature_definition source matches eyeVitality geometry basis", () => {
+  test("feature_definition is learned-head embedding based, experimental", () => {
     const def = metricById("feature_definition")!;
-    expect(def.requiredFeatures).toEqual(["eyeVitality"]);
-    expect(def.source).toBe("geometry");
+    expect(def.requiredFeatures).toEqual(["embedding"]);
+    expect(def.source).toBe("learned_head");
     const r = aggregateVNext(allInputs(80), { mode: "shadow" });
     const ev = r.evaluations.find((e) => e.metricId === "feature_definition")!;
     expect(ev.status).toBe("experimental");
-    expect(explainMetric(ev)).toContain("정량 측정");
   });
 
   test("production blocks experimental, shadow allows, unavailable always blocked", () => {
