@@ -30,7 +30,8 @@
     "start": "bun standalone/dist/server.js",
     "test": "bun test",
     "typecheck": "tsc --noEmit -p tsconfig.standalone.json",
-    "restore": "bash standalone/scripts/restore-data.sh"
+    "restore": "bash standalone/scripts/restore-data.sh",
+    "harness": "bun test tests/harness-contract.test.ts"
   },
   "type": "module",
   "version": "0.1.0",

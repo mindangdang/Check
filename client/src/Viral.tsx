@@ -127,9 +127,9 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline, adv
   const toggle = (key: string, event: Parameters<typeof trackAnalytics>[0]) => {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
   };
-  // display-contents 래퍼 + backdrop-filter 자식 카드는 WebKit에서
-  // 스크롤 페인트 타일이 반복 렌더링돼 박스 2·3이 무한 반복됐다.
-  // 실제 flex 컨테이너(.hr-viral-panel)로 감싼다.
+  // 박스 2·3 반복 사고의 실제 원인은 CSS가 아니라 App.tsx의 중복 key
+  // (ViralPanel/ChallengeCard 동일 key)였다. 래퍼는 간격 계약(16px)을 위해
+  // 실제 flex 컨테이너(.hr-viral-panel)를 유지한다. docs/RETROSPECTIVE-2026-12-27.md
   return (
     <section aria-label="바이럴 콘텐츠" className="hr-viral-panel">
       {imgUrl && (
