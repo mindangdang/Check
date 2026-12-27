@@ -18,6 +18,7 @@
 export const VLM_ALGORITHM_VERSION = "neujoh-vlm-1.0.0";
 export const VLM_PROMPT_VERSION = "vlm-prompt-1.0.0";
 export const VLM_RUBRIC_VERSION = "vlm-rubric-1.0.0";
+export const LUNA_MODEL = "gpt-6-luna";
 
 export type VlmCategoryKey = "harmony" | "skin" | "styling" | "vibe";
 
@@ -164,7 +165,7 @@ export function rubricLevelTo100(level: number): number {
   return Math.max(0, Math.min(100, level * 10));
 }
 
-export function computeVlmScore(evaluation: VisionEvaluation): VlmScoreResult {
+export function computeVlmScore(evaluation: Pick<VisionEvaluation, "assessable" | "scores">): VlmScoreResult {
   const categoryScores = Object.fromEntries(
     CATEGORY_KEYS.map((k) => [
       k,
@@ -215,6 +216,20 @@ function sanitizeLine(v: string | null | undefined, maxLen: number): string | nu
   return cleaned.length ? cleaned : null;
 }
 
+export const VLM_RUBRIC = [
+  "평가 카테고리 (각 0~10 rubric level, 분석 불가면 null):",
+  "- harmony: 얼굴 조화 (이목구비와 윤곽의 시각적 균형. 수학적 대칭·특정 얼굴형 선호 금지)",
+  "- skin: 피부 표현 (붉은기·잡티·베이스 표현. 피부색 밝기 자체는 기준 아님)",
+  "- styling: 헤어·메이크업·그루밍·착장의 조화 (보이는 범위만)",
+  "- vibe: 전체 분위기와 스타일 완성도 (감각·일관성·개성)",
+  "level 기준: 0~2 조화가 매우 제한적, 3~4 개선 여지 큼, 5~6 일반적으로 조화로움, 7~8 높은 조화, 9~10 매우 뛰어난 조화(희소해야 한다). 보통의 좋은 상태는 5~6이다.",
+].join("\n");
+
+export const VLM_RUBRIC_RULES = [
+  "- 표정(무표정·미소·시크함), 피부색 밝기, 화장 여부, 특정 스타일 자체를 가산·감점하지 않는다.",
+  "- 배경·고가 의류·필터·카메라 성능이 점수를 지배하지 않게 한다.",
+].join("\n");
+
 export function buildVlmPrompt(ctx: VlmPromptContext): { system: string; prompt: string } {
   const lines: string[] = [
     `사용자 선택 성별: ${ctx.gender === "male" ? "남성" : "여성"} (추천 기본 영역 판단용이며 점수 가감점 기준이 아니다)`,
@@ -235,17 +250,11 @@ export function buildVlmPrompt(ctx: VlmPromptContext): { system: string; prompt:
     "",
     ...lines,
     "",
-    "평가 카테고리 (각 0~10 rubric level, 분석 불가면 null):",
-    "- harmony: 얼굴 조화 (이목구비와 윤곽의 시각적 균형. 수학적 대칭·특정 얼굴형 선호 금지)",
-    "- skin: 피부 표현 (붉은기·잡티·베이스 표현. 피부색 밝기 자체는 기준 아님)",
-    "- styling: 헤어·메이크업·그루밍·착장의 조화 (보이는 범위만)",
-    "- vibe: 전체 분위기와 스타일 완성도 (감각·일관성·개성)",
-    "level 기준: 0~2 조화가 매우 제한적, 3~4 개선 여지 큼, 5~6 일반적으로 조화로움, 7~8 높은 조화, 9~10 매우 뛰어난 조화(희소해야 한다). 보통의 좋은 상태는 5~6이다.",
+    VLM_RUBRIC,
     "",
     "규칙:",
     "- 사진에서 실제로 관찰되는 것만 말한다. 보이지 않는 착장·액세서리·특징을 만들지 않는다.",
-    "- 표정(무표정·미소·시크함), 피부색 밝기, 화장 여부, 특정 스타일 자체를 가산·감점하지 않는다.",
-    "- 배경·고가 의류·필터·카메라 성능이 점수를 지배하지 않게 한다.",
+    VLM_RUBRIC_RULES,
     "- 얼굴이 없거나 평가가 불가능하면 assessable=false, 모든 score=null로 반환한다.",
     "- observations.strongestPoint는 가장 괜찮은 부분, improvementPoint는 가장 아쉬운 부분을 관찰 근거와 함께 쓴다.",
     "- recommendations는 최대 3개, 30초~5분 안에 실행 가능한 것만. 각 항목에 category, observation(관찰), action(구체적 수정), reason(기대되는 시각적 변화), estimatedSeconds를 채운다. 립 추천에는 colorHex(#RRGGBB)를 포함한다.",
@@ -271,6 +280,8 @@ export interface ModelPrice {
 }
 
 export const KNOWN_MODEL_PRICES: Record<string, ModelPrice> = {
+  // https://developers.openai.com/api/docs/models/gpt-6-luna (Standard)
+  [LUNA_MODEL]: { inputUsdPer1M: 0.10, outputUsdPer1M: 0.50 },
   "gpt-4o-mini": { inputUsdPer1M: 0.15, outputUsdPer1M: 0.6 },
   "gemini-2.5-flash-lite": { inputUsdPer1M: 0.1, outputUsdPer1M: 0.4 },
   "gemini-3.5-flash-lite": { inputUsdPer1M: 0.3, outputUsdPer1M: 2.5 },
@@ -279,6 +290,8 @@ export const KNOWN_MODEL_PRICES: Record<string, ModelPrice> = {
 export interface TokenUsage {
   inputTokens: number | null;
   outputTokens: number | null;
+  cachedTokens?: number | null;
+  cacheWriteTokens?: number | null;
 }
 
 export function estimateCostUsd(
@@ -288,10 +301,13 @@ export function estimateCostUsd(
 ): number | null {
   const price = priceOverride ?? KNOWN_MODEL_PRICES[model];
   if (!price) return null;
-  if (usage.inputTokens == null && usage.outputTokens == null) return null;
-  const input = ((usage.inputTokens ?? 0) / 1_000_000) * price.inputUsdPer1M;
-  const output = ((usage.outputTokens ?? 0) / 1_000_000) * price.outputUsdPer1M;
-  return input + output;
+  if (usage.inputTokens == null || usage.outputTokens == null) return null;
+  const cached = model === LUNA_MODEL ? usage.cachedTokens ?? 0 : 0;
+  const writes = model === LUNA_MODEL ? usage.cacheWriteTokens ?? 0 : 0;
+  if (cached + writes > usage.inputTokens) return null;
+  const input = (usage.inputTokens - cached - writes + cached * 0.1 + writes * 1.25) * price.inputUsdPer1M;
+  // completion_tokens에 추론 토큰이 이미 포함된다.
+  return (input + usage.outputTokens * price.outputUsdPer1M) / 1_000_000;
 }
 
 /* ---------- 비교 하네스 (기존 vs 신규, 실측 데이터 입력용) ---------- */

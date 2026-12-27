@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { normalizeStylingProfile } from "../server/src/shared/advisor";
 import { SNAPSHOT_VERSION, type EvaluationSnapshot } from "../server/src/shared/scoringVNext";
-import type { ContentAnalysis } from "../server/src/shared/viral";
+import type { ContentResult } from "../server/src/shared/viral";
 
 const TTL_MS = 15 * 60_000;
 const VERSION = "analyzeContent-v1";
@@ -32,7 +32,7 @@ export function createContentSnapshots(secret: string | undefined) {
   const key = Buffer.from(secret, "hex");
   const mac = (payload: string) => createHmac("sha256", key).update(payload).digest();
   const revoked = new Map<string, number>();
-  const cache = new Map<string, { principalId: string; measurementId: string; analysis: ContentAnalysis }>();
+  const cache = new Map<string, { principalId: string; measurementId: string; result: ContentResult }>();
 
   function assertCurrent(claims: Claims) {
     const { principalId, measurementId, issuedAt, expiresAt } = claims;
@@ -69,7 +69,7 @@ export function createContentSnapshots(secret: string | undefined) {
       }
       if (claims.principalId !== principalId || claims.measurementId !== measurementId ||
           claims.imageHash !== imageHash || claims.evaluation.measurementId !== measurementId ||
-          claims.evaluation.imageSha256 !== imageHash) throw invalid();
+          (claims.evaluation.visionImageSha256 ?? claims.evaluation.imageSha256) !== imageHash) throw invalid();
       assertCurrent(claims);
       return claims;
     },
@@ -88,11 +88,11 @@ export function createContentSnapshots(secret: string | undefined) {
       }
     },
     getCached(cacheKey: string) {
-      return cache.get(cacheKey)?.analysis ?? null;
+      return cache.get(cacheKey)?.result ?? null;
     },
-    cacheResult(cacheKey: string, claims: Claims, analysis: ContentAnalysis) {
+    cacheResult(cacheKey: string, claims: Claims, result: ContentResult) {
       assertCurrent(claims);
-      const entry = { principalId: claims.principalId, measurementId: claims.measurementId, analysis };
+      const entry = { principalId: claims.principalId, measurementId: claims.measurementId, result };
       if (!cache.has(cacheKey) && cache.size >= 512) cache.delete(cache.keys().next().value!);
       cache.set(cacheKey, entry);
       setTimeout(() => {

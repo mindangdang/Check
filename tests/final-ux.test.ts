@@ -47,7 +47,7 @@ describe("Vision/VLM 대표 점수 비(非)대체", () => {
 describe("재시도 상한", () => {
   test("클라이언트 VLM은 AI 맞춤 토글 동의 시에만 dispatch (Owner 2026-12-27 자동 분석)", () => {
     expect(app).not.toContain("dispatchVision");
-    expect(app).toContain("void api.analyzeContent({");
+    expect(app).toContain("await api.analyzeContent({");
     expect(app).toContain("켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"); // Owner 2026-12-27 토글 자동 분석
   });
 

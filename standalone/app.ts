@@ -55,6 +55,7 @@ import {
   type EngineMode,
 } from "../server/src/shared/learnedEngine";
 import { sanitizeAnalyticsEvent } from "../server/src/shared/production";
+import { LUNA_MODEL } from "../server/src/shared/vlmEngine";
 import type { ActionDef, Ctx } from "./shims/space-sdk";
 import type { z } from "zod";
 import { createHash } from "node:crypto";
@@ -923,6 +924,7 @@ export function createApp(deps: AppDeps): App {
         persistentRecords: persistent,
         evaluationEnabled: evalEnabled,
         visionConfigured,
+        visionMaxEdge: visionConfig.model === LUNA_MODEL ? 768 : 1024,
         visionEngine: visionConfig.engine,
         neujohEngine,
         inferenceEnabled: inferenceService !== null,

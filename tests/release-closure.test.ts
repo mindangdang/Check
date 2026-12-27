@@ -463,7 +463,7 @@ describe("클라이언트 canonical/VLM 계약", () => {
     expect(app).not.toContain("dispatchVision");
     expect(app).not.toContain("autoVisionConsent");
     // 심화 분석은 토글 동의 시에만 analyzeContent를 호출한다 (Owner 2026-12-27).
-    expect(app).toContain("void api.analyzeContent({");
+    expect(app).toContain("await api.analyzeContent({");
     expect(app).toContain("켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"); // Owner 2026-12-27
   });
 });

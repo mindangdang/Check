@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { ContentSnapshots } from "../content-snapshot";
+import type { VisionUsage } from "../../server/src/shared/viral";
 
 /** 플랫폼 ctx.db 계약: Drizzle DB + 원자적 batch (standalone/db.ts가 구현). */
 export type SpaceDb<TSchema extends Record<string, unknown>> =
@@ -42,6 +43,7 @@ export interface InferenceOptions<T> {
   images?: InferenceImage[];
   timeout_secs?: number;
   maxAttempts?: 1;
+  onUsage?: (usage: VisionUsage) => void;
 }
 
 export interface Ctx {
@@ -55,6 +57,8 @@ export interface Ctx {
   db<TSchema extends Record<string, unknown> = Record<string, never>>(): SpaceDb<TSchema>;
   invalidateQueries(): void;
   inference: {
+    modelIdentity?: string;
+    luna?: boolean;
     complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T>;
   };
 }
