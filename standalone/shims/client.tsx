@@ -41,12 +41,21 @@ export class SpaceActionError extends Error {
   readonly status: number;
   readonly code: string;
   readonly providerStatus: number | null;
-  constructor(message: string, status: number, code = "HTTP_ERROR", providerStatus: number | null = null) {
+  readonly stage?: string;
+  readonly issues?: { code: string; path: string }[];
+  readonly requestId?: string;
+  constructor(
+    message: string, status: number, code = "HTTP_ERROR", providerStatus: number | null = null,
+    diagnostics?: { stage?: string; issues?: { code: string; path: string }[]; requestId?: string },
+  ) {
     super(message);
     this.name = "SpaceActionError";
     this.status = status;
     this.code = code;
     this.providerStatus = providerStatus;
+    this.stage = diagnostics?.stage;
+    this.issues = diagnostics?.issues;
+    this.requestId = diagnostics?.requestId;
   }
 }
 
@@ -106,7 +115,10 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
             throw new SpaceActionError("로그인이 필요해요.", 401, "UNAUTHORIZED");
           }
           const body = (await res.json().catch(() => null)) as
-            | { result?: unknown; error?: string; code?: string; providerStatus?: number }
+            | {
+                result?: unknown; error?: string; code?: string; providerStatus?: number;
+                stage?: string; issues?: { code: string; path: string }[]; requestId?: string;
+              }
             | null;
           if (!res.ok) {
             throw new SpaceActionError(
@@ -114,6 +126,9 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
               res.status,
               typeof body?.code === "string" ? body.code : "HTTP_ERROR",
               typeof body?.providerStatus === "number" ? body.providerStatus : null,
+              prop === "analyzeContent" ? {
+                stage: body?.stage, issues: body?.issues, requestId: body?.requestId,
+              } : undefined,
             );
           }
           if (prop === "analyzeContent" && !body?.result) {
