@@ -2325,19 +2325,37 @@ export function App() {
     request: () => {
       if (!session?.imageBase64 || !visionConsent || content?.busy || content?.analysis || !sharedAdvice.available) return;
       const measurementId = session.measurementId;
+      const imageBase64 = session.imageBase64;
       const seq = ++adviceRequest.current;
       setContent({ measurementId, busy: true, error: null, analysis: null });
       trackAnalytics("content_analysis_requested");
-      void api.analyzeContent({
-        consent: true, image: { dataBase64: session.imageBase64, mimeType: "image/jpeg" },
-        measurementId, desiredStyleId: desiredStyle,
-      }).then(({ analysis }) => {
-        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: null, analysis });
-      }).catch(() => {
-        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
-      });
+      // staging 임시 DB는 함수 인스턴스마다 달라 저장 기록을 못 찾는
+      // SNAPSHOT_MISMATCH가 간헐적으로 난다 (2026-12-27 실측: 13ms
+      // internal_error). 최대 3회까지 재시도해 기록이 있는 인스턴스를 찾는다.
+      const attempt = (n: number): void => {
+        void api.analyzeContent({
+          consent: true, image: { dataBase64: imageBase64, mimeType: "image/jpeg" },
+          measurementId, desiredStyleId: desiredStyle,
+        }).then(({ analysis }) => {
+          if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: null, analysis });
+        }).catch(() => {
+          if (adviceRequest.current !== seq) return;
+          if (n < 3) setTimeout(() => { if (adviceRequest.current === seq) attempt(n + 1); }, 1500);
+          else setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
+        });
+      };
+      attempt(1);
     },
   };
+  // AI 맞춤 토글이 켜져 있으면 결과 화면에서 별도 동의·버튼 없이 바로 분석한다.
+  const adviceAutoFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!visionConsent || !sharedAdvice.available || sharedAdvice.busy || sharedAdvice.analysis) return;
+    const mid = session?.measurementId;
+    if (!mid || adviceAutoFor.current === mid) return;
+    adviceAutoFor.current = mid;
+    sharedAdvice.request();
+  });
   // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
   // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
   const aiOn = visionConfigured && visionConsent;
@@ -2346,7 +2364,7 @@ export function App() {
     : guestSession && !aiOn
       ? "AI 맞춤은 로그인 후 이용할 수 있어요. 기본 분석은 바로 가능해요"
       : aiOn
-        ? "결과 화면에서 직접 요청하면 숨은 느좋력과 TOP 3를 함께 분석해요"
+        ? "켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
   const aiToggle = (
     <button
@@ -2401,7 +2419,7 @@ export function App() {
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        AI 맞춤에 동의하고 결과 화면에서 직접 요청하면 사진 한 장을 외부 AI에 보내요.
+        AI 맞춤 토글을 켜면 사진 한 장을 외부 AI에 보내 숨은 느좋력과 TOP 3를 분석해요.
         끄면 동의를 철회하고 서버의 심화 분석 기록을 삭제해요. 서버 채점은 별도로 선택할 수 있어요.
       </p>
     </details>
@@ -2751,19 +2769,16 @@ export function App() {
                   (k, i) => {
                     const v = display.categoryScores?.[k];
                     if (!isNum(v)) {
+                      // 헤어·색상·분위기는 아래 실험 평가(VNext)의
+                      // '학습 모델 없음'과 중복이라 기본 분석에서 표시하지 않는다.
+                      if (k === "hairFraming" || k === "colorStyling" || k === "vibe") return null;
                       return (
                         <CauseBar
                           key={k}
                           name={NEUJOH_CATEGORY_LABELS[k]}
                           pctText="미포함"
                           widthPct={0}
-                          evidence={
-                            k === "hairFraming" ||
-                            k === "colorStyling" ||
-                            k === "vibe"
-                              ? "기본 분석의 반영 항목에서 제외돼요."
-                              : "측정 정보가 부족해요."
-                          }
+                          evidence="측정 정보가 부족해요."
                           tone={i % 3}
                         />
                       );
@@ -2828,7 +2843,7 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
-            {display.evaluation?.shadow && <>
+            {display.evaluation?.shadow && inferenceScoringReady() && <>
               <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
               <EvaluationDetails value={display.evaluation.shadow} />
             </>}

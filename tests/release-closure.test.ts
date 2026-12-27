@@ -462,8 +462,8 @@ describe("클라이언트 canonical/VLM 계약", () => {
   test("일반 채점에서는 VLM을 자동 dispatch하지 않는다", () => {
     expect(app).not.toContain("dispatchVision");
     expect(app).not.toContain("autoVisionConsent");
-    // 심화 분석은 명시 요청 시 analyzeContent 1회만 호출한다.
+    // 심화 분석은 토글 동의 시에만 analyzeContent를 호출한다 (Owner 2026-12-27).
     expect(app).toContain("void api.analyzeContent({");
-    expect(app).toContain("결과 화면에서 직접 요청하면 숨은 느좋력과 TOP 3를 함께 분석해요");
+    expect(app).toContain("켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"); // Owner 2026-12-27
   });
 });

@@ -221,6 +221,8 @@ const FORBIDDEN: { needle: string; why: string }[] = [
   { needle: "남이 볼땐 어떨까", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "해금하기", why: "숨은 느좋력으로 용어 확정" },
   { needle: "expectedScoreGain", why: "근거 없는 예상 상승량 제거 확정" },
+  { needle: "함께 분석하는 데 동의해요", why: "Owner 삭제 지시 2026-12-27 — AI 맞춤 토글 하나로만 제어" },
+  { needle: "기본 분석의 반영 항목에서 제외돼요", why: "Owner 중복 제거 지시 2026-12-27" },
   // display:contents 같은 일반 CSS 속성은 프로젝트 전체에서 금지하지 않는다.
   // 박스 래퍼 구조는 런타임 DOM 개수 계약이 검증한다.
 ];
