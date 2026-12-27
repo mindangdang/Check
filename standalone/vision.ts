@@ -1017,7 +1017,7 @@ async function completeWithinBudget<T>(
     1,
     Math.min(options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS, VISION_SERVER_MAX_ATTEMPTS),
   );
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS && attempt < maxAttempts; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
       lastError ??= new AnalysisError(
