@@ -39,16 +39,21 @@ function apiBaseUrl(): string {
 
 export class SpaceActionError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  readonly code: string;
+  readonly providerStatus: number | null;
+  constructor(message: string, status: number, code = "HTTP_ERROR", providerStatus: number | null = null) {
     super(message);
     this.name = "SpaceActionError";
     this.status = status;
+    this.code = code;
+    this.providerStatus = providerStatus;
   }
 }
 
 export type ActionClient<TActions> = {
   [K in keyof TActions]: (
     args: ApiRequest<TActions, K>,
+    options?: { signal?: AbortSignal },
   ) => Promise<ApiResponse<TActions, K>>;
 };
 
@@ -58,12 +63,13 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
     {
       get(_target, prop) {
         if (typeof prop !== "string") return undefined;
-        return async (args: unknown) => {
+        return async (args: unknown, options?: { signal?: AbortSignal }) => {
           const call = async () => {
             const token = localStorage.getItem(ACCESS_TOKEN_KEY);
             const stagingToken = localStorage.getItem(STAGING_TOKEN_KEY);
             return fetch(`${apiBaseUrl()}/api/actions/${prop}`, {
               method: "POST",
+              signal: options?.signal,
               headers: {
                 "content-type": "application/json",
                 ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -75,7 +81,8 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
             });
           };
           let res = await call();
-          if (res.status === 401) {
+          options?.signal?.throwIfAborted();
+          if (res.status === 401 && prop !== "analyzeContent") {
             const cfg = (
               globalThis as { __OEMO_CONFIG__?: { staging?: boolean } }
             ).__OEMO_CONFIG__;
@@ -96,16 +103,21 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
               localStorage.removeItem(ACCESS_TOKEN_KEY);
               location.assign("/login");
             }
-            throw new SpaceActionError("로그인이 필요해요.", 401);
+            throw new SpaceActionError("로그인이 필요해요.", 401, "UNAUTHORIZED");
           }
           const body = (await res.json().catch(() => null)) as
-            | { result?: unknown; error?: string }
+            | { result?: unknown; error?: string; code?: string; providerStatus?: number }
             | null;
           if (!res.ok) {
             throw new SpaceActionError(
               body?.error ?? `요청이 실패했어요 (${res.status}).`,
               res.status,
+              typeof body?.code === "string" ? body.code : "HTTP_ERROR",
+              typeof body?.providerStatus === "number" ? body.providerStatus : null,
             );
+          }
+          if (prop === "analyzeContent" && !body?.result) {
+            throw new SpaceActionError("분석 응답을 읽을 수 없어요.", res.status, "INVALID_RESPONSE");
           }
           return body?.result;
         };

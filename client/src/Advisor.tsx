@@ -237,7 +237,7 @@ export function AdvisorPanel({
       {fixes ? (
         <div className="advice-list hr-top3">
           {fixes.length > 0 && fixes.length < 3 && <p className="evidence">확인된 추천 {fixes.length}개</p>}
-          {fixes.length===0 && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
+          {fixes.length===0 && aiAnalysis && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
           {fixes.map((f, i) => (
             <article key={f.title} className="advice-rec hr-top3-item">
               <span className="hr-top3-rank">{i + 1}</span>

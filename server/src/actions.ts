@@ -598,6 +598,7 @@ function previewKey(ctx: Ctx, measurementId: string) {
   return JSON.stringify([ctx.viewer?.museId, measurementId]);
 }
 function clearPreviews(ctx: Ctx) {
+  if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId);
   for (const key of previews.keys()) {
     if (JSON.parse(key)[0] === ctx.viewer?.museId) previews.delete(key);
   }
@@ -1641,6 +1642,7 @@ const evaluateCheck = defineAction({
     response: z.object({
       check: checkRecord.extend({ score: z.number().nullable() }),
       preview: checkRecord.optional(),
+      signedSnapshot: z.string().optional(),
       replaced: z.boolean(),
       keptExisting: z.boolean(),
       clientScoreMismatch: z.boolean(),
@@ -1735,6 +1737,23 @@ const evaluateCheck = defineAction({
         applyCanonicalScore: args.applyCanonicalScore ? true : undefined,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
+      const principalId = ctx.viewer?.museId;
+      const snapshots = ctx.contentSnapshots;
+      const profile = snapshots ? await loadStylingProfile(ctx) : null;
+      const sign = (record: Pick<CheckRecordOut, "id" | "revision" | "evaluation"> & { score: number | null }) => {
+        const evaluation = record.evaluation;
+        if (!snapshots || !principalId || !evaluation?.measurementId || !evaluation.imageSha256 ||
+            evaluation.measurementId !== args.measurementId || evaluation.imageSha256 !== args.imageSha256 ||
+            evaluation.visionImageSha256 !== args.visionImageSha256 || evaluation.score !== record.score) return undefined;
+        return snapshots.issue({
+          principalId,
+          measurementId: evaluation.measurementId,
+          imageHash: evaluation.visionImageSha256 ?? evaluation.imageSha256,
+          evaluation,
+          profile,
+          revision: record.id === 0 ? null : record.revision,
+        });
+      };
       if (args.measurementId) {
         const pending = previews.get(previewKey(ctx, args.measurementId));
         if (pending && pending.payloadHash !== payloadHash) {
@@ -1751,8 +1770,10 @@ const evaluateCheck = defineAction({
               "같은 measurementId로 다른 측정 payload가 전송됐어요.",
             );
           }
+          const check = parseRow(prior).record;
           return {
-            check: parseRow(prior).record,
+            check,
+            signedSnapshot: sign(check),
             replaced: false,
             keptExisting: false,
             clientScoreMismatch:
@@ -1884,7 +1905,7 @@ const evaluateCheck = defineAction({
           score: evaluation.score, modelVersion: evaluation.modelVersion, artifactSha256: evaluation.headChecksum,
         };
       }
-      evaluation.rules = ruleFixes(evaluation, await loadStylingProfile(ctx), args.quality.lighting);
+      evaluation.rules = ruleFixes(evaluation, snapshots ? profile : await loadStylingProfile(ctx), args.quality.lighting);
       const finalScore = evaluation.score;
       const snapshot = {
         measurementId: args.measurementId ?? null,
@@ -2010,10 +2031,13 @@ const evaluateCheck = defineAction({
         }
         return parseRow({ ...values, score: finalScore!, id: 0, revision: 0, createdAt: new Date() }).record;
       };
-      if (args.preview || finalScore == null) return {
-        check: { ...preview(), score: finalScore }, replaced: false, keptExisting: false, clientScoreMismatch: false,
-        anchorFormed: false, idempotentReplay: false, baselineRevision: currentBaselineRevision,
-      };
+      if (args.preview || finalScore == null) {
+        const check = { ...preview(), score: finalScore };
+        return {
+          check, signedSnapshot: sign(check), replaced: false, keptExisting: false, clientScoreMismatch: false,
+          anchorFormed: false, idempotentReplay: false, baselineRevision: currentBaselineRevision,
+        };
+      }
       // ---- 교체 정책 / revision 충돌 ----
       const [existing] = await db
         .select()
@@ -2034,9 +2058,11 @@ const evaluateCheck = defineAction({
           result.qualitySummary.overallQuality < existingQuality - 0.05 ||
           result.qualitySummary.featureCoverage < existingCoverage - 0.1
         ) {
+          const candidate = preview();
           return {
             check: existingParsed.record,
-            preview: preview(),
+            preview: candidate,
+            signedSnapshot: sign(candidate),
             replaced: false,
             keptExisting: true,
             clientScoreMismatch:
@@ -2160,8 +2186,10 @@ const evaluateCheck = defineAction({
             .from(schema.checks)
             .where(eq(schema.checks.measurementId, args.measurementId));
           if (prior && prior.payloadHash === payloadHash) {
+            const check = parseRow(prior).record;
             return {
-              check: parseRow(prior).record,
+              check,
+              signedSnapshot: sign(check),
               replaced: false,
               keptExisting: false,
               clientScoreMismatch:
@@ -2176,7 +2204,12 @@ const evaluateCheck = defineAction({
         throw e;
       }
       const rawRows = results[0] as Record<string, unknown>[];
-      if (rawRows?.length && args.measurementId) previews.delete(previewKey(ctx, args.measurementId));
+      if (rawRows?.length && args.measurementId) {
+        previews.delete(previewKey(ctx, args.measurementId));
+        if (ctx.viewer?.museId && existing?.measurementId) {
+          ctx.contentSnapshots?.invalidate(ctx.viewer.museId, existing.measurementId);
+        }
+      }
       if (!rawRows?.length) {
         // 동시 재전송 경합: 같은 measurementId+payload가 먼저 저장됐다면
         // 충돌이 아니라 idempotent replay로 수렴시킨다.
@@ -2186,8 +2219,10 @@ const evaluateCheck = defineAction({
             .from(schema.checks)
             .where(eq(schema.checks.measurementId, args.measurementId));
           if (prior && prior.payloadHash === payloadHash) {
+            const check = parseRow(prior).record;
             return {
-              check: parseRow(prior).record,
+              check,
+              signedSnapshot: sign(check),
               replaced: false,
               keptExisting: false,
               clientScoreMismatch:
@@ -2215,8 +2250,10 @@ const evaluateCheck = defineAction({
       }
       if (!row) fail("SAVE_FAILED", "기록을 저장하지 못했어요. 다시 시도해주세요.");
       ctx.invalidateQueries();
+      const check = parseRow(row).record;
       return {
-        check: parseRow(row).record,
+        check,
+        signedSnapshot: sign(check),
         replaced: existing != null,
         keptExisting: false,
         clientScoreMismatch:
@@ -2338,6 +2375,7 @@ export const Actions = {
           db.delete(schema.checks).where(eq(schema.checks.id, args.id)) as unknown as BatchItem<"sqlite">,
         ];
         if (row.measurementId) {
+          if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId, row.measurementId);
           previews.delete(previewKey(ctx, row.measurementId));
           statements.push(...removeAnalysisData(ctx, row.measurementId));
         }
@@ -3921,6 +3959,7 @@ export const Actions = {
         return { ok: true, applied: true };
       }
       if (!args.measurementId) return fail("INVALID_INPUT", "측정 기록을 선택해주세요.");
+      if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId, args.measurementId);
       previews.delete(previewKey(ctx, args.measurementId));
       const [row] = await db
         .select()
@@ -5072,6 +5111,7 @@ export const Actions = {
       image: z.object({ dataBase64: z.string().min(100).max(2_000_000), mimeType: z.string() }).strict(),
       desiredStyleId: z.string().max(40).nullable().optional(),
       measurementId: z.string().min(8).max(80),
+      signedSnapshot: z.string().max(512_000).optional(),
     }).strict(),
     response: z.object({
       analysis: contentAnalysisSchema.nullable(),
@@ -5089,35 +5129,40 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
       const owner = ctx.viewer?.museId;
       const { modelIdentity, luna } = ctx.inference;
-      if (!owner || !modelIdentity) fail("VISION_UNAVAILABLE", "분석 모델을 확인할 수 없어요.");
-      const [check] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
-      const key = previewKey(ctx, args.measurementId);
-      const pending = check ? undefined : previews.get(key);
-      const snapshot = check ? parseRow(check).record.evaluation : pending?.evaluation;
-      const photoHash = await sha256OfBase64(args.image.dataBase64);
-      if (!snapshot || snapshot.measurementId !== args.measurementId ||
-          (snapshot.visionImageSha256 ?? snapshot.imageSha256) !== photoHash || (check && snapshot.score !== check.score) ||
-          args.image.mimeType !== "image/jpeg" || !args.image.dataBase64.startsWith("/9j/")) {
-        fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
+      if (!owner || !modelIdentity) return fail("VISION_UNAVAILABLE", "분석 모델을 확인할 수 없어요.");
+      if (args.image.mimeType !== "image/jpeg" || !args.image.dataBase64.startsWith("/9j/")) {
+        return fail("INVALID_IMAGE", "JPEG 사진을 확인해주세요.");
       }
-      const trusted = adviceContext(snapshot!);
-      // 측정 ID는 소유권·삭제 범위에만 사용한다. Luna에는 동일 조건의 재측정도 같은 입력이다.
+      const photoHash = await sha256OfBase64(args.image.dataBase64).catch(() =>
+        fail("INVALID_IMAGE", "사진을 읽을 수 없어요."));
+      const signed = ctx.contentSnapshots?.verify(args.signedSnapshot, owner, args.measurementId, photoHash);
+      const db = signed ? undefined : ctx.db<typeof schema>();
+      const [check] = db ? await db.select().from(schema.checks)
+        .where(eq(schema.checks.measurementId, args.measurementId)) : [];
+      const key = previewKey(ctx, args.measurementId);
+      const pending = signed || check ? undefined : previews.get(key);
+      const snapshot = signed?.evaluation ?? (check ? parseRow(check).record.evaluation : pending?.evaluation);
+      if (!snapshot || snapshot.measurementId !== args.measurementId ||
+          (snapshot.visionImageSha256 ?? snapshot.imageSha256) !== photoHash || (check && snapshot.score !== check.score)) {
+        return fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
+      }
+      const trusted = adviceContext(snapshot);
       if (luna) trusted.snapshotId = null;
-      const profile = await loadStylingProfile(ctx);
+      const profile = signed ? signed.profile : await loadStylingProfile(ctx);
       const desiredStyleId = args.desiredStyleId ?? null;
       const material = contentCacheKeyMaterial({
         photoHash, modelIdentity: modelIdentity!, desiredStyleId, metricContextHash: adviceMetricContextHash(trusted),
       });
       const digest = await payloadHashOf(luna
-        ? { owner, material, profile, rules: snapshot!.rules, lunaVersion: LUNA_CONTENT_VERSION }
-        : { owner, material, profile, evaluation: snapshot, revision: check?.revision ?? null });
+        ? { owner, material, profile, rules: snapshot.rules, lunaVersion: LUNA_CONTENT_VERSION }
+        : { owner, material, profile, evaluation: snapshot, revision: signed?.revision ?? check?.revision ?? null });
       const cacheKey = args.measurementId + ":" + digest;
       const flightKey = luna ? digest : cacheKey;
       const assertCurrent = async () => {
-        const [current] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
+        if (signed) return ctx.contentSnapshots!.assertCurrent(signed);
+        const [current] = await db!.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
         if ((check ? !current || current.revision !== check.revision || current.snapshot !== check.snapshot
             : current || previews.get(key) !== pending) ||
             await payloadHashOf(await loadStylingProfile(ctx)) !== await payloadHashOf(profile)) {
@@ -5125,6 +5170,7 @@ export const Actions = {
         }
       };
       const readCached = async (): Promise<ContentResult | null> => {
+        if (signed) return ctx.contentSnapshots!.getCached(flightKey);
         if (pending && !luna) return pending.analyses.get(cacheKey) ?? null;
         if (luna) {
           for (const preview of previews.values()) {
@@ -5132,7 +5178,7 @@ export const Actions = {
             if (hit) return hit;
           }
         }
-        const [hit] = await db.select().from(schema.contentAnalyses).where(luna
+        const [hit] = await db!.select().from(schema.contentAnalyses).where(luna
           ? sql`substr(cache_key, -65) = ${":" + digest}`
           : eq(schema.contentAnalyses.cacheKey, cacheKey)).limit(1);
         if (!hit) return null;
@@ -5172,6 +5218,7 @@ export const Actions = {
       const run = (async (): Promise<ContentAttempt> => {
         await assertCurrent();
         const cached = await readCached();
+        if (signed) ctx.contentSnapshots!.assertCurrent(signed);
         if (cached) return { result: cached, cached: true };
         const preferences = {
           preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
@@ -5214,7 +5261,7 @@ export const Actions = {
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
-          analysis.topFixes = rankFixes([...snapshot!.rules, ...analysis.topFixes], trusted, profile);
+          analysis.topFixes = rankFixes([...snapshot.rules, ...analysis.topFixes], trusted, profile);
           analysis.topFixesStatus = deriveTopFixesStatus(analysis.topFixes);
           if (analysis.topFixesStatus !== "complete") analysis.status = "partial";
           analysis.potentialUnlocks = analysis.potentialUnlocks.filter(u => u.region && u.region !== "capture" &&
@@ -5226,11 +5273,31 @@ export const Actions = {
         } };
         const result: ContentResult = { experimental, analysis: validated, usage };
         await assertCurrent();
+        if (signed) {
+          ctx.contentSnapshots!.cacheResult(flightKey, signed, result);
+          // 저장된 평가가 이 인스턴스에도 있을 때만 기존 기록 캐시에 연결한다.
+          if (signed.revision !== null) {
+            try {
+              await ctx.db<typeof schema>().run(sql`
+                INSERT INTO content_analyses (cache_key, result, created_at)
+                SELECT ${cacheKey}, ${JSON.stringify(luna ? result : validated)}, ${Date.now()}
+                WHERE EXISTS (SELECT 1 FROM checks WHERE measurement_id = ${args.measurementId}
+                  AND revision = ${signed.revision}
+                  AND json_extract(snapshot, '$.evaluation') = ${JSON.stringify(snapshot)})
+                ON CONFLICT(cache_key) DO NOTHING
+              `);
+            } catch {
+              console.warn(JSON.stringify({ event: "content_cache_write_failed" }));
+            }
+          }
+          await assertCurrent();
+          return { result, cached: false, usage };
+        }
         if (pending) {
           pending.analyses.set(flightKey, result);
           return { result, cached: false, usage };
         }
-        await db.run(sql`
+        await db!.run(sql`
           INSERT INTO content_analyses (cache_key, result, created_at)
           SELECT ${cacheKey}, ${JSON.stringify(luna ? result : validated)}, ${Date.now()}
           WHERE EXISTS (SELECT 1 FROM checks WHERE measurement_id = ${args.measurementId}

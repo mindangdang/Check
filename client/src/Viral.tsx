@@ -106,16 +106,14 @@ export interface SharedAdvice {
   request: () => void;
 }
 
-export function AdviceRequest({ advice, label }: { advice: SharedAdvice; label: string }) {
+// 제어는 맨 위 AI 맞춤 토글 하나만. 별도 동의 체크박스·버튼 없음.
+export function AdviceRequest({ advice }: { advice: SharedAdvice; label?: string }) {
   if (!advice.available) return <p className="evidence">사진과 평가 기록이 준비되면 심화 분석을 요청할 수 있어요.</p>;
-  return <div className="vision-consent">
-    <label><input type="checkbox" checked={advice.consent} onChange={e => advice.onConsent(e.target.checked)} />
-      사진을 외부 AI에 보내 숨은 느좋력과 TOP 3를 함께 분석하는 데 동의해요
-    </label>
-    {!advice.analysis && <button type="button" className="btn btn-primary" disabled={!advice.consent || advice.busy}
-      onClick={advice.request}>{advice.busy ? "분석 중…" : label}</button>}
-    {advice.error && <p role="alert">{advice.error}</p>}
-  </div>;
+  if (advice.analysis) return null;
+  if (advice.busy) return <p className="evidence" role="status">AI가 분석 중이에요…</p>;
+  if (advice.error) return <p role="alert">{advice.error}</p>;
+  if (!advice.consent) return <p className="evidence">맨 위 AI 맞춤 토글을 켜면 바로 분석해요.</p>;
+  return null;
 }
 
 export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline, advice }: {

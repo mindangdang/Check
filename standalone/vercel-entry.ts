@@ -72,6 +72,7 @@ try {
 }
 const app = createApp({
   env: process.env,
+  requireSignedContent: true,
   openDb: (userId) => openUserDbNode(DATA_DIR, MIGRATIONS_DIR, userId, dbOptions),
   checkDbReady: () => checkDbReadyNode(DATA_DIR, MIGRATIONS_DIR),
   usageStore,
@@ -86,7 +87,7 @@ console.log(
   JSON.stringify({
     event: "vercel_function_init",
     authMode: app.auth.mode,
-    visionConfigured: app.visionConfig.apiKey !== null,
+    visionConfigured: app.visionConfigured,
     dataDir: DATA_DIR,
     vercelEnv: process.env.VERCEL_ENV ?? null,
   }),
