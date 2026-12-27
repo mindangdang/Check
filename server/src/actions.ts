@@ -132,9 +132,11 @@ import {
 } from "./shared/longTerm";
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
-  contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis,
-  adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, type ContentAnalysis,
+  contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis, validateContentSemantics,
+  adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, contentResultSchema,
+  lunaContentSchema, LUNA_CONTENT_VERSION, visionUsageSchema, type ContentResult, type VisionUsage,
 } from "./shared/viral";
+import { AnalysisError } from "./shared/analysisContract";
 import { buildEvaluation, SNAPSHOT_VERSION, VNEXT_VERSION, type EvaluationSnapshot, type VNextPrediction } from "./shared/scoringVNext";
 import { CONSENT_VERSIONS } from "./shared/encoderContract";
 
@@ -576,11 +578,21 @@ function personalizeAdvice(
 }
 
 // 동일한 소유자·평가·설정으로 요청한 심화 분석은 진행 중인 결과를 공유한다.
-const contentFlights = new Map<string, Promise<ContentAnalysis>>();
+const contentFailureSchema = z.object({
+  code: z.string(), providerStatus: z.number().nullable(),
+  issues: z.array(z.object({ code: z.string(), path: z.string() })),
+});
+type ContentAttempt = {
+  result: ContentResult | null;
+  cached: boolean;
+  usage?: VisionUsage;
+  failure?: z.infer<typeof contentFailureSchema>;
+};
+const contentFlights = new Map<string, Promise<ContentAttempt>>();
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
 const previews = new Map<string, {
-  evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentAnalysis>;
+  evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentResult>;
 }>();
 function previewKey(ctx: Ctx, measurementId: string) {
   return JSON.stringify([ctx.viewer?.museId, measurementId]);
@@ -1622,6 +1634,7 @@ const evaluateCheck = defineAction({
          * 행이 없거나 불일치하면 fail-closed로 거부한다. */
         applyCanonicalScore: z.boolean().optional(),
         imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        visionImageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         preview: z.boolean().optional(),
       })
       .strict(),
@@ -1718,6 +1731,7 @@ const evaluateCheck = defineAction({
         quality: args.quality,
         captureConditions: args.captureConditions ?? null,
         imageSha256: args.imageSha256,
+        visionImageSha256: args.visionImageSha256,
         applyCanonicalScore: args.applyCanonicalScore ? true : undefined,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
@@ -1864,6 +1878,7 @@ const evaluateCheck = defineAction({
         } : undefined, embeddingSha256: persisted?.embedding?.sha256,
         hairInFrame, result, measured: args.measured, visual: args.visual, quality: args.quality, legacy: canonical,
       });
+      if (args.visionImageSha256) evaluation.visionImageSha256 = args.visionImageSha256;
       if (evaluation.engine === "vnext") {
         canonical = evaluation.score == null ? null : {
           score: evaluation.score, modelVersion: evaluation.modelVersion, artifactSha256: evaluation.headChecksum,
@@ -1986,7 +2001,7 @@ const evaluateCheck = defineAction({
       const preview = () => {
         if (args.measurementId && evaluation.imageSha256 && ctx.viewer?.museId) {
           const key = previewKey(ctx, args.measurementId);
-          const entry = { evaluation, payloadHash, analyses: new Map<string, ContentAnalysis>() };
+          const entry = { evaluation, payloadHash, analyses: new Map<string, ContentResult>() };
           if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
           previews.set(key, entry);
           setTimeout(() => {
@@ -2440,9 +2455,12 @@ export const Actions = {
             {
               exportedAt: new Date().toISOString(),
               checks: all,
-              contentAnalyses: (await db.select().from(schema.contentAnalyses)).map(r => ({
-                cacheKey: r.cacheKey, analysis: parseJsonField(r.result, null).value, createdAt: r.createdAt,
-              })),
+              contentAnalyses: (await db.select().from(schema.contentAnalyses)).map(r => {
+                const raw = parseJsonField(r.result, null).value;
+                const saved = contentResultSchema.safeParse(raw);
+                return { cacheKey: r.cacheKey, createdAt: r.createdAt,
+                  ...(saved.success ? saved.data : { analysis: raw }) };
+              }),
               canonicalInferenceResults: canonicalRows.map((r) => ({
                 measurementId: r.measurementId,
                 status: r.status,
@@ -5055,12 +5073,25 @@ export const Actions = {
       desiredStyleId: z.string().max(40).nullable().optional(),
       measurementId: z.string().min(8).max(80),
     }).strict(),
-    response: z.object({ analysis: contentAnalysisSchema, cached: z.boolean() }),
+    response: z.object({
+      analysis: contentAnalysisSchema.nullable(),
+      cached: z.boolean(),
+      usage: visionUsageSchema.nullable(),
+      failure: contentFailureSchema.nullable(),
+      experimental: contentResultSchema.shape.experimental.unwrap().extend({
+        score: z.number().nullable(),
+        partialScore: z.number().nullable(),
+        categoryScores: z.object({
+          harmony: z.number().nullable(), skin: z.number().nullable(),
+          styling: z.number().nullable(), vibe: z.number().nullable(),
+        }),
+      }).nullable(),
+    }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
       const owner = ctx.viewer?.museId;
-      const modelIdentity = (ctx.inference as { modelIdentity?: string }).modelIdentity;
+      const { modelIdentity, luna } = ctx.inference;
       if (!owner || !modelIdentity) fail("VISION_UNAVAILABLE", "분석 모델을 확인할 수 없어요.");
       const [check] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
       const key = previewKey(ctx, args.measurementId);
@@ -5068,19 +5099,23 @@ export const Actions = {
       const snapshot = check ? parseRow(check).record.evaluation : pending?.evaluation;
       const photoHash = await sha256OfBase64(args.image.dataBase64);
       if (!snapshot || snapshot.measurementId !== args.measurementId ||
-          snapshot.imageSha256 !== photoHash || (check && snapshot.score !== check.score) ||
+          (snapshot.visionImageSha256 ?? snapshot.imageSha256) !== photoHash || (check && snapshot.score !== check.score) ||
           args.image.mimeType !== "image/jpeg" || !args.image.dataBase64.startsWith("/9j/")) {
         fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
       }
       const trusted = adviceContext(snapshot!);
+      // 측정 ID는 소유권·삭제 범위에만 사용한다. Luna에는 동일 조건의 재측정도 같은 입력이다.
+      if (luna) trusted.snapshotId = null;
       const profile = await loadStylingProfile(ctx);
       const desiredStyleId = args.desiredStyleId ?? null;
       const material = contentCacheKeyMaterial({
         photoHash, modelIdentity: modelIdentity!, desiredStyleId, metricContextHash: adviceMetricContextHash(trusted),
       });
-      const cacheKey = args.measurementId + ":" + await payloadHashOf({
-        owner, material, profile, evaluation: snapshot, revision: check?.revision ?? null,
-      });
+      const digest = await payloadHashOf(luna
+        ? { owner, material, profile, rules: snapshot!.rules, lunaVersion: LUNA_CONTENT_VERSION }
+        : { owner, material, profile, evaluation: snapshot, revision: check?.revision ?? null });
+      const cacheKey = args.measurementId + ":" + digest;
+      const flightKey = luna ? digest : cacheKey;
       const assertCurrent = async () => {
         const [current] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
         if ((check ? !current || current.revision !== check.revision || current.snapshot !== check.snapshot
@@ -5089,40 +5124,91 @@ export const Actions = {
           fail("SNAPSHOT_CHANGED", "평가 기록이나 설정이 변경됐어요.");
         }
       };
-      const readCached = async () => {
-        if (pending) return pending.analyses.get(cacheKey) ?? null;
-        const [hit] = await db.select().from(schema.contentAnalyses).where(eq(schema.contentAnalyses.cacheKey, cacheKey));
-        return hit ? validateContentAnalysis(parseJsonField(hit.result, null).value, trusted) : null;
+      const readCached = async (): Promise<ContentResult | null> => {
+        if (pending && !luna) return pending.analyses.get(cacheKey) ?? null;
+        if (luna) {
+          for (const preview of previews.values()) {
+            const hit = preview.analyses.get(digest);
+            if (hit) return hit;
+          }
+        }
+        const [hit] = await db.select().from(schema.contentAnalyses).where(luna
+          ? sql`substr(cache_key, -65) = ${":" + digest}`
+          : eq(schema.contentAnalyses.cacheKey, cacheKey)).limit(1);
+        if (!hit) return null;
+        const raw = parseJsonField(hit.result, null).value;
+        const parsed = contentResultSchema.safeParse(raw);
+        if (luna && (!parsed.success || !parsed.data.experimental)) return null;
+        const analysis = validateContentAnalysis(parsed.success ? parsed.data.analysis : raw, trusted);
+        if (!analysis) return null;
+        return parsed.success ? { ...parsed.data, analysis } : { analysis };
+      };
+      const respond = async ({ result, cached, failure, usage }: ContentAttempt) => {
+        await assertCurrent();
+        const experimental = result?.experimental;
+        const scored = experimental && computeVlmScore({
+          assessable: result.analysis.status !== "unassessable",
+          scores: {
+            harmony: experimental.categories.harmony.level,
+            skin: experimental.categories.skin.level,
+            styling: experimental.categories.styling.level,
+            vibe: experimental.categories.vibe.level,
+          },
+        });
+        return {
+          analysis: result?.analysis ?? null, cached, failure: failure ?? null,
+          usage: cached ? {
+            model: result?.usage?.model ?? null, apiMs: null,
+            inputTokens: null, outputTokens: null, reasoningTokens: null,
+            cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: 0,
+          } : usage ?? null,
+          experimental: experimental && scored ? { ...experimental, ...scored } : null,
+        };
       };
       const cached = await readCached();
-      if (cached) {
-        await assertCurrent();
-        return { analysis: cached, cached: true };
-      }
-      const existing = contentFlights.get(cacheKey);
-      if (existing) {
-        const analysis = await existing;
-        await assertCurrent();
-        return { analysis, cached: true };
-      }
-      const run = (async (): Promise<ContentAnalysis> => {
+      if (cached) return respond({ result: cached, cached: true });
+      const existing = contentFlights.get(flightKey);
+      if (existing) return respond({ ...await existing, cached: true });
+      const run = (async (): Promise<ContentAttempt> => {
         await assertCurrent();
         const cached = await readCached();
-        if (cached) return cached;
+        if (cached) return { result: cached, cached: true };
         const preferences = {
           preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
           preferredVibes: profile?.preferredVibes, makeupPreference: profile?.makeupPreference,
           availableTimeSeconds: profile?.availableTimeSeconds,
         };
-        const raw = await ctx.inference.complete(buildContentPrompt(desiredStyleId, trusted) +
-          "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences), {
-          schema: contentAnalysisSchema,
+        const prompt = buildContentPrompt(desiredStyleId, trusted, luna) +
+          "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences);
+        let usage: VisionUsage | undefined;
+        const options = {
           system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
           images: [{ dataBase64: args.image.dataBase64, mimeType: "image/jpeg" as const }],
-          timeout_secs: 50, maxAttempts: 1,
-        });
-        const analysis = validateContentAnalysis(raw, trusted);
-        if (!analysis) return fail("VISION_INVALID_OUTPUT", "분석 결과를 검증하지 못했어요.");
+          timeout_secs: 50, maxAttempts: 1 as const,
+          onUsage: (value: VisionUsage) => { usage = value; },
+        };
+        let raw: z.infer<typeof lunaContentSchema> | { analysis: ContentResult["analysis"] };
+        try {
+          raw = luna
+            ? await ctx.inference.complete(prompt, { ...options, schema: lunaContentSchema })
+            : { analysis: await ctx.inference.complete(prompt, { ...options, schema: contentAnalysisSchema }) };
+        } catch (error) {
+          if (!(error instanceof AnalysisError)) throw error;
+          return { result: null, cached: false, usage, failure: {
+            code: error.code, providerStatus: error.providerStatus,
+            issues: error.issues.map(({ code, path }) => ({
+              code, path: path.replace(/[^\w.\[\]$]/g, "?").slice(0, 120),
+            })),
+          } };
+        }
+        const semantic = validateContentSemantics(raw.analysis, trusted);
+        if (!semantic.ok) return { result: null, cached: false, usage, failure: {
+          code: "SEMANTIC_VALIDATION_FAILED", providerStatus: null,
+          issues: semantic.issues.map(({ code, path }) => ({ code, path })),
+        } };
+        const analysis = semantic.analysis;
+        const experimental = "experimental" in raw
+          ? { ...raw.experimental, topFixes: analysis.topFixes } : undefined;
         if (analysis.status !== "unassessable") {
           const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
           analysis.cameraAnalysis.recommendations = [...new Set([
@@ -5135,27 +5221,30 @@ export const Actions = {
             u.limitingFactor && u.hiddenPotential && !profile?.excludedCategories.includes(u.region));
         }
         const validated = validateContentAnalysis(analysis, trusted);
-        if (!validated) return fail("VISION_INVALID_OUTPUT", "추천 내용을 확인할 수 없어요.");
+        if (!validated) return { result: null, cached: false, usage, failure: {
+          code: "VISION_INVALID_OUTPUT", providerStatus: null, issues: [],
+        } };
+        const result: ContentResult = { experimental, analysis: validated, usage };
         await assertCurrent();
         if (pending) {
-          pending.analyses.set(cacheKey, validated);
-          return validated;
+          pending.analyses.set(flightKey, result);
+          return { result, cached: false, usage };
         }
         await db.run(sql`
           INSERT INTO content_analyses (cache_key, result, created_at)
-          SELECT ${cacheKey}, ${JSON.stringify(validated)}, ${Date.now()}
+          SELECT ${cacheKey}, ${JSON.stringify(luna ? result : validated)}, ${Date.now()}
           WHERE EXISTS (SELECT 1 FROM checks WHERE measurement_id = ${args.measurementId}
             AND revision = ${check!.revision} AND snapshot = ${check!.snapshot})
           ON CONFLICT(cache_key) DO NOTHING
         `);
         await assertCurrent();
-        return validated;
+        return { result, cached: false, usage };
       })();
-      contentFlights.set(cacheKey, run);
+      contentFlights.set(flightKey, run);
       try {
-        return { analysis: await run, cached: false };
+        return await respond(await run);
       } finally {
-        contentFlights.delete(cacheKey);
+        contentFlights.delete(flightKey);
       }
     },
   }),

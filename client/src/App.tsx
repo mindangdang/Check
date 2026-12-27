@@ -603,9 +603,10 @@ export function App() {
   const sessionRef = useRef<typeof session>(null);
   sessionRef.current = session;
   // 서버 AI 맞춤 설정 여부. config가 없는 환경(플랫폼 내장 분석)은 설정된 것으로 본다.
-  const visionConfigured =
-    (globalThis as { __OEMO_CONFIG__?: { visionConfigured?: boolean } })
-      .__OEMO_CONFIG__?.visionConfigured !== false;
+  const visionConfig = (globalThis as {
+    __OEMO_CONFIG__?: { visionConfigured?: boolean; visionMaxEdge?: number };
+  }).__OEMO_CONFIG__;
+  const visionConfigured = visionConfig?.visionConfigured !== false;
   // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
   const [visionConsent, setVisionConsent] = useState<boolean>(() => {
     try {
@@ -652,6 +653,7 @@ export function App() {
   } | null>(null);
   const [content, setContent] = useState<{
     measurementId: string; analysis: SharedAdvice["analysis"]; busy: boolean; error: string | null;
+    diagnostics?: ApiResponse<typeof api, "analyzeContent"> & { totalMs: number };
   } | null>(null);
   const adviceRequest = useRef(0);
   const [satisfaction, setSatisfaction] = useState<string | null>(null);
@@ -1188,10 +1190,17 @@ export function App() {
                 },
               );
         const image = result.status === "retake" || guestSession ? null : canvasToJpegBase64(canvas);
-        const bytes = image && Uint8Array.from(atob(image.dataBase64), c => c.charCodeAt(0));
-        const imageSha256 = bytes && crypto.subtle
-          ? Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), b => b.toString(16).padStart(2, "0")).join("")
-          : undefined;
+        // 채점용 JPEG와 해시는 유지하고, 긴 변이 768px를 넘는 Luna 입력만 별도로 축소한다.
+        const visionImage = image && visionConfig?.visionMaxEdge === 768 && Math.max(image.width, image.height) > 768
+          ? canvasToJpegBase64(canvas, 768) : image;
+        const hashImage = async (data: string) => {
+          const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+          const digest = await crypto.subtle.digest("SHA-256", bytes);
+          return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+        };
+        const imageSha256 = image && crypto.subtle ? await hashImage(image.dataBase64) : undefined;
+        const visionImageSha256 = visionImage && visionImage !== image && crypto.subtle
+          ? await hashImage(visionImage.dataBase64) : undefined;
         if (seq !== inferenceSeqRef.current) return;
         const featureValues = Object.fromEntries(
           Object.entries(extraction.measured)
@@ -1210,7 +1219,7 @@ export function App() {
           pendingSave: null,
           latencyMs,
           advice,
-          imageBase64: image?.dataBase64 ?? null,
+          imageBase64: visionImage?.dataBase64 ?? null,
           stylingOnly,
           featureValues,
           measurementId,
@@ -1309,6 +1318,7 @@ export function App() {
           captureConditions: extraction.conditions,
           clientScore: canonicalScore ?? result.score,
           imageSha256,
+          visionImageSha256,
           // 서버가 canonical 행을 조회해 대표 점수를 확정한다.
           // pendingSave에 포함되므로 명시 저장/재시도에서도 유지된다.
           applyCanonicalScore: canonicalScore != null,
@@ -2328,13 +2338,28 @@ export function App() {
       const seq = ++adviceRequest.current;
       setContent({ measurementId, busy: true, error: null, analysis: null });
       trackAnalytics("content_analysis_requested");
+      const startedAt = performance.now();
       void api.analyzeContent({
         consent: true, image: { dataBase64: session.imageBase64, mimeType: "image/jpeg" },
         measurementId, desiredStyleId: desiredStyle,
-      }).then(({ analysis }) => {
-        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: null, analysis });
-      }).catch(() => {
-        if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
+      }).then((response) => {
+        if (adviceRequest.current !== seq) return;
+        setContent({
+          measurementId, busy: false, analysis: response.analysis,
+          error: response.analysis ? null : "분석에 실패했어요. 잠시 후 다시 시도해주세요.",
+          diagnostics: { ...response, totalMs: Math.round(performance.now() - startedAt) },
+        });
+      }).catch((error: unknown) => {
+        if (adviceRequest.current !== seq) return;
+        const status = (error as { status?: number } | null)?.status;
+        setContent({
+          measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null,
+          diagnostics: {
+            analysis: null, cached: false, usage: null, experimental: null,
+            failure: { code: status ? "HTTP_ERROR" : "NETWORK_ERROR", providerStatus: status ?? null, issues: [] },
+            totalMs: Math.round(performance.now() - startedAt),
+          },
+        });
       });
     },
   };
@@ -4571,6 +4596,11 @@ export function App() {
               </p>
               {(() => {
                 const md = modelDiagnostics;
+                const vlm = content?.measurementId === session?.measurementId ? content?.diagnostics : undefined;
+                const ruleScore = session?.result.localScore ?? null;
+                const vlmScore = vlm?.experimental?.score ?? null;
+                const difference = ruleScore == null || vlmScore == null
+                  ? null : Math.round((vlmScore - ruleScore) * 10) / 10;
                 const combined = {
                   environment: {
                     browser: cameraEnv.browser,
@@ -4588,10 +4618,26 @@ export function App() {
                   cameraState,
                   model: md,
                   imageInput: imageInputInfo,
+                  vlm: vlm ? { ...vlm, ruleScore, difference } : null,
                 };
                 const yn = (v: boolean | null | undefined) =>
                   v == null ? "unknown" : v ? "예" : "아니오";
                 const sections: [string, [string, string][]][] = [
+                  [
+                    "VLM",
+                    vlm ? [
+                      ["모델", vlm.usage?.model ?? "미확인"],
+                      ["캐시 또는 동시 요청 공유", yn(vlm.cached)],
+                      ["API / 전체 요청", `${vlm.usage?.apiMs ?? "-"} / ${vlm.totalMs} ms`],
+                      ["입력 / 출력 / 추론 토큰", `${vlm.usage?.inputTokens ?? "-"} / ${vlm.usage?.outputTokens ?? "-"} / ${vlm.usage?.reasoningTokens ?? "-"}`],
+                      ["예상 비용 (USD)", vlm.usage?.estimatedCostUsd?.toFixed(8) ?? "미확인"],
+                      ["규칙 기반 / VLM 실험 점수", `${ruleScore ?? "-"} / ${vlmScore ?? "-"}`],
+                      ["차이 (VLM − 규칙)", difference == null ? "-" : String(difference)],
+                      ["오류", vlm.failure ? JSON.stringify(vlm.failure) : "-"],
+                      ["관찰 및 평가 근거", vlm.experimental ? JSON.stringify(vlm.experimental) : "-"],
+                      ["분석 결과", vlm.analysis ? JSON.stringify(vlm.analysis) : "-"],
+                    ] : [["기록", content?.busy ? "분석 중" : "아직 VLM 분석 기록이 없어요"]],
+                  ],
                   [
                     "Environment",
                     [

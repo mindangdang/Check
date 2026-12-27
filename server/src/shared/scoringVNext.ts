@@ -339,6 +339,8 @@ export interface EvaluationSnapshot {
   version: typeof SNAPSHOT_VERSION;
   measurementId: string | null;
   imageSha256: string | null;
+  /** VLM용 축소본의 검증 해시. 채점 입력은 imageSha256을 사용한다. */
+  visionImageSha256?: string;
   engine: "basic" | "learned" | "vnext";
   modelVersion: string;
   calibrationVersion: string;
