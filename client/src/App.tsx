@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { memeMirrorUrl } from "./assets/memes";
+import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import {
   analyzeInference,
   canvasToJpegBase64,
@@ -235,7 +236,10 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
   };
 }
 
-/** 점수대별 반응 짤 (무채색 UI, 색·웃음은 짤에서만) */
+/** 팩폭 사진 자리 (목업 paegpog-sajin-jari-mogeob A안 SoT).
+ * 저득점(50-64, 0-49) 16장·고득점(85-92, 93-96, 97-100) 11장 중 measurementId
+ * 해시로 결정론적으로 한 장을 고른다 (assets/verdictLowPhotos.ts).
+ * 그 외 구간은 사진이 없어 플레이스홀더 표시. */
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
  * re-render·재조회·공유 카드에서 같은 문구가 유지된다. 대표 점수
@@ -2671,22 +2675,31 @@ export function App() {
           )}
 
           {display.score != null && <section
-            className="hr-glass hr-score score-card"
+            className="hr-hero score-card"
             aria-label="느좋력 점수"
           >
-            <div className="hr-score-card">
-              <div className="hr-score-num">
-                <p className="hr-score-n">
-                  <CountUp target={display.score ?? 0} />
-                </p>
-                <p className="hr-score-u">느좋력</p>
-              </div>
-              <div className="hr-score-side">
-                <p className="verdict hr-verdict-big">{verdictOf(display)}</p>
-                {impressionSummary && <p className="hr-today-summary">오늘 상태: {impressionSummary}</p>}
-                <ScoreBar score={display.score ?? 0} />
-              </div>
+            <div className="hr-hero-score">
+              <p className="hr-hero-label">오늘의 느좋력</p>
+              <p className="hr-hero-num">
+                <CountUp target={display.score ?? 0} /><small>점</small>
+              </p>
             </div>
+            {/* 팩폭 문구 자리 → 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
+            <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
+              {verdictPhotoFor(display.score, display.measurementId) ? (
+                <img
+                  src={verdictPhotoFor(display.score, display.measurementId) as string}
+                  alt="팩폭 사진"
+                />
+              ) : (
+                <span className="hr-verdict-photo-empty">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" /></svg>
+                  <b>팩폭 사진 자리</b>
+                  <small>점수 구간별 밈 사진이 들어감</small>
+                </span>
+              )}
+            </figure>
+            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{impressionSummary}</strong></p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 
