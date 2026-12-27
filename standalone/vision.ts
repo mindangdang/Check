@@ -38,7 +38,9 @@ import type { UsageStore } from "./usage";
 import type { InferenceOptions } from "./shims/space-sdk";
 import {
   estimateCostUsd,
+  LUNA_MODEL,
   type ModelPrice,
+  type TokenUsage,
 } from "../server/src/shared/vlmEngine";
 import {
   AnalysisError,
@@ -56,6 +58,7 @@ export interface VisionConfig {
   apiKey: string | null;
   baseUrl: string;
   model: string;
+  reasoningEffort?: string;
   perMinuteLimit: number;
   dailyLimit: number;
   globalDailyLimit: number;
@@ -184,6 +187,7 @@ export function visionConfigFromEnv(
     apiKey: env.VISION_API_KEY ?? null,
     baseUrl: (env.VISION_API_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, ""),
     model: env.VISION_MODEL ?? "gpt-4o-mini",
+    reasoningEffort: env.VISION_REASONING_EFFORT?.trim(),
     perMinuteLimit: envInt(env, "VISION_RATE_PER_MINUTE", 6),
     dailyLimit: envInt(env, "VISION_DAILY_LIMIT", 30),
     globalDailyLimit: envInt(env, "VISION_GLOBAL_DAILY_LIMIT", 500),
@@ -193,7 +197,7 @@ export function visionConfigFromEnv(
     monthlyCostLimitUsd:
       Number.isFinite(monthlyLimit) && monthlyLimit > 0 ? monthlyLimit : 0,
     priceOverride:
-      Number.isFinite(priceIn) && priceIn >= 0 &&
+      env.VISION_MODEL !== LUNA_MODEL && Number.isFinite(priceIn) && priceIn >= 0 &&
       Number.isFinite(priceOut) && priceOut >= 0 &&
       (env.VISION_PRICE_INPUT_USD_PER_1M || env.VISION_PRICE_OUTPUT_USD_PER_1M)
         ? { inputUsdPer1M: priceIn, outputUsdPer1M: priceOut }
@@ -213,7 +217,7 @@ let monthlyCostMonth = "";
 
 export function recordVisionUsage(
   config: VisionConfig,
-  usage: { inputTokens: number | null; outputTokens: number | null },
+  usage: TokenUsage,
   now = new Date(),
 ): number | null {
   const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
@@ -849,6 +853,12 @@ function costErrorForDenyReason(reason: string): AnalysisError {
   }
 }
 
+function lunaEffort(config: VisionConfig): string {
+  const effort = config.reasoningEffort;
+  return effort && ["none", "low", "medium", "high", "xhigh", "max"].includes(effort)
+    ? effort : "none";
+}
+
 export function createInference(
   config: VisionConfig,
   userId: string,
@@ -856,7 +866,11 @@ export function createInference(
 ) {
   return {
     // cache key·기록에 실제 provider/model을 반영하기 위한 식별자.
-    modelIdentity: `${config.provider ?? inferVisionProvider(config.baseUrl)}:${config.baseUrl}:${config.model}`,
+    luna: config.model === LUNA_MODEL,
+    modelIdentity: [
+      config.provider ?? inferVisionProvider(config.baseUrl), config.baseUrl, config.model,
+      ...(config.model === LUNA_MODEL ? [lunaEffort(config), resolveVisionProviderCapability(config).structuredOutput] : []),
+    ].join(":"),
     async complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T> {
       if (!config.apiKey) {
         throw new AnalysisError(
@@ -972,6 +986,7 @@ async function completeWithinBudget<T>(
 ): Promise<T> {
   // 스키마 변환 실패(SCHEMA_UNSUPPORTED)는 제공자 호출·비용 기록 전에 거부한다.
   const format = buildVisionResponseFormat(config, options.schema as z.ZodType);
+  const luna = config.model === LUNA_MODEL;
   const requestedMs = (options.timeout_secs ?? 60) * 1000;
   const budgetMs = Math.min(requestedMs, config.totalTimeoutMs);
   const deadline = Date.now() + budgetMs;
@@ -983,7 +998,10 @@ async function completeWithinBudget<T>(
     { type: "text", text: `${prompt}\n\n${schemaInstruction}` },
     ...(options.images ?? []).map((img) => ({
       type: "image_url",
-      image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` },
+      image_url: {
+        url: `data:${img.mimeType};base64,${img.dataBase64}`,
+        ...(luna ? { detail: "auto" } : {}),
+      },
     })),
   ];
   const captions = (options.images ?? [])
@@ -995,11 +1013,11 @@ async function completeWithinBudget<T>(
   let lastError: AnalysisError | null = null;
   // bounded retry: 분류상 재시도 가치가 있는 실패만 총 2회까지 시도하되
   // (재시도 최대 1회), 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
-  const maxAttempts = Math.max(
+  const maxAttempts = luna ? 1 : Math.max(
     1,
     Math.min(options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS, VISION_SERVER_MAX_ATTEMPTS),
   );
-  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS && attempt < maxAttempts; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 5_000) {
       lastError ??= new AnalysisError(
@@ -1021,6 +1039,9 @@ async function completeWithinBudget<T>(
       );
       throw costErrorForDenyReason(denyReason);
     }
+    const startedAt = performance.now();
+    let apiMs: number | null = null;
+    let reported = false;
     try {
       const res = await fetch(`${config.baseUrl}/chat/completions`, {
         method: "POST",
@@ -1036,7 +1057,9 @@ async function completeWithinBudget<T>(
           ],
           response_format: format.responseFormat,
           // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
-          max_tokens: 1500,
+          ...(luna
+            ? { max_completion_tokens: 2000, reasoning_effort: lunaEffort(config) }
+            : { max_tokens: 1500 }),
         }),
         signal: AbortSignal.timeout(remainingMs),
       });
@@ -1044,6 +1067,7 @@ async function completeWithinBudget<T>(
         // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
         // 분류에 필요한 code/type/param만 읽고 버린다.
         const bodyText = await res.text().catch(() => "");
+        apiMs = Math.round(performance.now() - startedAt);
         const detail = providerErrorDetail(bodyText);
         const code = analysisErrorCodeForHttpStatus(res.status, detail);
         throw new AnalysisError(
@@ -1061,9 +1085,15 @@ async function completeWithinBudget<T>(
         );
       }
       const bodyText = await res.text();
+      apiMs = Math.round(performance.now() - startedAt);
       let body: {
+        model?: unknown;
         choices?: { message?: unknown; finish_reason?: unknown }[];
-        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+        usage?: {
+          prompt_tokens?: unknown; completion_tokens?: unknown;
+          prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+          completion_tokens_details?: { reasoning_tokens?: unknown };
+        };
       };
       try {
         body = JSON.parse(bodyText) as typeof body;
@@ -1079,8 +1109,18 @@ async function completeWithinBudget<T>(
       const usage = {
         inputTokens: sanitizedTokenCount(body.usage?.prompt_tokens),
         outputTokens: sanitizedTokenCount(body.usage?.completion_tokens),
+        reasoningTokens: sanitizedTokenCount(body.usage?.completion_tokens_details?.reasoning_tokens),
+        cachedTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cached_tokens),
+        cacheWriteTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cache_write_tokens),
       };
+      const model = typeof body.model === "string" && /^[\w.:-]{1,128}$/.test(body.model)
+        ? body.model : null;
       const costUsd = recordVisionUsage(config, usage);
+      options.onUsage?.({
+        model, apiMs, ...usage,
+        estimatedCostUsd: model === config.model ? costUsd : null,
+      });
+      reported = true;
       if (usageStore && costUsd != null && costUsd > 0) {
         try {
           usageStore.recordCost({ bucket: "vision", costUsd });
@@ -1094,13 +1134,15 @@ async function completeWithinBudget<T>(
       console.info(
         JSON.stringify({
           event: "vision_usage",
-          model: config.model,
+          model,
+          apiMs,
           engine: config.engine,
           provider: format.capability.provider,
           structuredOutput: format.capability.structuredOutput,
           finishReason,
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
+          reasoningTokens: usage.reasoningTokens,
           estimatedCostUsd: costUsd,
         }),
       );
@@ -1155,7 +1197,10 @@ async function completeWithinBudget<T>(
           zodIssues.length > 0 &&
           zodIssues.every((item) => item.code === "custom");
         const issues: AnalysisValidationIssue[] = zodIssues.slice(0, 20).map((item) => ({
-          code: item.code === "custom" ? "SEMANTIC_VALIDATION_FAILED" : "SCHEMA_INVALID_VALUE",
+          code: item.code === "custom" ? "SEMANTIC_VALIDATION_FAILED"
+            : item.code === "invalid_type" ? "SCHEMA_INVALID_TYPE"
+            : item.code === "unrecognized_keys" ? "SCHEMA_UNKNOWN_FIELD"
+            : "SCHEMA_INVALID_VALUE",
           path: `$${item.path.map((part) => `.${String(part)}`).join("")}`,
           message: item.message,
         }));
@@ -1177,6 +1222,13 @@ async function completeWithinBudget<T>(
       }
       return validated.data;
     } catch (e) {
+      if (!reported) {
+        options.onUsage?.({
+          model: null, apiMs: apiMs ?? Math.round(performance.now() - startedAt),
+          inputTokens: null, outputTokens: null, reasoningTokens: null,
+          cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: null,
+        });
+      }
       lastError =
         e instanceof AnalysisError
           ? e
