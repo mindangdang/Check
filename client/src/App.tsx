@@ -2686,9 +2686,9 @@ export function App() {
             </div>
             {/* 팩폭 문구 자리 → 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
             <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
-              {verdictPhotoFor(display.score, display.measurementId) ? (
+              {verdictPhotoFor(display.score, display.measurementId, effectiveGender) ? (
                 <img
-                  src={verdictPhotoFor(display.score, display.measurementId) as string}
+                  src={verdictPhotoFor(display.score, display.measurementId, effectiveGender) as string}
                   alt="팩폭 사진"
                 />
               ) : (

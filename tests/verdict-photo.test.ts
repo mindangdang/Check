@@ -1,26 +1,61 @@
 import { describe, expect, test } from "bun:test";
-import { VERDICT_HIGH_PHOTOS, VERDICT_LOW_PHOTOS, verdictPhotoFor } from "../client/src/assets/verdictLowPhotos";
+import {
+  VERDICT_HIGH_PHOTOS,
+  VERDICT_LOW_PHOTOS,
+  VERDICT_MID_PHOTOS,
+  VERDICT_PHOTO_ENTRIES,
+  verdictPhotoFor,
+  verdictPhotoTier,
+} from "../client/src/assets/verdictLowPhotos";
 
-describe("구간별 팩폭 사진", () => {
-  test("저득점 16장·고득점 11장 원본이 data URI로 들어 있다", () => {
+describe("팩폭 사진 9개 분류 (저/중/고 × 남자용/여자용/공통)", () => {
+  test("저16·중4·고11 총 31장 원본이 data URI로 들어 있다", () => {
     expect(VERDICT_LOW_PHOTOS).toHaveLength(16);
+    expect(VERDICT_MID_PHOTOS).toHaveLength(4);
     expect(VERDICT_HIGH_PHOTOS).toHaveLength(11);
-    const all = [...VERDICT_LOW_PHOTOS, ...VERDICT_HIGH_PHOTOS];
-    for (const photo of all) expect(photo.startsWith("data:image/jpeg;base64,/9j/")).toBe(true);
-    expect(new Set(all).size).toBe(27);
+    expect(VERDICT_PHOTO_ENTRIES).toHaveLength(31);
+    const all = VERDICT_PHOTO_ENTRIES.map((e) => e.src);
+    for (const photo of all) expect(photo.startsWith("data:image/")).toBe(true);
+    expect(new Set(all).size).toBe(31);
+    expect(new Set(VERDICT_PHOTO_ENTRIES.map((e) => e.id)).size).toBe(31);
   });
-  test("저득점·고득점 구간에서만 선택되고 measurementId로 고정된다", () => {
-    for (const score of [0, 49, 50, 64, 85, 92, 93, 96, 97, 100]) {
-      const a = verdictPhotoFor(score, "m-1");
-      expect(a).not.toBeNull();
-      expect(verdictPhotoFor(score, "m-1")).toBe(a);
+
+  test("9개 분류 개수: 저(남0·여1·공15) 중(남1·여0·공3) 고(남3·여3·공5)", () => {
+    const count = (tier: string, audience: string) =>
+      VERDICT_PHOTO_ENTRIES.filter((e) => e.tier === tier && e.audience === audience).length;
+    expect([count("low", "male"), count("low", "female"), count("low", "common")]).toEqual([0, 1, 15]);
+    expect([count("mid", "male"), count("mid", "female"), count("mid", "common")]).toEqual([1, 0, 3]);
+    expect([count("high", "male"), count("high", "female"), count("high", "common")]).toEqual([3, 3, 5]);
+  });
+
+  test("점수대 경계: 64 저, 65·84 중, 85 고", () => {
+    expect(verdictPhotoTier(0)).toBe("low");
+    expect(verdictPhotoTier(64)).toBe("low");
+    expect(verdictPhotoTier(65)).toBe("mid");
+    expect(verdictPhotoTier(84)).toBe("mid");
+    expect(verdictPhotoTier(85)).toBe("high");
+    expect(verdictPhotoTier(100)).toBe("high");
+  });
+
+  test("성별 풀: 남=남자용+공통, 여=여자용+공통, 미설정=공통만", () => {
+    const srcs = (tier: string, audiences: string[]) =>
+      new Set(VERDICT_PHOTO_ENTRIES.filter((e) => e.tier === tier && audiences.includes(e.audience)).map((e) => e.src));
+    for (const [score, tier] of [[40, "low"], [75, "mid"], [95, "high"]] as const) {
+      for (let i = 0; i < 60; i++) {
+        expect(srcs(tier, ["male", "common"]).has(verdictPhotoFor(score, `m-${i}`, "male") as string)).toBe(true);
+        expect(srcs(tier, ["female", "common"]).has(verdictPhotoFor(score, `m-${i}`, "female") as string)).toBe(true);
+        expect(srcs(tier, ["common"]).has(verdictPhotoFor(score, `m-${i}`, null) as string)).toBe(true);
+      }
     }
-    for (const score of [65, 74, 75, 84]) expect(verdictPhotoFor(score, "m-1")).toBeNull();
-    expect(VERDICT_LOW_PHOTOS).toContain(verdictPhotoFor(40, "m-1") as string);
-    expect(VERDICT_HIGH_PHOTOS).toContain(verdictPhotoFor(95, "m-1") as string);
   });
-  test("measurementId가 다르면 사진이 분산된다", () => {
-    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(40, `m-${i}`))).size).toBeGreaterThan(5);
-    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(95, `m-${i}`))).size).toBeGreaterThan(5);
+
+  test("같은 측정·같은 성별이면 고정되고, measurementId가 다르면 분산된다", () => {
+    for (const score of [40, 75, 95]) {
+      const a = verdictPhotoFor(score, "m-1", "male");
+      expect(a).not.toBeNull();
+      expect(verdictPhotoFor(score, "m-1", "male")).toBe(a);
+    }
+    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(40, `m-${i}`, "female"))).size).toBeGreaterThan(5);
+    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(95, `m-${i}`, "male"))).size).toBeGreaterThan(3);
   });
 });
