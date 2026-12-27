@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { memeMirrorUrl } from "./assets/memes";
+import { verdictLowPhotoFor } from "./assets/verdictLowPhotos";
 import {
   analyzeInference,
   canvasToJpegBase64,
@@ -74,7 +75,6 @@ import {
 } from "../../server/src/shared/advisor";
 import { AdvisorPanel } from "./Advisor";
 import {
-  verdictBandFor,
   verdictTextFor,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
@@ -237,9 +237,9 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 }
 
 /** 팩폭 사진 자리 (목업 paegpog-sajin-jari-mogeob A안 SoT).
- * 점수 구간 키(97-100 등)별로 밈 사진 URL을 넣으면 그 사진만 교체되고
- * 자리·비율(4:3)·radius는 고정된다. 비어 있으면 플레이스홀더 표시. */
-const VERDICT_PHOTO_BY_BAND: Record<string, string> = {};
+ * 저득점 구간(50-64, 0-49)은 Owner 제공 원본 10장 중 measurementId
+ * 해시로 결정론적으로 한 장을 고른다 (assets/verdictLowPhotos.ts).
+ * 그 외 구간은 사진이 없어 플레이스홀더 표시. */
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
  * re-render·재조회·공유 카드에서 같은 문구가 유지된다. 대표 점수
@@ -2686,9 +2686,9 @@ export function App() {
             </div>
             {/* 팩폭 문구 자리 → 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
             <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
-              {VERDICT_PHOTO_BY_BAND[verdictBandFor(display.score).key] ? (
+              {verdictLowPhotoFor(display.score, display.measurementId) ? (
                 <img
-                  src={VERDICT_PHOTO_BY_BAND[verdictBandFor(display.score).key]}
+                  src={verdictLowPhotoFor(display.score, display.measurementId) as string}
                   alt="팩폭 사진"
                 />
               ) : (
