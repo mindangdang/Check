@@ -2,12 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { VERDICT_LOW_PHOTOS, verdictLowPhotoFor } from "../client/src/assets/verdictLowPhotos";
 
 describe("저득점 팩폭 사진", () => {
-  test("원본 10장이 data URI로 들어 있다", () => {
-    expect(VERDICT_LOW_PHOTOS).toHaveLength(10);
+  test("원본 16장이 data URI로 들어 있다", () => {
+    expect(VERDICT_LOW_PHOTOS).toHaveLength(16);
     for (const photo of VERDICT_LOW_PHOTOS) {
       expect(photo.startsWith("data:image/jpeg;base64,/9j/")).toBe(true);
     }
-    expect(new Set(VERDICT_LOW_PHOTOS).size).toBe(10);
+    expect(new Set(VERDICT_LOW_PHOTOS).size).toBe(16);
   });
   test("50-64와 0-49에서만 선택되고 measurementId로 고정된다", () => {
     for (const score of [0, 49, 50, 64]) {

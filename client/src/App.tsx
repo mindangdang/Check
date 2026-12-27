@@ -237,7 +237,7 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 }
 
 /** 팩폭 사진 자리 (목업 paegpog-sajin-jari-mogeob A안 SoT).
- * 저득점 구간(50-64, 0-49)은 Owner 제공 원본 10장 중 measurementId
+ * 저득점 구간(50-64, 0-49)은 Owner 제공 원본 16장 중 measurementId
  * 해시로 결정론적으로 한 장을 고른다 (assets/verdictLowPhotos.ts).
  * 그 외 구간은 사진이 없어 플레이스홀더 표시. */
 
