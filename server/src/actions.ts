@@ -579,6 +579,7 @@ function personalizeAdvice(
 
 // 동일한 소유자·평가·설정으로 요청한 심화 분석은 진행 중인 결과를 공유한다.
 const contentFailureSchema = z.object({
+  stage: z.enum(["inference", "semantic_validation", "final_validation"]),
   code: z.string(), providerStatus: z.number().nullable(),
   issues: z.array(z.object({ code: z.string(), path: z.string() })),
 });
@@ -5208,7 +5209,13 @@ export const Actions = {
             inputTokens: null, outputTokens: null, reasoningTokens: null,
             cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: 0,
           } : usage ?? null,
-          experimental: experimental && scored ? { ...experimental, ...scored } : null,
+          // 응답 계약에 선언된 점수 필드만 전달한다. 내부 평가 상태는 strict 스키마에서 거부된다.
+          experimental: experimental && scored ? {
+            ...experimental,
+            score: scored.score,
+            partialScore: scored.partialScore,
+            categoryScores: scored.categoryScores,
+          } : null,
         };
       };
       const cached = await readCached();
@@ -5242,7 +5249,8 @@ export const Actions = {
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
-            code: error.code, providerStatus: error.providerStatus,
+            stage: "inference", code: error.code,
+            providerStatus: error.providerStatus ?? usage?.providerStatus ?? null,
             issues: error.issues.map(({ code, path }) => ({
               code, path: path.replace(/[^\w.\[\]$]/g, "?").slice(0, 120),
             })),
@@ -5250,7 +5258,8 @@ export const Actions = {
         }
         const semantic = validateContentSemantics(raw.analysis, trusted);
         if (!semantic.ok) return { result: null, cached: false, usage, failure: {
-          code: "SEMANTIC_VALIDATION_FAILED", providerStatus: null,
+          stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
+          providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
         const analysis = semantic.analysis;
@@ -5267,9 +5276,11 @@ export const Actions = {
           analysis.potentialUnlocks = analysis.potentialUnlocks.filter(u => u.region && u.region !== "capture" &&
             u.limitingFactor && u.hiddenPotential && !profile?.excludedCategories.includes(u.region));
         }
-        const validated = validateContentAnalysis(analysis, trusted);
+        const issues: { code: string; path: string }[] = [];
+        const validated = validateContentAnalysis(analysis, trusted, issues);
         if (!validated) return { result: null, cached: false, usage, failure: {
-          code: "VISION_INVALID_OUTPUT", providerStatus: null, issues: [],
+          stage: "final_validation", code: "VISION_INVALID_OUTPUT",
+          providerStatus: usage?.providerStatus ?? null, issues,
         } };
         const result: ContentResult = { experimental, analysis: validated, usage };
         await assertCurrent();

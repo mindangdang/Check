@@ -503,6 +503,39 @@ function emptyProfile(): StylingProfile {
 }
 type MainTab = "home" | "history" | "my";
 
+function adviceFailureMessage(code: string, status: number | null): string {
+  if (code === "SNAPSHOT_EXPIRED" || code === "SNAPSHOT_CHANGED" || code === "SNAPSHOT_MISMATCH") {
+    return "평가 정보를 다시 확인해야 해요. 홈에서 사진을 다시 체크해주세요.";
+  }
+  if (code === "UNAUTHORIZED" || status === 401) return "로그인 후 다시 체크해주세요.";
+  if (code === "INVALID_IMAGE" || code === "PAYLOAD_TOO_LARGE" || status === 413) {
+    return "사진을 다시 찍거나 다른 사진을 선택해주세요.";
+  }
+  if (code === "COST_DAILY_LIMIT_EXCEEDED") return "오늘의 AI 맞춤 이용 한도에 도달했어요. 내일 다시 이용해주세요.";
+  if (code === "COST_MONTHLY_LIMIT_EXCEEDED" || code === "COST_PROVIDER_QUOTA_EXCEEDED") {
+    return "AI 맞춤 이용 한도에 도달했어요. 지금은 기본 분석을 확인해주세요.";
+  }
+  if (code === "PROVIDER_REFUSAL" || code === "PROVIDER_CONTENT_FILTERED") {
+    return "이 사진은 AI 맞춤 분석이 어려워요. 다른 사진을 선택해주세요.";
+  }
+  if (code === "NETWORK_ERROR" || code === "PROVIDER_NETWORK_ERROR") {
+    return "네트워크 연결을 확인한 후 다시 체크해주세요.";
+  }
+  if (status === 429 || code === "PROVIDER_RATE_LIMITED" || code === "COST_RATE_LIMIT_EXCEEDED" ||
+      code === "COST_CONCURRENCY_LIMIT_EXCEEDED" || code === "VISION_IN_PROGRESS") {
+    return "분석 요청이 많아요. 잠시 후 다시 체크해주세요.";
+  }
+  if (status === 504 || code === "PROVIDER_TIMEOUT") {
+    return "분석 시간이 초과됐어요. 잠시 후 다시 체크해주세요.";
+  }
+  if (code === "RESPONSE_SCHEMA_MISMATCH" || code === "OUTPUT_TRUNCATED" || code === "INVALID_JSON" ||
+      code === "SCHEMA_VALIDATION_FAILED" ||
+      code === "SEMANTIC_VALIDATION_FAILED" || code === "SEMANTIC_SCORE_MISMATCH" || code === "VISION_INVALID_OUTPUT") {
+    return "AI 분석 결과를 확인할 수 없어요. 기본 분석을 확인하거나 나중에 다시 체크해주세요.";
+  }
+  return "지금은 AI 맞춤 분석을 이용하기 어려워요. 기본 분석을 확인해주세요.";
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<MainTab>("home");
@@ -661,6 +694,7 @@ export function App() {
   } | null>(null);
   const [vlmFailure, setVlmFailure] = useState<{
     code: string; category: string; status: number | null; providerStatus: number | null;
+    stage: string; issues?: { code: string; path: string }[]; requestId?: string;
   } | null>(null);
   const adviceRequest = useRef<AbortController | null>(null);
   const [pageSuspended, setPageSuspended] = useState(false);
@@ -2420,12 +2454,12 @@ export function App() {
       adviceRequest.current = controller;
       const { signal } = controller;
       const startedAt = performance.now();
-      const errorMessage = "분석에 실패했어요. 홈에서 AI 맞춤을 껐다가 다시 켜주세요.";
       setVlmFailure(null);
       setContent({ measurementId, busy: true, error: null, analysis: null });
       trackAnalytics("content_analysis_requested");
       const attempt = async (canRetry: boolean) => {
         if (signal.aborted) return;
+        let stage = "snapshot_refresh";
         try {
           let token = signedSnapshot;
           if (signedSnapshot && snapshotInput && session.snapshotProfile !== advicePreferences) {
@@ -2445,6 +2479,7 @@ export function App() {
               refreshedSnapshot.current = { original: signedSnapshot, profile: advicePreferences, token };
             }
           }
+          stage = "analyzeContent";
           const response = await api.analyzeContent({
             consent: true, image: { dataBase64: imageBase64, mimeType: "image/jpeg" },
             measurementId, desiredStyleId: desiredStyle, signedSnapshot: token,
@@ -2455,16 +2490,21 @@ export function App() {
           if (code) {
             setVlmFailure({
               code, category: isAnalysisErrorCode(code) ? classifyAnalysisErrorCode(code).category : "action",
+              stage: response.failure?.stage ?? "response",
+              issues: response.failure?.issues,
               status: 200, providerStatus: response.failure?.providerStatus ?? null,
             });
           }
           setContent({
-            measurementId, busy: false, analysis: response.analysis, error: code ? errorMessage : null,
+            measurementId, busy: false, analysis: response.analysis, error: code ? adviceFailureMessage(code, 200) : null,
             diagnostics: { ...response, totalMs: Math.round(performance.now() - startedAt) },
           });
         } catch (error: unknown) {
           if (signal.aborted) return;
-          const failure = error as { code?: string; status?: number; providerStatus?: number } | null;
+          const failure = error as {
+            code?: string; status?: number; providerStatus?: number; stage?: string;
+            issues?: { code: string; path: string }[]; requestId?: string;
+          } | null;
           const code = failure?.code ?? (error instanceof TypeError ? "NETWORK_ERROR" : "UNKNOWN_ERROR");
           // DB_UNAVAILABLE은 액션 실행 전 DB open 실패에만 반환된다.
           if (canRetry && code === "DB_UNAVAILABLE" && failure?.status === 503) {
@@ -2475,8 +2515,14 @@ export function App() {
           adviceRequest.current = null;
           const category = isAnalysisErrorCode(code) ? classifyAnalysisErrorCode(code).category
             : code === "NETWORK_ERROR" ? "network" : "action";
-          setVlmFailure({ code, category, status: failure?.status ?? null, providerStatus: failure?.providerStatus ?? null });
-          setContent({ measurementId, busy: false, error: errorMessage, analysis: null });
+          const status = failure?.status ?? null;
+          setVlmFailure({
+            code, category, status, providerStatus: failure?.providerStatus ?? null,
+            stage: failure?.stage ?? (code.startsWith("SNAPSHOT_") && stage === "analyzeContent"
+              ? "snapshot_validation" : stage),
+            issues: failure?.issues, requestId: failure?.requestId,
+          });
+          setContent({ measurementId, busy: false, error: adviceFailureMessage(code, status), analysis: null });
         }
       };
       void attempt(true);
@@ -4756,7 +4802,7 @@ export function App() {
                       ["예상 비용 (USD)", vlm?.usage?.estimatedCostUsd?.toFixed(8) ?? "미확인"],
                       ["규칙 기반 / VLM 실험 점수", `${ruleScore ?? "-"} / ${vlmScore ?? "-"}`],
                       ["차이 (VLM − 규칙)", difference == null ? "-" : String(difference)],
-                      ["오류", vlmFailure ? JSON.stringify({ ...vlmFailure, issues: vlm?.failure?.issues }) : "-"],
+                      ["오류", vlmFailure ? JSON.stringify(vlmFailure) : "-"],
                       ["관찰 및 평가 근거", vlm?.experimental ? JSON.stringify(vlm.experimental) : "-"],
                       ["분석 결과", vlm?.analysis ? JSON.stringify(vlm.analysis) : "-"],
                     ] : [["기록", !visionConfigured ? "VISION_UNAVAILABLE" : content?.busy ? "분석 중" : "아직 VLM 분석 기록이 없어요"]],

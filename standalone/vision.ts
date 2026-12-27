@@ -1041,6 +1041,7 @@ async function completeWithinBudget<T>(
     }
     const startedAt = performance.now();
     let apiMs: number | null = null;
+    let providerStatus: number | undefined;
     let reported = false;
     try {
       const res = await fetch(`${config.baseUrl}/chat/completions`, {
@@ -1063,6 +1064,7 @@ async function completeWithinBudget<T>(
         }),
         signal: AbortSignal.timeout(remainingMs),
       });
+      providerStatus = res.status;
       if (!res.ok) {
         // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
         // 분류에 필요한 code/type/param만 읽고 버린다.
@@ -1117,7 +1119,7 @@ async function completeWithinBudget<T>(
         ? body.model : null;
       const costUsd = recordVisionUsage(config, usage);
       options.onUsage?.({
-        model, apiMs, ...usage,
+        model, apiMs, providerStatus, ...usage,
         estimatedCostUsd: model === config.model ? costUsd : null,
       });
       reported = true;
@@ -1134,6 +1136,7 @@ async function completeWithinBudget<T>(
       console.info(
         JSON.stringify({
           event: "vision_usage",
+          providerStatus,
           model,
           apiMs,
           engine: config.engine,
@@ -1224,6 +1227,7 @@ async function completeWithinBudget<T>(
     } catch (e) {
       if (!reported) {
         options.onUsage?.({
+          providerStatus,
           model: null, apiMs: apiMs ?? Math.round(performance.now() - startedAt),
           inputTokens: null, outputTokens: null, reasoningTokens: null,
           cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: null,

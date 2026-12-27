@@ -241,6 +241,7 @@ export const lunaContentSchema = z.object({
 });
 
 export const visionUsageSchema = z.object({
+  providerStatus: z.number().int().min(100).max(599).optional(),
   model: z.string().max(128).nullable(),
   apiMs: z.number().nonnegative().nullable(),
   inputTokens: z.number().nullable(),
@@ -497,11 +498,21 @@ export function validateContentSemantics(
 export function validateContentAnalysis(
   raw: unknown,
   context?: AdviceMetricContext | null,
+  failureIssues?: { code: string; path: string }[],
 ): ContentAnalysis | null {
   const r = contentAnalysisSchema.safeParse(raw);
-  if (!r.success) return null;
+  if (!r.success) {
+    failureIssues?.push(...r.error.issues.slice(0, 20).map(({ code, path }) => ({
+      code, path: path.join(".").replace(/[^\w.]/g, "?").slice(0, 120),
+    })));
+    return null;
+  }
   const semantic = validateContentSemantics(r.data, context);
-  return semantic.ok ? semantic.analysis : null;
+  if (!semantic.ok) {
+    failureIssues?.push(...semantic.issues.map(({ code, path }) => ({ code, path })));
+    return null;
+  }
+  return semantic.analysis;
 }
 
 export function buildContentPrompt(

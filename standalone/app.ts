@@ -755,10 +755,31 @@ export function createApp(deps: AppDeps): App {
     };
     try {
       const result = await action.handler(ctx, parsedArgs.data);
+      const analysisResult = name === "analyzeContent"
+        ? result as Awaited<ReturnType<typeof Actions.analyzeContent.handler>>
+        : null;
       const parsedResult = action.response.safeParse(result);
       if (!parsedResult.success) {
+        if (name === "analyzeContent") {
+          const failure = {
+            code: "RESPONSE_SCHEMA_MISMATCH",
+            stage: "response_validation",
+            providerStatus: analysisResult?.usage?.providerStatus ?? null,
+            issues: parsedResult.error.issues.slice(0, 20).map(({ code, path }) => ({
+              code, path: ["$", ...path].join(".").replace(/[^\w.$]/g, "?").slice(0, 120),
+            })),
+          };
+          logEvent({ event: "response_schema_mismatch", action: name, requestId, ...failure });
+          return json({
+            error: "서버 응답 형식이 올바르지 않아요.", requestId, ...failure,
+          }, 500, req, requestId);
+        }
         logEvent({ event: "response_schema_mismatch", action: name, requestId });
         return errorJson(req, requestId, 500, "INTERNAL", "서버 응답 형식이 올바르지 않아요.");
+      }
+      if (analysisResult?.failure) {
+        const { code, stage, providerStatus, issues } = analysisResult.failure;
+        logEvent({ event: "analysis_failed", action: name, requestId, code, stage, providerStatus, issues });
       }
       logEvent({
         event: "action_ok",
@@ -770,11 +791,16 @@ export function createApp(deps: AppDeps): App {
     } catch (e) {
       if (name === "analyzeContent" && e instanceof AnalysisError) {
         const status = ERROR_STATUS[e.legacyCode] ?? 502;
-        logEvent({ event: "action_error", action: name, requestId, code: e.code, status });
+        const failure = {
+          code: e.code, stage: "inference", providerStatus: e.providerStatus,
+          issues: e.issues.slice(0, 20).map(({ code, path }) => ({
+            code, path: path.replace(/[^\w.\[\]$]/g, "?").slice(0, 120),
+          })),
+        };
+        logEvent({ event: "action_error", action: name, requestId, status, ...failure });
         return json({
           error: "AI 맞춤 분석을 완료하지 못했어요.",
-          code: e.code,
-          providerStatus: e.providerStatus,
+          ...failure,
           requestId,
         }, status, req, requestId);
       }
