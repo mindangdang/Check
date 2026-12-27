@@ -30,6 +30,19 @@
 8. **key는 형제 안에서 유일해야 한다.** 측정 단위 리마운트 key에는 컴포넌트
    접두사를 붙인다 (`viral-`, `challenge-`). 하네스가 정적 검사한다.
 
+## 하네스 보장 범위 (V2)
+
+- **정적 (tests/harness-contract.test.ts)**: TypeScript AST로 같은 JSX 형제
+  범위의 정적 key 충돌(동일/상이 타입·Fragment·HTML 포함), bare
+  measurementId 컴포넌트 key, manifest 필수/삭제 요소, 순서·CSS 간격 규격.
+  다른 부모의 동일 key와 삼항 대안은 허용. 동적 key 식은 분류만 한다.
+- **런타임 (tests/harness-runtime.test.tsx)**: 실제 ViralPanel/AdvisorPanel/
+  ChallengeCard를 happy-dom에 마운트해 상태 전환(저장 완료·SharedAdvice
+  갱신·카드 열기/닫기·재진입·게스트·에러)별 DOM 개수·순서·가시성 계약.
+  중복 key Orphan 누적은 여기서 실제로 잡힌다 (고의 위반 검증 완료).
+- **NOT_VERIFIED**: 픽셀 간격(bounding box)은 레이아웃 엔진이 없어 하네스
+  밖이다. CSS 규격 검사 + 스크린샷/실기기 확인으로 검증한다.
+
 ## 보고 전 체크리스트
 
 - [ ] `bun run harness` 통과 (중복 key / manifest / 순서·간격)

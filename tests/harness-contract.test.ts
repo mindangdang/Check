@@ -13,6 +13,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 
 const read = (p: string) => readFileSync(p, "utf8");
 const app = read("client/src/App.tsx");
@@ -28,26 +29,166 @@ function tsxFiles(dir: string): string[] {
 
 // ── 검사기 (순수 함수 — 위반 케이스 단위 테스트로 검증한다) ──────────────
 
-/** 같은 key 식을 서로 다른 컴포넌트(대문자 태그)가 공유하면 위반 목록 반환.
- *  Orphan DOM 사고의 정확한 형태: <ViralPanel key={id}/> + <ChallengeCard key={id}/> */
-export function duplicateKeyViolations(source: string): string[] {
-  const byExpr = new Map<string, Set<string>>();
-  for (const m of source.matchAll(/<([A-Z][A-Za-z0-9]*)\b[^>]*?\bkey=\{([^}]*)\}/gs)) {
-    const expr = m[2]!.trim();
-    if (!byExpr.has(expr)) byExpr.set(expr, new Set());
-    byExpr.get(expr)!.add(m[1]!);
-  }
-  return [...byExpr.entries()]
-    .filter(([, tags]) => tags.size > 1)
-    .map(([expr, tags]) => `key={${expr}} shared by ${[...tags].join(", ")}`);
+// ── JSX key 검사 (TypeScript Compiler API / AST 기반, Harness V2) ────────
+//
+// 보장 범위(정적): 같은 JSX 형제 범위 안에서 정적으로 판별 가능한 key 식이
+// 충돌하면 잡는다. 동일/상이 컴포넌트, Fragment, HTML 요소 모두 포함.
+// 서로 다른 부모의 동일 key는 정상이라 허용한다. 삼항 연산자의 두 분기는
+// 같은 슬롯의 대안이라 서로 충돌로 보지 않는다.
+// 보장 범위 밖(런타임): 함수 호출·연산 등 동적 key 식의 실제 값 충돌은
+// dynamicKeySites()로 분류만 하고, tests/harness-runtime.test.tsx의 DOM
+// 개수 계약이 런타임에서 검증한다.
+
+type KeyedNode = { tag: string; key: string | null; dynamic: boolean; bareMeasurement: boolean };
+
+function parseTsx(source: string): ts.SourceFile {
+  return ts.createSourceFile("harness.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 }
 
-/** 접두사 없는 bare measurementId key 금지 — 형제 충돌의 씨앗. */
+function tagName(opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement): string {
+  return opening.tagName.getText();
+}
+
+function isComponentTag(tag: string): boolean {
+  return /^[A-Z]/.test(tag) || tag.includes(".");
+}
+
+/** key 식을 정적 판별 가능한 정규형으로. 판별 불가면 null(동적). */
+function normalizeKeyExpr(expr: ts.Expression): string | null {
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return `str:${expr.text}`;
+  if (ts.isNumericLiteral(expr)) return `num:${expr.text}`;
+  if (ts.isIdentifier(expr)) return `id:${expr.text}`;
+  if (ts.isPropertyAccessExpression(expr)) {
+    const base = normalizeKeyExpr(expr.expression);
+    return base ? `${base}.${expr.name.text}` : null;
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let out = `tpl:${expr.head.text}`;
+    for (const span of expr.templateSpans) {
+      const inner = normalizeKeyExpr(span.expression);
+      if (!inner) return null;
+      out += `\${${inner}}${span.literal.text}`;
+    }
+    return out;
+  }
+  if (ts.isParenthesizedExpression(expr)) return normalizeKeyExpr(expr.expression);
+  return null; // 호출/연산/조건식 등 — 동적 key, 런타임 검증 대상
+}
+
+function keyedNode(opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement): KeyedNode | null {
+  for (const attr of opening.attributes.properties) {
+    if (!ts.isJsxAttribute(attr) || attr.name.getText() !== "key") continue;
+    const tag = tagName(opening);
+    const init = attr.initializer;
+    if (!init) return { tag, key: null, dynamic: true, bareMeasurement: false };
+    if (ts.isStringLiteral(init)) return { tag, key: `str:${init.text}`, dynamic: false, bareMeasurement: false };
+    if (ts.isJsxExpression(init) && init.expression) {
+      const expr = init.expression;
+      const normalized = normalizeKeyExpr(expr);
+      const bareMeasurement = isComponentTag(tag) && normalized !== null &&
+        (normalized === "id:measurementId" || normalized.endsWith(".measurementId"));
+      return { tag, key: normalized, dynamic: normalized === null, bareMeasurement };
+    }
+    return { tag, key: null, dynamic: true, bareMeasurement: false };
+  }
+  return null;
+}
+
+/** 한 child 슬롯에서 나올 수 있는 JSX 루트들. 삼항 분기는 같은 슬롯의 대안,
+ *  &&/|| 좌변 조건은 슬롯을 만들지 않는다. 함수 경계(map 콜백 등)는 넘지 않는다. */
+function slotAlternatives(node: ts.Node): (ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment)[] {
+  if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) return [node];
+  if (ts.isParenthesizedExpression(node)) return slotAlternatives(node.expression);
+  if (ts.isConditionalExpression(node))
+    return [...slotAlternatives(node.whenTrue), ...slotAlternatives(node.whenFalse)];
+  if (ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+       node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+       node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken))
+    return slotAlternatives(node.right);
+  return []; // 호출/식별자/배열 등 — 정적 슬롯으로 판별 불가
+}
+
+function openingOf(node: ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment) {
+  return ts.isJsxFragment(node) ? null : ts.isJsxElement(node) ? node.openingElement : node;
+}
+
+/** 형제 범위 하나(부모의 child 슬롯 목록)에서 key 충돌 검사. */
+function checkSiblingScope(slots: (ts.JsxElement | ts.JsxSelfClosingElement | ts.JsxFragment)[][], violations: string[]) {
+  const seen = new Map<string, string>(); // normalized key -> first tag
+  for (const alternatives of slots) {
+    // 같은 슬롯의 대안끼리는 동시 렌더링되지 않으므로 슬롯 단위로 먼저 모은다.
+    const slotKeys = new Map<string, string>();
+    for (const alt of alternatives) {
+      const opening = openingOf(alt);
+      if (!opening) continue; // <> fragment는 key를 가질 수 없음
+      const kn = keyedNode(opening);
+      if (kn?.key) slotKeys.set(kn.key, kn.tag);
+    }
+    for (const [key, tag] of slotKeys) {
+      const prev = seen.get(key);
+      if (prev) violations.push(`duplicate sibling key ${key} on <${prev}> and <${tag}>`);
+      else seen.set(key, tag);
+    }
+  }
+}
+
+/** 같은 형제 범위에서 정적 key가 충돌하면 위반 목록 반환.
+ *  Orphan DOM 사고의 정확한 형태: <ViralPanel key={id}/> + <ChallengeCard key={id}/> */
+export function duplicateKeyViolations(source: string): string[] {
+  const sf = parseTsx(source);
+  const violations: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxElement(node) || ts.isJsxFragment(node)) {
+      const slots = node.children
+        .filter(ts.isJsxExpression)
+        .map((c) => (c.expression ? slotAlternatives(c.expression) : []))
+        .filter((s) => s.length > 0);
+      // JSX 자식 요소 자체도 각각 하나의 슬롯이다.
+      for (const child of node.children)
+        if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child) || ts.isJsxFragment(child))
+          slots.push([child]);
+      checkSiblingScope(slots, violations);
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      const slots = node.elements.map(slotAlternatives).filter((s) => s.length > 0);
+      if (slots.length > 1) checkSiblingScope(slots, violations);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
+/** 접두사 없는 bare measurementId 컴포넌트 key 금지 — 형제 충돌의 씨앗.
+ *  목록 아이템 key={p.measurementId}(소문자 태그/리스트)는 정상이라 제외. */
 export function bareMeasurementKeyViolations(source: string): string[] {
-  // 컴포넌트(대문자 태그) 리마운트 key만 대상. 목록 아이템 key={p.measurementId}는
-  // 정상적인 리스트 key라 제외한다 (Evaluation.tsx 실측).
-  return [...source.matchAll(/<([A-Z][A-Za-z0-9]*)\b[^>]*?\bkey=\{\s*[\w.]*measurementId\s*\}/gs)]
-    .map((m) => `bare measurementId key on <${m[1]}>`);
+  const sf = parseTsx(source);
+  const violations: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const kn = keyedNode(node);
+      if (kn?.bareMeasurement) violations.push(`bare measurementId key on <${kn.tag}>`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return violations;
+}
+
+/** 정적으로 판별 불가한 동적 key 위치 — 런타임 DOM 하네스 검증 대상 분류. */
+export function dynamicKeySites(source: string): string[] {
+  const sf = parseTsx(source);
+  const sites: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const kn = keyedNode(node);
+      if (kn?.dynamic) sites.push(`dynamic key on <${kn.tag}>`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return sites;
 }
 
 export function countOccurrences(source: string, needle: string): number {
@@ -91,11 +232,36 @@ describe("하네스: 중복 key (Orphan DOM 재발 방지)", () => {
   });
 
   test("위반 케이스를 실제로 잡는다 (사고 재현 형태)", () => {
-    const bad = `<ViralPanel key={display.measurementId} /><ChallengeCard key={display.measurementId} />`;
+    const bad = `const x = <>{cond && <ViralPanel key={display.measurementId} />}{saved && <ChallengeCard key={display.measurementId} />}</>;`;
     expect(duplicateKeyViolations(bad).length).toBe(1);
     expect(bareMeasurementKeyViolations(bad).length).toBe(2);
-    const good = `<ViralPanel key={\`viral-\${id}\`} /><ChallengeCard key={\`challenge-\${id}\`} />`;
+    const good = `const x = <><ViralPanel key={\`viral-\${id}\`} /><ChallengeCard key={\`challenge-\${id}\`} /></>;`;
     expect(duplicateKeyViolations(good)).toEqual([]);
+    expect(bareMeasurementKeyViolations(good)).toEqual([]);
+  });
+
+  test("AST 검사: 동일 타입·HTML·Fragment 형제 충돌도 잡는다", () => {
+    expect(duplicateKeyViolations(`const x = <div><span key="a" /><span key="a" /></div>;`).length).toBe(1);
+    expect(duplicateKeyViolations(`const x = <div><A key={id} /><A key={id} /></div>;`).length).toBe(1);
+    expect(duplicateKeyViolations(
+      `import { Fragment } from "react"; const x = <div><Fragment key={id} /><B key={id} /></div>;`).length).toBe(1);
+    expect(duplicateKeyViolations(`const x = [<A key={id} />, <B key={id} />];`).length).toBe(1);
+  });
+
+  test("AST 검사: 다른 부모의 동일 key와 삼항 대안은 허용", () => {
+    expect(duplicateKeyViolations(
+      `const x = <><div><A key={id} /></div><div><B key={id} /></div></>;`)).toEqual([]);
+    expect(duplicateKeyViolations(
+      `const x = <div>{cond ? <A key={id} /> : <B key={id} />}</div>;`)).toEqual([]);
+    // 리스트 아이템 key는 bare measurementId 금지 대상이 아니다.
+    expect(bareMeasurementKeyViolations(
+      `const x = <ul>{items.map(p => <li key={p.measurementId} />)}</ul>;`)).toEqual([]);
+  });
+
+  test("동적 key는 정적 충돌로 단정하지 않고 런타임 대상으로 분류", () => {
+    const src = `const x = <div><A key={makeKey()} /><B key={makeKey()} /></div>;`;
+    expect(duplicateKeyViolations(src)).toEqual([]);
+    expect(dynamicKeySites(src).length).toBe(2);
   });
 });
 
