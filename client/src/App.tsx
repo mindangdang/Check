@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { memeMirrorUrl } from "./assets/memes";
-import { verdictLowPhotoFor } from "./assets/verdictLowPhotos";
+import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import {
   analyzeInference,
   canvasToJpegBase64,
@@ -237,7 +237,7 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 }
 
 /** 팩폭 사진 자리 (목업 paegpog-sajin-jari-mogeob A안 SoT).
- * 저득점 구간(50-64, 0-49)은 Owner 제공 원본 16장 중 measurementId
+ * 저득점(50-64, 0-49) 16장·고득점(85-92, 93-96, 97-100) 11장 중 measurementId
  * 해시로 결정론적으로 한 장을 고른다 (assets/verdictLowPhotos.ts).
  * 그 외 구간은 사진이 없어 플레이스홀더 표시. */
 
@@ -2686,9 +2686,9 @@ export function App() {
             </div>
             {/* 팩폭 문구 자리 → 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
             <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
-              {verdictLowPhotoFor(display.score, display.measurementId) ? (
+              {verdictPhotoFor(display.score, display.measurementId) ? (
                 <img
-                  src={verdictLowPhotoFor(display.score, display.measurementId) as string}
+                  src={verdictPhotoFor(display.score, display.measurementId) as string}
                   alt="팩폭 사진"
                 />
               ) : (
