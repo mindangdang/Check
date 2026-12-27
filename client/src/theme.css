@@ -2840,6 +2840,9 @@ body{
 .hr-score .verdict.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
 /* 최초 목업 번호 카드 (점수 상세보기/남이 보는 내 얼굴/숨은 느좋력) */
 .hr-result .hr-num-card{margin-top:0}
+/* 박스 2·3 래퍼: display-contents 금지(WebKit 반복 페인트 버그).
+   부모 .hr-result gap(16px)과 내부 gap을 같게 유지해 간격 동일. */
+.hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}
 .hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
 .hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
 .hr-num-head::-webkit-details-marker{display:none}
@@ -2876,3 +2879,16 @@ body{
 .hr-diff-chips span{padding:7px 11px;border-radius:99px;background:var(--hr-gray);font-size:12.5px;font-weight:600;color:var(--hr-ink-2)}
 
 .advisor.hr-num-card{margin-top:0;border-top:1px solid var(--hr-glass-line);padding-top:6px}
+
+/* 박스 1 점수 상세 가시성: 본문 대비·크기·줄간격 상향, 항목 구분선 */
+.result-details[open]{padding-bottom:18px}
+.result-details .hr-bar-meta{margin-top:4px;font-size:13px;font-weight:700;color:var(--hr-ink-2)}
+.result-details .hr-score-delta{margin-top:10px;font-size:13.5px;font-weight:700;color:var(--hr-ink);line-height:1.6}
+.result-details .hr-verdict-sub{margin-top:10px;font-size:14.5px;line-height:1.65;color:var(--hr-ink-2)}
+.result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2);font-weight:500}
+.result-details .evidence b{color:var(--hr-ink)}
+.result-details .cause{margin-top:18px;padding-top:14px;border-top:1px solid var(--hr-line)}
+.result-details .cause-name{font-size:15.5px;color:var(--hr-ink)}
+.result-details .cause-pct{font-size:15.5px;color:var(--hr-ink)}
+.result-details .bar{background:var(--hr-gray-2);height:9px}
+.result-details .bar-fill{background:var(--hr-ink)}
