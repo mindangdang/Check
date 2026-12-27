@@ -5,9 +5,10 @@ import { FEATURE_KEYS } from "./scoring";
 import { METRIC_IDS, METRIC_REGISTRY, type EvaluationSnapshot } from "./scoringVNext";
 import { buildLocalAdvice, type StylingProfile } from "./advisor";
 import { canonicalJsonStringify, sha256Hex } from "./learnedEngine";
+import { VERDICT_BANDS, verdictBandFor } from "./verdict";
 
 export const CONTENT_SCHEMA_VERSION = "content-1.3.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.4.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.5.0";
 
 /* ---------- Style / Tag Registry ---------- */
 export interface StyleDef { styleId: string; displayName: string; description: string; visualCharacteristics: string[]; hairReferences: string[]; makeupReferences: string[]; outfitReferences: string[]; referenceAssetIds: string[]; compatibleTags: string[]; }
@@ -136,6 +137,18 @@ const regionSchema = z.enum(CONTENT_REGION_IDS);
 const estimatedSecondsSchema = z.number().int().min(15).max(300);
 const colorHexSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, "#RRGGBB");
 
+/** VERDICT_BANDS(verdict.ts)와 공유하는 구간 키. 문구 풀 데이터는 건드리지 않는다. */
+export const VERDICT_BAND_KEYS = VERDICT_BANDS.map((b) => b.key) as [string, ...string[]];
+export type VerdictBandKey = (typeof VERDICT_BANDS)[number]["key"];
+/** personalizedVerdict.evidenceRefs 허용 레지스트리 (metric ∪ feature). */
+export const EVIDENCE_REF_IDS = [...new Set([...METRIC_IDS, ...FEATURE_REF_IDS])] as [string, ...string[]];
+export interface PersonalizedVerdictContext {
+  /** 서버가 확정한 canonical score. VLM은 재평가하지 않는다. */
+  score: number;
+  /** 해당 구간 승인 문구 예시 (톤 참고용, 그대로 복사 금지). */
+  examples?: string[];
+}
+
 export const contentAnalysisSchema = z.object({
   schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
   status: z.enum(["success", "partial", "unassessable"]),
@@ -179,6 +192,15 @@ export const contentAnalysisSchema = z.object({
     type: z.enum(["styling", "capture"]).optional(),
   }).strict()).max(3),
   limitations: z.array(text(200)).max(5),
+  // VLM 맞춤 대표 팩폭. optional+nullable: 구 캐시/기록(필드 없음)과
+  // 생성 불가(null) 모두 하위호환. scoreBand는 서버 canonical 구간과
+  // 일치할 때만 채택되고, 아니면 이 필드만 버리고 fallback 문구를 쓴다.
+  personalizedVerdict: z.object({
+    text: text(60),
+    scoreBand: z.enum(VERDICT_BAND_KEYS),
+    evidenceRefs: z.array(z.enum(EVIDENCE_REF_IDS)).min(1).max(5)
+      .refine(uniqueArr, "duplicate evidenceRefs"),
+  }).strict().nullable().optional(),
 }).strict().superRefine((v, ctx) => {
   const derived = deriveTopFixesStatus(v.topFixes);
   if (v.topFixesStatus !== undefined && v.topFixesStatus !== derived) {
@@ -200,6 +222,7 @@ export const contentAnalysisSchema = z.object({
       ["styleRecommendations", v.styleRecommendations.length],
       ["tags", v.tags.length],
       ["currentStyle.styleIds", v.currentStyle.styleIds.length],
+      ["personalizedVerdict", v.personalizedVerdict ? 1 : 0],
     ];
     for (const [path, len] of nonEmpty) {
       if (len !== 0) {
@@ -307,7 +330,7 @@ export function adviceMetricContextHash(context: AdviceMetricContext): string {
 
 /* ---------- Semantic validation (스키마 통과 후 의미 검증) ---------- */
 export interface ContentSemanticIssue {
-  code: "UNKNOWN_SNAPSHOT_REF" | "UNKNOWN_REGISTRY_REF" | "SCORE_GAIN_CLAIM" | "DUPLICATE_ACTION_REMOVED";
+  code: "UNKNOWN_SNAPSHOT_REF" | "UNKNOWN_REGISTRY_REF" | "SCORE_GAIN_CLAIM" | "DUPLICATE_ACTION_REMOVED" | "PERSONALIZED_VERDICT_REJECTED";
   severity: "fatal" | "warning";
   path: string;
   message: string;
@@ -332,12 +355,45 @@ const SCORE_GAIN_PATTERNS: RegExp[] = [
 const normalizeActionText = (s: string) =>
   s.toLowerCase().replace(/[\s\p{P}]/gu, "");
 
+// 명백한 평가 강도 불일치만 거르는 최소 어휘. 자연어 의미 정합성을
+// 보장하지 않으며, scoreBand 일치가 곧 의미 일치는 아니다.
+const VERDICT_STRONG_NEGATIVE = ["에바", "외출금지", "망함", "망했", "노답", "최악", "답없"];
+const VERDICT_STRONG_POSITIVE = ["미쳤", "주인공", "프사 각", "전성기", "난리자베스", "터졌"];
+function verdictIntensityMismatch(text: string, score: number): boolean {
+  if (score >= 65 && VERDICT_STRONG_NEGATIVE.some((w) => text.includes(w))) return true;
+  if (score < 65 && VERDICT_STRONG_POSITIVE.some((w) => text.includes(w))) return true;
+  return false;
+}
+
 export function validateContentSemantics(
   input: ContentAnalysis,
   context?: AdviceMetricContext | null,
+  verdict?: PersonalizedVerdictContext | null,
 ): ContentSemanticResult {
   const issues: ContentSemanticIssue[] = [];
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
+
+  // 0) personalizedVerdict: 잘못된 경우 이 필드만 버리고(null) 나머지
+  //    유효한 분석은 유지한다. 클라이언트는 fallback 문구를 쓴다.
+  if (analysis.personalizedVerdict) {
+    const pv = analysis.personalizedVerdict;
+    const reject = (message: string) => {
+      issues.push({ code: "PERSONALIZED_VERDICT_REJECTED", severity: "warning", path: "personalizedVerdict", message });
+      analysis.personalizedVerdict = null;
+    };
+    if (!verdict) {
+      reject("no server canonical score context; verdict not trusted");
+    } else if (pv.scoreBand !== verdictBandFor(verdict.score).key) {
+      reject(`scoreBand=${pv.scoreBand} != canonical band ${verdictBandFor(verdict.score).key}`);
+    } else if (SCORE_GAIN_PATTERNS.some((re) => re.test(pv.text))) {
+      reject("score-gain claim in verdict text");
+    } else if (verdictIntensityMismatch(pv.text, verdict.score)) {
+      reject("verdict intensity does not match score band");
+    } else if (context && pv.evidenceRefs.some((ref) =>
+      !(ref in (context.metrics ?? {})) && !(ref in (context.features ?? {})))) {
+      reject("evidenceRef not in snapshot context");
+    }
+  }
 
   // 1) ref 검증: 레지스트리 + (context가 있으면) snapshot에 실제 존재하는 것만.
   const refHolders: { path: string; metricRefs?: string[]; featureRefs?: string[] }[] = [
@@ -449,16 +505,18 @@ export function validateContentSemantics(
 export function validateContentAnalysis(
   raw: unknown,
   context?: AdviceMetricContext | null,
+  verdict?: PersonalizedVerdictContext | null,
 ): ContentAnalysis | null {
   const r = contentAnalysisSchema.safeParse(raw);
   if (!r.success) return null;
-  const semantic = validateContentSemantics(r.data, context);
+  const semantic = validateContentSemantics(r.data, context, verdict);
   return semantic.ok ? semantic.analysis : null;
 }
 
 export function buildContentPrompt(
   desiredStyleId: string | null,
   metricContext?: string | AdviceMetricContext | null,
+  verdict?: PersonalizedVerdictContext | null,
 ): string {
   const trusted = metricContext && typeof metricContext === "object" ? metricContext : null;
   const contextLine = trusted
@@ -486,6 +544,12 @@ export function buildContentPrompt(
     "카메라 분석: 각도/프레이밍/조명/그림자/선명도 관찰 근거로만 판정. 낮은 점수로 카메라 문제 추론 금지.",
     "colorHex는 립/컬러 추천일 때만 #RRGGBB 형식으로. 스키마에 없는 필드는 추가하지 마라.",
     "타인 평가 생성 금지. 외모 결함 나열·성형 강요·정신건강 진단 금지. 한국어로.",
+    ...(verdict ? [
+      `personalizedVerdict: 서버 확정 느좋력 ${Math.round(verdict.score)}점, 구간 ${verdictBandFor(verdict.score).key}. 점수를 재평가·수정하지 마라. scoreBand는 "${verdictBandFor(verdict.score).key}" 그대로 반환하라.`,
+      "대표 팩폭 한 문장: 한국어 인터넷 밈·친구 말투로 짧고 자연스럽게. 점수 평가 강도와 문구의 긍정·부정 강도를 일치시켜라(높을수록 긍정적). 65~74점은 부정 평가가 아니라 낫배드 수준으로 표현하라. 실제 사진에서 확인 가능한 구체적 특징을 재치 있게 활용하되, 근거 없는 헤어·조명·피부 문제를 만들지 마라. 밈을 억지로 반복하거나 매번 같은 구조로 쓰지 마라. 외모 비하·신체 결함 단정·건강 진단·타인의 실제 평가 단정 금지. 개선 행동 상세는 topFixes에 맡기고 팩폭은 한 문장으로 유지하라.",
+      ...(verdict.examples?.length ? [`톤 참고 예시(그대로 복사 금지): ${verdict.examples.join(" / ")}`] : []),
+      `evidenceRefs는 컨텍스트에 있는 metric/feature ID 중 팩폭 근거로 쓴 것만 1~5개. 근거를 특정할 수 없으면 personalizedVerdict를 null로 반환하라. status=unassessable이면 personalizedVerdict는 null이다.`,
+    ] : ["personalizedVerdict는 null로 반환하라."]),
     "client-observed는 기기 측정치다. 학습형 추정으로 특정 부위를 단정하지 마라. 사진에서 확인되는 영역만 사용하고 가려진 부위는 제외하라.",
     "잠재력은 hiddenPotential과 limitingFactor를 포함하라. 수정은 region, actionability를 포함하고 측정 근거를 썼다면 해당 metricRefs와 featureRefs만 연결하라.",
     contextLine,
@@ -496,10 +560,12 @@ export function buildContentPrompt(
 export function contentCacheKeyMaterial(parts: {
   photoHash: string; modelIdentity: string; desiredStyleId: string | null;
   metricContextHash?: string | null;
+  canonicalScore?: number | null; scoreBand?: string | null;
 }): string {
   return [
     parts.photoHash, parts.modelIdentity, CONTENT_PROMPT_VERSION,
     CONTENT_SCHEMA_VERSION, parts.desiredStyleId ?? "", parts.metricContextHash ?? "",
+    parts.canonicalScore ?? "", parts.scoreBand ?? "",
   ].join("|");
 }
 

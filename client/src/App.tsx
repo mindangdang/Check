@@ -74,6 +74,7 @@ import {
 } from "../../server/src/shared/advisor";
 import { AdvisorPanel } from "./Advisor";
 import {
+  verdictBandFor,
   verdictTextFor,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
@@ -649,6 +650,9 @@ export function App() {
   const [content, setContent] = useState<{
     measurementId: string; analysis: SharedAdvice["analysis"]; busy: boolean; error: string | null;
   } | null>(null);
+  // 기록 재조회용 저장된 맞춤 팩폭 (measurementId별, 없으면 fallback 문구)
+  const [recordVerdicts, setRecordVerdicts] = useState<Record<string, string | null>>({});
+  const recordVerdictFetched = useRef<Set<string>>(new Set());
   const adviceRequest = useRef(0);
   const [satisfaction, setSatisfaction] = useState<string | null>(null);
   // 공유 미리보기: 얼굴 사진 포함 여부를 사용자가 고른 뒤에만 공유한다
@@ -762,6 +766,13 @@ export function App() {
   );
   const verdictOf = useCallback(
     (r: Pick<DisplayResult, "score" | "measurementId">): string => {
+      // VLM 맞춤 팩폭이 있고 구간이 현재 점수와 일치하면 대표 문구로
+      // 교체한다. 없거나 어긋나면 기존 구간별 풀(fallback)을 쓴다.
+      const pv = r.measurementId && content?.measurementId === r.measurementId
+        ? content.analysis?.personalizedVerdict : null;
+      if (pv && r.score != null && pv.scoreBand === verdictBandFor(r.score).key) return pv.text;
+      const stored = r.measurementId ? recordVerdicts[r.measurementId] : null;
+      if (stored) return stored;
       const idx = r.measurementId
         ? checks.findIndex((c) => c.measurementId === r.measurementId)
         : -1;
@@ -771,7 +782,7 @@ export function App() {
           : verdictForRecordAt(0);
       return verdictFor(r, genderRef.current, previousText);
     },
-    [checks, verdictForRecordAt],
+    [checks, verdictForRecordAt, content, recordVerdicts],
   );
   const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
     emptyProfile(),
@@ -2313,6 +2324,20 @@ export function App() {
         .catch(() => toast("서버의 분석 기록 삭제를 다시 시도해주세요."));
     }
   };
+  // 저장된 맞춤 팩폭 조회: 기록 재진입 시에도 같은 문구 유지.
+  // 사진 전송·VLM 호출 없음. 지연 응답은 measurementId 키로만 반영돼
+  // 다른 측정을 덮어쓰지 않는다.
+  useEffect(() => {
+    const mid = display?.measurementId;
+    if (!mid || guestSession || recordVerdictFetched.current.has(mid)) return;
+    if (content?.measurementId === mid && content.analysis) return;
+    recordVerdictFetched.current.add(mid);
+    void api.getPersonalizedVerdict({ measurementId: mid })
+      .then(({ verdict }) => {
+        if (verdict) setRecordVerdicts((prev) => ({ ...prev, [mid]: verdict.text }));
+      })
+      .catch(() => { /* fallback 문구 유지 */ });
+  }, [display?.measurementId, guestSession, content]);
   const sharedAdvice: SharedAdvice = {
     analysis: content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
     busy: content?.busy ?? false, error: content?.error ?? null, consent: visionConsent,
