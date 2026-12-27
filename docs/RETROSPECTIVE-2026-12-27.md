@@ -31,21 +31,28 @@ Owner 지시로, 이 프로젝트 작업에서 실제로 반복된 실수를 원
 
 ## 하네스 (이 PR)
 
-- `tests/harness-contract.test.ts` — CI에서 자동 실행:
-  - 중복 key 정적 검사 (client/src 전체 tsx, 서로 다른 컴포넌트 형제의 동일
-    key 식 + bare measurementId key 금지)
+- `tests/harness-contract.test.ts` — CI에서 자동 실행 (정적):
+  - TypeScript AST 중복 key 검사 (같은 JSX 형제 범위의 정적 key 충돌 +
+    bare measurementId 컴포넌트 key 금지. 다른 부모·삼항 대안·정상 리스트
+    key는 허용, 동적 key는 런타임 검증 대상으로 분류)
   - 필수 요소 manifest: 팩폭·오늘 상태·박스 1~4·패널 단일 마운트·홈 카피/CTA가
-    정확히 1회 존재
-  - 삭제 확정 요소 부활 금지 목록
-  - 결과 화면 순서·간격(16px)·팩폭 크기(26px bold) 계약
+    정확히 1회 존재 (의미 계약 중심 — 줄바꿈·클래스 순서 차이는 실패 아님)
+  - 삭제 확정 요소 부활 금지 (관련 화면으로 한정. 일반 CSS 속성은
+    프로젝트 전체 금지 대상이 아니다)
+  - 결과 화면 순서·간격(16px)·팩폭 크기(26px) 계약
   - 검사기 자체의 위반 케이스 단위 테스트 (사고 형태를 넣으면 잡히는지)
-- `AGENTS.md` — 작업 규칙 + 보고 전 체크리스트 (런타임 증거 요구, 가설/사실
-  분리, manifest 변경 절차, CI check-runs 확인)
+- `tests/harness-runtime.test.tsx` — CI에서 자동 실행 (런타임):
+  실제 ViralPanel/AdvisorPanel/ChallengeCard를 happy-dom에 마운트해 상태
+  전환별 DOM 개수·순서·가시성 계약. 형제 구조는 App.tsx 결과 화면 재현이며
+  App.tsx 전체 검증은 아니다. 중복 key Orphan 누적은 여기서 실제로 잡힌다.
+- `AGENTS.md` — 증거 규칙, 실행 권한 Tier 0/1/2, 위험 기반 검증, 보고 규칙
 - `bun run harness` — 하네스만 빠르게 실행
 
 ## 하네스가 못 잡는 것 (정직하게)
 
-- 실제 브라우저 DOM 누적 그 자체 (정적 패턴만 차단). 런타임 DOM 개수 검사는
-  실기기/브라우저 하네스가 필요하며 NOT_VERIFIED 영역이다.
+- 실제 브라우저/실기기 DOM 누적 그 자체. 런타임 하네스는 happy-dom 기준이며
+  실기기 Safari 재확인은 NOT_VERIFIED 영역이다.
+- 픽셀 간격(bounding box) — 레이아웃 엔진이 없어 CSS 규격 검사 +
+  스크린샷/실기기 확인으로 검증한다.
 - 시각적 품질(가시성, 미감), 목업과의 픽셀 단위 일치.
 - manifest에 없는 새 요소의 누락 — 새 계약은 manifest에 추가해야 잡힌다.

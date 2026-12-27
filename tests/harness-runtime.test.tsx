@@ -11,17 +11,21 @@ import { Window } from "happy-dom";
 
 const win = new Window({ url: "https://check.test/" });
 const g = globalThis as Record<string, unknown>;
+// 전역 객체는 이 파일 범위에서만 빌리고 afterAll에서 원래 값으로 복원한다
+// (다른 테스트 파일 간섭 방지).
+const savedGlobals = new Map<string, unknown>();
 for (const key of [
   "window", "document", "navigator", "location", "history", "localStorage",
   "HTMLElement", "HTMLInputElement", "HTMLCanvasElement", "Element", "Node",
   "Event", "MouseEvent", "CustomEvent", "MutationObserver", "Image",
   "getComputedStyle", "requestAnimationFrame", "cancelAnimationFrame",
 ]) {
-  if ((win as unknown as Record<string, unknown>)[key] !== undefined)
+  if ((win as unknown as Record<string, unknown>)[key] !== undefined) {
+    savedGlobals.set(key, g[key]);
     g[key] = (win as unknown as Record<string, unknown>)[key];
+  }
 }
-g.window = win;
-g.document = win.document;
+savedGlobals.set("IS_REACT_ACT_ENVIRONMENT", g.IS_REACT_ACT_ENVIRONMENT);
 g.IS_REACT_ACT_ENVIRONMENT = true;
 
 mock.module("@hatch/space-sdk/client", () => import("../standalone/shims/client"));
@@ -53,7 +57,9 @@ const analysis = {
   }],
 } as unknown as SharedAdvice["analysis"];
 
-/** App.tsx 결과 화면의 실제 형제 구조를 그대로 재현한다:
+/** 실제 서비스 컴포넌트(ViralPanel/AdvisorPanel/ChallengeCard)를 마운트하되,
+ *  형제 구조는 App.tsx 결과 화면을 재현한 것이다 — App.tsx 전체를 검증하는
+ *  하네스가 아니다. App 쪽 단일 마운트·순서는 harness-contract가 담당한다.
  *  ViralPanel(viral- key) → AdvisorPanel → ChallengeCard(challenge- key, 저장 후 등장).
  *  중복 key 사고는 저장 완료 전환에서 ChallengeCard가 등장할 때 발생했다. */
 function ResultScreen({ saved, guest = false, shared, measurementId = "m-1" }: {
@@ -81,7 +87,13 @@ beforeAll(() => {
   win.document.body.appendChild(container as never);
   root = createRoot(container);
 });
-afterAll(async () => { await act(async () => root.unmount()); });
+afterAll(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  for (const [key, value] of savedGlobals) {
+    if (value === undefined) delete g[key]; else g[key] = value;
+  }
+});
 
 async function render(el: React.ReactElement) {
   await act(async () => { root.render(el); });
