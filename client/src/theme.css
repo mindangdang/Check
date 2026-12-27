@@ -2645,7 +2645,7 @@ body{
   --hr-paper:#f7f7f7;--hr-gray:#eeeeee;--hr-gray-2:#e3e3e3;
   --hr-line:rgba(0,0,0,.08);
   --hr-glass:rgba(255,255,255,.62);--hr-glass-line:rgba(255,255,255,.8);
-  --hr-btn-bg:rgba(255,255,255,.75);
+  --hr-btn-bg:rgba(255,255,255,.75);--hr-slot-line:#b9b9c2;
   color:var(--hr-ink);letter-spacing:-.01em;word-break:keep-all;
 }
 @media (prefers-color-scheme:dark){
@@ -2654,7 +2654,7 @@ body{
     --hr-paper:#121212;--hr-gray:#262626;--hr-gray-2:#333333;
     --hr-line:rgba(255,255,255,.12);
     --hr-glass:rgba(38,38,38,.62);--hr-glass-line:rgba(255,255,255,.14);
-    --hr-btn-bg:rgba(38,38,38,.75);
+    --hr-btn-bg:rgba(38,38,38,.75);--hr-slot-line:#4a4a52;
   }
 }
 /* 홈·결과 화면은 목업 .content 패딩을 그대로 쓴다 (wrap 패딩과 이중 방지) */
@@ -2833,11 +2833,21 @@ body{
   .hr-cta:active,.hr-recheck:active{transform:none}
 }
 
-.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
-.hr-today-summary{margin:6px 0 0;font-size:14px;color:var(--hr-ink-2);line-height:1.55}
-
-/* 팩폭 중심문장: .hr-score .verdict(17px)보다 우선 */
-.hr-score .verdict.hr-verdict-big{font-size:26px;font-weight:800;line-height:1.3;letter-spacing:-.02em}
+/* 히어로 (목업 paegpog-sajin-jari-mogeob A 풀폭 SoT):
+   점수(중앙) → 팩폭 사진 슬롯(풀폭 4:3) → 오늘 상태 요약(중앙), gap 14px */
+.hr-hero{display:grid;gap:14px}
+.hr-hero-score{text-align:center;padding-top:2px}
+.hr-hero-label{margin:0;font-size:13px;font-weight:600;color:var(--hr-ink-2);letter-spacing:.02em}
+.hr-hero-num{margin:0;font-size:76px;font-weight:800;line-height:1.04;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.hr-hero-num small{font-size:26px;font-weight:700;color:var(--hr-ink-2);margin-left:2px;letter-spacing:-.02em}
+.hr-verdict-photo{margin:0;width:100%;aspect-ratio:4/3;border-radius:26px;overflow:hidden;position:relative;background:var(--hr-gray)}
+.hr-verdict-photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.hr-verdict-photo-empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:16px;text-align:center;border:1.5px dashed var(--hr-slot-line);border-radius:26px;background:repeating-linear-gradient(45deg,transparent 0 14px,rgba(128,128,140,.05) 14px 28px)}
+.hr-verdict-photo-empty svg{width:40px;height:40px;color:var(--hr-ink-3)}
+.hr-verdict-photo-empty b{font-size:16px;font-weight:700;letter-spacing:-.02em}
+.hr-verdict-photo-empty small{font-size:12.5px;line-height:1.45;color:var(--hr-ink-2)}
+.hr-today-summary{margin:0;padding:0 6px;text-align:center;font-size:14px;color:var(--hr-ink-2);line-height:1.5}
+.hr-today-summary strong{color:var(--hr-ink);font-weight:700}
 /* 최초 목업 번호 카드 (점수 상세보기/남이 보는 내 얼굴/숨은 느좋력) */
 .hr-result .hr-num-card{margin-top:0}
 /* 박스 2·3 래퍼: 실제 flex 컨테이너. 부모 .hr-result gap(16px)과 내부

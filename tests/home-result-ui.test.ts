@@ -46,14 +46,14 @@ describe("홈 목업 구조", () => {
 });
 
 describe("결과 목업 구조", () => {
-  test("점수 → 팩폭 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 다시 찍어보기 순서", () => {
+  test("점수 → 팩폭 사진 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 다시 찍어보기 순서", () => {
     const result = app.slice(
       app.indexOf("const resultSection"),
       app.indexOf("const profileForm"),
     );
     const order = [
-      "hr-score-card",
-      "hr-verdict-big",
+      "hr-hero",
+      "hr-verdict-photo",
       "점수 상세보기",
       "<ViralPanel",
       "다시 찍어보기",
@@ -174,9 +174,9 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       expect(i).toBeGreaterThan(box1);
       expect(i).toBeLessThan(viralPanel);
     }
-    // 메인 점수 카드: 점수·팩폭·오늘 상태 요약만
+    // 메인 히어로: 점수·팩폭 사진·오늘 상태 요약만
     const main = result.slice(0, box1);
-    expect(main).toContain("hr-verdict-big");
+    expect(main).toContain("hr-verdict-photo");
     expect(main).toContain("hr-today-summary");
     expect(main).not.toContain("explanation");
     // 오늘 상태 요약이 상세 explanation을 재사용하지 않음

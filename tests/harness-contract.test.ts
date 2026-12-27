@@ -199,7 +199,7 @@ export function countOccurrences(source: string, needle: string): number {
 // 각 항목은 Owner 지시로 확정된 화면 계약이다. 근거는 복기 문서 참조.
 const REQUIRED: { file: string; source: string; needle: string; count: number; why: string }[] = [
   // 의미 계약 중심: JSX 줄바꿈·클래스 순서·구현 문자열 차이는 실패로 보지 않는다.
-  { file: "App.tsx", source: app, needle: "hr-verdict-big", count: 1, why: "팩폭 중심문장 — 2회 사라진 전례" },
+  { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "Viral.tsx", source: viral, needle: "내가 보는 나랑 얼마나 다른지", count: 1, why: "박스 2 남이 보는 내 얼굴 — 중복 선언 금지" },
@@ -273,8 +273,8 @@ describe("하네스: 필수 요소 manifest (누락·무단 삭제·중복 선�
       expect(countOccurrences(r.source, r.needle)).toBe(r.count);
     });
   }
-  test("위반 케이스를 실제로 잡는다 (팩폭 삭제/박스 중복)", () => {
-    expect(countOccurrences(app.replace("hr-verdict-big", ""), "hr-verdict-big")).toBe(0);
+  test("위반 케이스를 실제로 잡는다 (사진 슬롯 삭제/박스 중복)", () => {
+    expect(countOccurrences(app.replace("hr-verdict-photo", ""), "className=\"hr-verdict-photo\"")).toBe(0);
     expect(countOccurrences(viral + viral, "내가 보는 나랑 얼마나 다른지")).toBe(2);
   });
 });
@@ -291,9 +291,9 @@ describe("하네스: 삭제 확정 요소 부활 방지", () => {
 });
 
 describe("하네스: 결과 화면 순서·간격 계약", () => {
-  test("점수/팩폭 → 박스1 → ViralPanel(2·3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
+  test("점수/팩폭 사진 → 박스1 → ViralPanel(2·3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
     const order = [
-      "hr-verdict-big",
+      "className=\"hr-verdict-photo\"",
       "어디서 점수가 오르고 내렸는지",
       "<ViralPanel",
       "<AdvisorPanel",
@@ -312,6 +312,7 @@ describe("하네스: 결과 화면 순서·간격 계약", () => {
   test("박스 간격 16px 단일 규격", () => {
     // 클래스 순서·공백 차이는 허용하고 규격 값만 본다.
     expect(css).toMatch(/\.hr-viral-panel\{[^}]*gap:\s*16px/);
-    expect(css).toMatch(/\.hr-verdict-big\{[^}]*font-size:\s*26px/);
+    expect(css).toMatch(/\.hr-verdict-photo\{[^}]*aspect-ratio:\s*4\/3/);
+    expect(css).toMatch(/\.hr-verdict-photo\{[^}]*border-radius:\s*26px/);
   });
 });
