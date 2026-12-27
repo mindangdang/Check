@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
 import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import {
@@ -593,6 +594,7 @@ export function App() {
     ablation: Record<string, number | null> | null;
     advice: AppearanceAdvice | null;
     imageBase64: string | null;
+    signedSnapshot?: string;
     stylingOnly: boolean;
     featureValues: Record<string, number>;
     measurementId: string;
@@ -653,7 +655,14 @@ export function App() {
   const [content, setContent] = useState<{
     measurementId: string; analysis: SharedAdvice["analysis"]; busy: boolean; error: string | null;
   } | null>(null);
-  const adviceRequest = useRef(0);
+  const [vlmFailure, setVlmFailure] = useState<{
+    code: string; category: string; status: number | null; providerStatus: number | null;
+  } | null>(null);
+  const adviceRequest = useRef<AbortController | null>(null);
+  const cancelAdvice = useCallback(() => {
+    adviceRequest.current?.abort();
+    adviceRequest.current = null;
+  }, []);
   const [satisfaction, setSatisfaction] = useState<string | null>(null);
   // 공유 미리보기: 얼굴 사진 포함 여부를 사용자가 고른 뒤에만 공유한다
   const [shareOpen, setShareOpen] = useState(false);
@@ -688,10 +697,10 @@ export function App() {
   });
   const profile = profileQuery.data?.profile ?? null;
   const advicePreferences = JSON.stringify(profile);
-  useEffect(() => {
-    adviceRequest.current++;
+  useLayoutEffect(() => {
+    cancelAdvice();
     setContent(null);
-  }, [advicePreferences, desiredStyle]);
+  }, [advicePreferences, desiredStyle, cancelAdvice]);
   const profileRef = useRef<StylingProfile | null>(null);
   profileRef.current = profile;
   /* 성별 필수 게이트: 남성/여성만, 첫 체크 전 1회 선택.
@@ -903,7 +912,8 @@ export function App() {
       void invalidate();
       if (checks.find(c => c.id === id)?.measurementId === sessionRef.current?.measurementId) {
         inferenceSeqRef.current++;
-        adviceRequest.current++;
+        cancelAdvice();
+        setVlmFailure(null);
         setSession(null);
         setContent(null);
       }
@@ -916,7 +926,8 @@ export function App() {
     onSuccess: () => {
       void invalidate();
       inferenceSeqRef.current++;
-      adviceRequest.current++;
+      cancelAdvice();
+      setVlmFailure(null);
       setContent(null);
       setSession(null);
       setViewingId(null);
@@ -973,7 +984,8 @@ export function App() {
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const scoringReadyAtCapture = inferenceScoringReady();
       const seq = ++inferenceSeqRef.current;
-      adviceRequest.current++;
+      cancelAdvice();
+      setVlmFailure(null);
       setContent(null);
       setInferenceError(null);
       const contextAtCapture = { ...contextRef.current };
@@ -1333,6 +1345,7 @@ export function App() {
             return {
               ...prev,
               result: fromRecord(check),
+              signedSnapshot: canonical.signedSnapshot,
               saved: !preview && !canonical.keptExisting && check.score != null,
               awaitingSaveConfirm: !stylingOnly && !autoSave && check.score != null,
               keptExisting: canonical.keptExisting,
@@ -1393,7 +1406,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, guestSession, saveMutation, toast],
+    [checks, data.data, guestSession, saveMutation, toast, cancelAdvice],
   );
 
   const retryingSaveRef = useRef(false);
@@ -1408,6 +1421,7 @@ export function App() {
           ? {
               ...prev,
               result: fromRecord(canonical.preview ?? canonical.check),
+              signedSnapshot: canonical.signedSnapshot,
               saved: !canonical.keptExisting && canonical.check.score != null,
               keptExisting: canonical.keptExisting,
               saveError: null,
@@ -2310,49 +2324,89 @@ export function App() {
     }
     toggleVisionConsent(next);
     if (!next) {
-      adviceRequest.current++;
+      cancelAdvice();
+      setVlmFailure(null);
       setContent(null);
       if (!guestSession) void api.cancelVisionAnalysis({ withdrawAll: true })
         .then(() => void invalidate())
         .catch(() => toast("서버의 분석 기록 삭제를 다시 시도해주세요."));
     }
   };
+  const resultActive = tab === "home" && resultOpen && !devRoute && viewingId == null &&
+    !cameraOpen && !cameraOpening && !busy;
+  const adviceAutoFor = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const leave = () => {
+      cancelAdvice();
+      setContent(prev => prev?.busy ? null : prev);
+    };
+    const syncConsent = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== "oemo-vision-consent") return;
+      if (event.newValue === "1") return;
+      leave();
+      setVisionConsent(false);
+      setContent(null);
+      setVlmFailure(null);
+    };
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("storage", syncConsent);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("storage", syncConsent);
+      leave();
+    };
+  }, [resultActive, sessionMeasurementId, session?.signedSnapshot, visionConsent, cancelAdvice]);
   const sharedAdvice: SharedAdvice = {
     analysis: content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
     busy: content?.busy ?? false, error: content?.error ?? null, consent: visionConsent,
-    available: !!(!viewingRecord && visionConfigured && session?.imageBase64 && session.result.evaluation?.imageSha256),
+    available: !!(resultActive && visionConfigured && session?.imageBase64 && session.result.evaluation?.imageSha256),
     onConsent: handleAiToggle,
     request: () => {
       if (!session?.imageBase64 || !visionConsent || content?.busy || content?.analysis || !sharedAdvice.available) return;
       const measurementId = session.measurementId;
       const imageBase64 = session.imageBase64;
-      const seq = ++adviceRequest.current;
+      if (adviceRequest.current) return;
+      const controller = new AbortController();
+      adviceRequest.current = controller;
+      const { signal } = controller;
+      setVlmFailure(null);
       setContent({ measurementId, busy: true, error: null, analysis: null });
       trackAnalytics("content_analysis_requested");
-      // staging 임시 DB는 함수 인스턴스마다 달라 저장 기록을 못 찾는
-      // SNAPSHOT_MISMATCH가 간헐적으로 난다 (2026-12-27 실측: 13ms
-      // internal_error). 최대 3회까지 재시도해 기록이 있는 인스턴스를 찾는다.
-      const attempt = (n: number): void => {
+      const attempt = (canRetry: boolean): void => {
+        if (signal.aborted) return;
         void api.analyzeContent({
           consent: true, image: { dataBase64: imageBase64, mimeType: "image/jpeg" },
           measurementId, desiredStyleId: desiredStyle,
-        }).then(({ analysis }) => {
-          if (adviceRequest.current === seq) setContent({ measurementId, busy: false, error: null, analysis });
-        }).catch(() => {
-          if (adviceRequest.current !== seq) return;
-          if (n < 3) setTimeout(() => { if (adviceRequest.current === seq) attempt(n + 1); }, 1500);
-          else setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
+          signedSnapshot: session.signedSnapshot,
+        }, { signal }).then(({ analysis }) => {
+          if (signal.aborted) return;
+          adviceRequest.current = null;
+          setContent({ measurementId, busy: false, error: null, analysis });
+        }).catch((error: unknown) => {
+          if (signal.aborted) return;
+          const failure = error as { code?: string; status?: number; providerStatus?: number } | null;
+          const code = failure?.code ?? (error instanceof TypeError ? "NETWORK_ERROR" : "UNKNOWN_ERROR");
+          // DB_UNAVAILABLE은 액션 실행 전 DB open 실패에만 반환된다.
+          if (canRetry && code === "DB_UNAVAILABLE" && failure?.status === 503) {
+            const timer = window.setTimeout(() => attempt(false), 1000);
+            signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+            return;
+          }
+          adviceRequest.current = null;
+          const category = isAnalysisErrorCode(code) ? classifyAnalysisErrorCode(code).category
+            : code === "NETWORK_ERROR" ? "network" : "action";
+          setVlmFailure({ code, category, status: failure?.status ?? null, providerStatus: failure?.providerStatus ?? null });
+          setContent({ measurementId, busy: false, error: "분석에 실패했어요. 잠시 후 다시 시도해주세요.", analysis: null });
         });
       };
-      attempt(1);
+      attempt(true);
     },
   };
   // AI 맞춤 토글이 켜져 있으면 결과 화면에서 별도 동의·버튼 없이 바로 분석한다.
-  const adviceAutoFor = useRef<string | null>(null);
   useEffect(() => {
     if (!visionConsent || !sharedAdvice.available || sharedAdvice.busy || sharedAdvice.analysis) return;
     const mid = session?.measurementId;
-    if (!mid || adviceAutoFor.current === mid) return;
+    if (!mid || adviceAutoFor.current === mid || adviceRequest.current) return;
     adviceAutoFor.current = mid;
     sharedAdvice.request();
   });
@@ -4603,6 +4657,8 @@ export function App() {
                   cameraState,
                   model: md,
                   imageInput: imageInputInfo,
+                  visionConfigured,
+                  vlmFailure,
                 };
                 const yn = (v: boolean | null | undefined) =>
                   v == null ? "unknown" : v ? "예" : "아니오";
@@ -4723,6 +4779,11 @@ export function App() {
                         ]
                       : [["기록", "아직 사진 입력 기록이 없어요"]],
                   ],
+                  ["VLM", vlmFailure ? [
+                    ["오류 코드", vlmFailure.code],
+                    ["분류", vlmFailure.category],
+                    ["API / 제공자 HTTP 상태", `${vlmFailure.status ?? "-"} / ${vlmFailure.providerStatus ?? "-"}`],
+                  ] : [["오류", visionConfigured ? "기록 없음" : "VISION_UNAVAILABLE"]]],
                 ];
                 return (
                   <>

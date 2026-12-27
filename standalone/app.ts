@@ -16,6 +16,8 @@
 // 닫히고 /readyz가 실패한다 (fail-closed).
 
 import { Actions } from "../server/src/actions";
+import { AnalysisError } from "../server/src/shared/analysisContract";
+import { createContentSnapshots } from "./content-snapshot";
 import { verifyBearerToken } from "./auth";
 import { securityHeaders } from "./headers";
 
@@ -70,6 +72,7 @@ import * as schema from "../server/src/schema";
 
 export interface AppDeps {
   env: Record<string, string | undefined>;
+  requireSignedContent?: boolean;
   /** 검증된 identity의 DB를 연다 (Bun: db.ts, Node: db-node.ts) */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   openDb: (userId: string) => { db: any };
@@ -85,6 +88,7 @@ export interface AppDeps {
 export interface App {
   auth: RuntimeAuth;
   visionConfig: VisionConfig;
+  visionConfigured: boolean;
   /** NEUJOH_ENGINE으로 선택된 채점 엔진 (기본 legacy) */
   neujohEngine: EngineMode;
   usageStore: UsageStore | null;
@@ -136,6 +140,7 @@ const ERROR_STATUS: Record<string, number> = {
   VISION_TIMEOUT: 504,
   SNAPSHOT_MISMATCH: 409,
   SNAPSHOT_CHANGED: 409,
+  SNAPSHOT_EXPIRED: 409,
   VISION_INVALID_OUTPUT: 502,
   PAYLOAD_TOO_LARGE: 413,
 };
@@ -443,6 +448,11 @@ export function createApp(deps: AppDeps): App {
   const auth = resolveRuntimeAuth(env);
   const envIssues = validateRuntimeEnv(env, auth);
   const visionConfig = visionConfigFromEnv(env);
+  const requireSignedContent = deps.requireSignedContent || !!env.VERCEL || !!env.VERCEL_ENV;
+  const contentSnapshots = requireSignedContent
+    ? createContentSnapshots(env.VLM_SNAPSHOT_SECRET) : undefined;
+  const visionConfigured = visionConfig.apiKey !== null && !visionConfig.usageKillSwitch &&
+    (!requireSignedContent || !!contentSnapshots);
   // 채점 엔진 선택: 기본 legacy. learned/prototype이어도 활성 모델이
   // 없으면 scoreLearned가 score null을 반환해 legacy 점수를 그대로 쓴다
   // (가짜 점수 금지). config.js로 클라이언트에도 노출한다.
@@ -708,9 +718,14 @@ export function createApp(deps: AppDeps): App {
       );
     }
 
+    const signedAnalysis = name === "analyzeContent" && requireSignedContent;
+    if (signedAnalysis && !contentSnapshots) {
+      return errorJson(req, requestId, 503, "VISION_UNAVAILABLE", "분석 서명 설정을 확인해주세요.");
+    }
     let db: unknown;
     try {
-      db = deps.openDb(userId).db;
+      // 서명 검증과 모델 실행은 사용자 DB 없이 가능하다. 저장된 분석 캐시에만 지연 접근한다.
+      if (!signedAnalysis) db = deps.openDb(userId).db;
     } catch (e) {
       const code = e instanceof Error ? e.message.split(":")[0]! : "";
       logEvent({
@@ -729,7 +744,8 @@ export function createApp(deps: AppDeps): App {
       // 기존 액션의 fail-closed 계약과 동등하다. staging 모드에서는
       // 단일 staging 사용자의 임시 데이터만 열린다.
       viewer: { isOwner: true, museId: userId },
-      db: () => db as never,
+      db: () => (db ??= deps.openDb(userId).db) as never,
+      contentSnapshots: contentSnapshots ?? undefined,
       invalidateQueries: () => {},
       inference: Object.assign(createInference(visionConfig, userId, usageStore), {
         approvedVNext: inferenceService?.scoringSnapshot().approvedVNext,
@@ -751,6 +767,16 @@ export function createApp(deps: AppDeps): App {
       });
       return json({ result: parsedResult.data }, 200, req, requestId);
     } catch (e) {
+      if (name === "analyzeContent" && e instanceof AnalysisError) {
+        const status = ERROR_STATUS[e.legacyCode] ?? 502;
+        logEvent({ event: "action_error", action: name, requestId, code: e.code, status });
+        return json({
+          error: "AI 맞춤 분석을 완료하지 못했어요.",
+          code: e.code,
+          providerStatus: e.providerStatus,
+          requestId,
+        }, status, req, requestId);
+      }
       const message = e instanceof Error ? e.message : String(e);
       const code = message.includes(":") ? message.split(":")[0]! : "";
       if (KNOWN_CODES.has(code)) {
@@ -871,7 +897,7 @@ export function createApp(deps: AppDeps): App {
           authMode: auth.mode,
           staging: auth.mode === "staging",
           persistentRecords: persistent,
-          visionConfigured: visionConfig.apiKey !== null && !visionConfig.usageKillSwitch,
+          visionConfigured,
           visionEngine: visionConfig.engine,
           neujohEngine,
           usageKillSwitch: visionConfig.usageKillSwitch,
@@ -896,7 +922,7 @@ export function createApp(deps: AppDeps): App {
         staging: auth.mode === "staging",
         persistentRecords: persistent,
         evaluationEnabled: evalEnabled,
-        visionConfigured: visionConfig.apiKey !== null && !visionConfig.usageKillSwitch,
+        visionConfigured,
         visionEngine: visionConfig.engine,
         neujohEngine,
         inferenceEnabled: inferenceService !== null,
@@ -1387,5 +1413,5 @@ export function createApp(deps: AppDeps): App {
     return null;
   }
 
-  return { auth, visionConfig, neujohEngine, usageStore, envIssues, handle };
+  return { auth, visionConfig, visionConfigured, neujohEngine, usageStore, envIssues, handle };
 }

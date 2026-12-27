@@ -10,6 +10,7 @@
 import { z } from "zod";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { BatchItem } from "drizzle-orm/batch";
+import type { ContentSnapshots } from "../content-snapshot";
 
 /** 플랫폼 ctx.db 계약: Drizzle DB + 원자적 batch (standalone/db.ts가 구현). */
 export type SpaceDb<TSchema extends Record<string, unknown>> =
@@ -45,6 +46,7 @@ export interface InferenceOptions<T> {
 
 export interface Ctx {
   viewer: Viewer | null | undefined;
+  contentSnapshots?: ContentSnapshots;
   /**
    * NEUJOH_ENGINE으로 선택된 채점 엔진 (standalone app.ts가 주입).
    * 없으면 legacy로 본다 — learned/prototype 점수는 명시 설정 시에만.
