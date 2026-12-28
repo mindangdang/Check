@@ -725,7 +725,7 @@ export function createApp(deps: AppDeps): App {
     }
     let db: unknown;
     try {
-      // 서명 검증과 모델 실행은 사용자 DB 없이 가능하다. 저장된 분석 캐시에만 지연 접근한다.
+      // 서명 검증 후 저장된 측정은 DB의 현재 revision을 확인한다. 미저장 평가는 메모리만 사용한다.
       if (!signedAnalysis) db = deps.openDb(userId).db;
     } catch (e) {
       const code = e instanceof Error ? e.message.split(":")[0]! : "";
@@ -741,6 +741,7 @@ export function createApp(deps: AppDeps): App {
       return errorJson(req, requestId, 503, "DB_UNAVAILABLE", "기록 저장소에 연결할 수 없어요.");
     }
     const ctx: Ctx = {
+      requestSignal: req.signal,
       // 검증된 identity의 소유 데이터만 여는 구조이므로 isOwner=true가
       // 기존 액션의 fail-closed 계약과 동등하다. staging 모드에서는
       // 단일 staging 사용자의 임시 데이터만 열린다.

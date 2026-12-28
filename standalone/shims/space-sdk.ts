@@ -47,6 +47,7 @@ export interface InferenceOptions<T> {
 }
 
 export interface Ctx {
+  requestSignal?: AbortSignal;
   viewer: Viewer | null | undefined;
   contentSnapshots?: ContentSnapshots;
   /**

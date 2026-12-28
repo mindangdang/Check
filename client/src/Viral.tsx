@@ -7,6 +7,11 @@ import {
   TAG_REGISTRY, pickPhrase, styleById, type ContentAnalysis,
 } from "../../server/src/shared/viral";
 
+const regionLabels = {
+  eye: "눈매", brow: "눈썹", nose: "코", lip: "입술", contour: "얼굴 윤곽",
+  jaw: "턱선", cheek: "볼", hair: "헤어", skin: "피부 표현", underEye: "눈 밑",
+};
+
 function PerspectiveSim({ imgUrl }: { imgUrl: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [distance, setDistance] = useState(1); // 가상 촬영 거리(m) 가정
@@ -102,14 +107,18 @@ export interface SharedAdvice {
   error: string | null;
   consent: boolean;
   available: boolean;
+  historical?: boolean;
   onConsent: (next: boolean) => void;
   request: () => void;
 }
 
 // 제어는 맨 위 AI 맞춤 토글 하나만. 별도 동의 체크박스·버튼 없음.
 export function AdviceRequest({ advice }: { advice: SharedAdvice; label?: string }) {
-  if (!advice.available) return <p className="evidence">사진과 평가 기록이 준비되면 심화 분석을 요청할 수 있어요.</p>;
   if (advice.analysis) return null;
+  if (advice.historical) return <p className="evidence" role="status">
+    {advice.busy ? "저장된 분석을 불러오는 중이에요." : advice.error ?? "이 기록에 저장된 AI 분석이 없어요."}
+  </p>;
+  if (!advice.available) return <p className="evidence">사진과 평가 기록이 준비되면 심화 분석을 요청할 수 있어요.</p>;
   if (advice.busy) return <p className="evidence" role="status">AI가 분석 중이에요…</p>;
   if (advice.error) return <p role="alert">{advice.error}</p>;
   if (!advice.consent) return <p className="evidence">맨 위 AI 맞춤 토글을 켜면 바로 분석해요.</p>;
@@ -130,28 +139,34 @@ export function ViralPanel({ measurementId, imgUrl, guest, forecastHeadline, adv
   // 실제 flex 컨테이너(.hr-viral-panel)를 유지한다. docs/RETROSPECTIVE-2026-12-27.md
   return (
     <section aria-label="바이럴 콘텐츠" className="hr-viral-panel">
-      {imgUrl && (
+      {(imgUrl || advice.historical) && (
         <NumCard num={2} title="남이 보는 내 얼굴" sub="내가 보는 나랑 얼마나 다른지"
           open={open === "perspective"} onToggle={() => toggle("perspective", "camera_analysis_opened")}>
           {forecastHeadline && <p>{forecastHeadline}</p>}
-          <PerspectiveSim imgUrl={imgUrl} />
+          {imgUrl ? <PerspectiveSim imgUrl={imgUrl} /> : <>
+            <p className="evidence">원본 사진은 저장하지 않아 거리와 좌우 반전을 비교할 수 없어요.</p>
+            <AdviceRequest advice={advice} />
+          </>}
           {analysis?.cameraAnalysis.observations.map(text => <p key={text}>{text}</p>)}
           {analysis?.cameraAnalysis.recommendations.map(text => <p key={text}>{text}</p>)}
           {analysis?.cameraAnalysis.limitations.map(text => <p key={text} className="evidence">{text}</p>)}
         </NumCard>
       )}
-      {!guest && imgUrl && (
+      {!guest && (imgUrl || advice.historical) && (
         <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
           open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
           <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
-          {analysis?.styleRecommendations.map(r => (
-            <div key={r.styleId}>
-              <strong>{styleById(r.styleId)?.displayName}</strong>
-              <p>{r.reason}</p>
-              <ul>{r.actions.map(action => <li key={action}>{action}</li>)}</ul>
+          {analysis?.facialInsights?.map((item) => (
+            <div key={item.region}>
+              <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
+              <p>{item.observation} {item.perceivedImpression}</p>
+              <p>{item.recommendationReason}</p>
+              <p>적용 방법 · {item.stylingMethod}</p>
+              <p>{item.expectedVisualEffect}</p>
+              <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]} · {item.limitations}</p>
             </div>
           ))}
-          {analysis && (analysis.potentialUnlocks.length === 0
+          {analysis && !analysis.facialInsights?.length && (analysis.potentialUnlocks.length === 0
             ? <p className="evidence">이 사진에서 확인할 수 있는 매력 포인트가 부족해요.</p>
             : <>
               <p>{pickPhrase("potential", measurementId ?? "").text}</p>

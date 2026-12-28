@@ -337,6 +337,8 @@ export function explainMetric(e: MetricEvaluation): string | null {
 export const SNAPSHOT_VERSION = "evaluation-1.0.0";
 export interface EvaluationSnapshot {
   version: typeof SNAPSHOT_VERSION;
+  scoring?: import("./vlmEngine").RepresentativeScore;
+  analysisKey?: string;
   measurementId: string | null;
   imageSha256: string | null;
   /** VLM용 축소본의 검증 해시. 채점 입력은 imageSha256을 사용한다. */

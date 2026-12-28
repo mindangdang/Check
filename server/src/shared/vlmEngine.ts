@@ -18,6 +18,39 @@
 export const VLM_ALGORITHM_VERSION = "neujoh-vlm-1.0.0";
 export const VLM_PROMPT_VERSION = "vlm-prompt-1.0.0";
 export const VLM_RUBRIC_VERSION = "vlm-rubric-1.0.0";
+// 기존 대표 점수를 0~100 기준으로 사용한다. 가중치는 초기 실험 설정이다.
+export const HYBRID_CONFIG = {
+  version: "hybrid-1.0.0",
+  weights: { rule: 0.3, vlm: 0.7 },
+} as const;
+
+export function representativeScore(ruleScore: number | null, configVersion: string,
+  vlm?: { score: number | null; model: string; status: "complete" | "partial" | "unassessable" }) {
+  const vlmScore = vlm?.status === "complete" ? vlm.score : null;
+  const hybrid = ruleScore != null && vlmScore != null && ruleScore >= 0 && ruleScore <= 100 &&
+    vlmScore >= 0 && vlmScore <= 100;
+  const appliedWeights = hybrid ? HYBRID_CONFIG.weights : { rule: 1, vlm: 0 };
+  return {
+    ruleScore, vlmScore, appliedWeights,
+    finalScore: hybrid ? Math.round(ruleScore * appliedWeights.rule + vlmScore * appliedWeights.vlm) : ruleScore,
+    scoringMode: hybrid ? "hybrid" as const : "rule_only" as const,
+    scoringVersion: HYBRID_CONFIG.version,
+    configVersion: configVersion + ":" + HYBRID_CONFIG.version,
+    vlmModel: vlm?.model ?? null,
+    rubricVersion: vlm ? VLM_RUBRIC_VERSION : null,
+    vlmStatus: vlm?.status ?? "not_requested" as const,
+  };
+}
+
+export type RepresentativeScore = ReturnType<typeof representativeScore>;
+
+// 같은 모델이라도 대표 점수의 척도가 다른 기록은 집계·비교하지 않는다.
+export function scoringIdentity(scoring?: RepresentativeScore): string {
+  if (!scoring) return "legacy";
+  return JSON.stringify([scoring.scoringMode, scoring.scoringVersion, scoring.configVersion,
+    ...(scoring.scoringMode === "hybrid" ? [scoring.vlmModel, scoring.rubricVersion] : [])]);
+}
+
 export const LUNA_MODEL = "gpt-6-luna";
 
 export type VlmCategoryKey = "harmony" | "skin" | "styling" | "vibe";
