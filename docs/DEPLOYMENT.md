@@ -1,7 +1,7 @@
 # Deployment — Railway primary
 
 근거: [REPOSITORY-AUDIT.md](REPOSITORY-AUDIT.md) OD-1 추천(Railway 단일),
-[TARGET-ARCHITECTURE.md](TARGET-ARCHITECTURE.md). Vercel은 Preview
+[PRODUCTION.md](PRODUCTION.md). Vercel은 Preview
 staging 전용이다 ([VERCEL-STAGING.md](VERCEL-STAGING.md), RT-02).
 
 ## 구성
@@ -24,7 +24,7 @@ staging 전용이다 ([VERCEL-STAGING.md](VERCEL-STAGING.md), RT-02).
 | `SUPABASE_URL` / `SUPABASE_ANON_KEY` | 로그인 페이지용 공개 설정 |
 | `DATA_DIR` | `/data` (이미지 기본값, 명시 권장) |
 | `ALLOWED_USER_IDS` | closed beta allowlist (쉼표 구분 user id, 권장) |
-| `VISION_API_KEY` | 선택. 없으면 Vision만 비활성화 |
+| `VISION_API_KEY`, `VLM_SNAPSHOT_SECRET` | AI 분석에 필요한 서버 전용 키. Luna 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조 |
 
 선택: `VISION_DAILY_LIMIT`(기본 30), `VISION_GLOBAL_DAILY_LIMIT`(500),
 `MAX_USER_DBS`(1000), `ENABLE_EVALUATION`(production 기본 차단).
@@ -66,8 +66,8 @@ DATA_DIR=/data bash standalone/scripts/restore-data.sh ./backups/20261225
 
 ## 운영 한계 (알려진 것)
 
-- rate limit·Vision 캡 카운터는 인메모리다. 단일 프로세스에서는
-  전역이지만 재시작 시 초기화된다. 비용 상한의 최종 방어선은 제공자
+- 분당 요청 수와 동시 실행 수는 프로세스별이다. 일일 사용량은
+  `usage.db`에 저장한다. 월간 추정 비용은 재시작 시 초기화된다. 비용 상한의 최종 방어선은 제공자
   측 사용량 알림/한도 설정이다.
 - migration은 forward-only다. 롤백은 이전 이미지 + 백업 복원으로 한다.
 - 로그는 구조화 JSON이며 토큰·본문·사용자 id 원문을 남기지 않는다.

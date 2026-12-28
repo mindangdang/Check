@@ -8,7 +8,7 @@
 //   저장·표시한다. 촬영 조건 차이(조명/각도/거리/화질/표정/헤어/메이크업)를
 //   실제 변화와 분리해 보고하게 강제한다.
 // - 동의는 목적별 분리: 저장(photoStorage) / VLM 전송(vlmComparison) /
-//   학습(trainingUse) / 채점 전송(scoringTransmission, encoderContract).
+//   기존 사진의 학습 동의 메타데이터(trainingUse).
 
 export const LONGTERM_QUESTIONS = [
   {
@@ -281,3 +281,10 @@ export function longTermCacheKeyMaterial(args: {
     modelVersion: args.modelVersion,
   };
 }
+
+/** 목적별 동의 버전. 문구가 바뀌면 버전을 올리고 재동의를 받는다. */
+export const CONSENT_VERSIONS = {
+  photoStorage: "longterm-photo-storage-v1",
+  vlmComparison: "longterm-vlm-comparison-v1",
+  trainingUse: "training-use-v1",
+} as const;

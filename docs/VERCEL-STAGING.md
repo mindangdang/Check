@@ -54,7 +54,7 @@ STAGING_ACCESS_TOKEN=<16자 이상 임의의 긴 비밀>
 VISION_API_KEY=            # 없으면 Vision만 비활성, 로컬 분석 정상
 VLM_SNAPSHOT_SECRET=       # AI 맞춤 분석에 필수인 서버 전용 64자리 hex
 VISION_API_BASE_URL=https://api.openai.com/v1
-VISION_MODEL=gpt-4o-mini
+VISION_MODEL=gpt-6-luna
 STAGING_USER_ID=staging-user
 ```
 
@@ -120,11 +120,8 @@ Supabase Auth의 redirect URL에 `https://<도메인>/login`을 등록해야
   인스턴스에 남아 있는 기록과 미리보기에 한정된다. 인스턴스 간 충돌 검출이나
   정확히 한 번의 저장·과금은 보장되지 않는다.
 
-영속화가 필요해지면 다음 중 하나로 전환한다. 호출부 인터페이스
-(`openDb(userId)`)는 유지된다.
-
-1. Supabase Auth + 외부 DB(Postgres 등)로 `db-node.ts` 교체.
-2. 영속 볼륨이 있는 호스트(Railway 등, `docs/MIGRATION.md`)로 이전.
+공유 저장소 전환은 [PRODUCTION.md](PRODUCTION.md)의 PostgreSQL 절차를 따른다.
+Drizzle SQLite 액션과 데이터 이전을 함께 전환해야 한다.
 
 ## 검증 상태
 

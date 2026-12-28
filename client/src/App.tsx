@@ -3,12 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
 import { verdictPhotoFor } from "./assets/verdictLowPhotos";
-import {
-  analyzeInference,
-  canvasToJpegBase64,
-  inferenceEnabled,
-  inferenceScoringReady,
-} from "./inferenceClient";
+import { canvasToJpegBase64 } from "./image";
 import { LongTermSection } from "./LongTerm";
 import { ChallengeCard, ViralPanel, WrappedCard, type SharedAdvice } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -113,7 +108,6 @@ import {
   type ShareCardFormat,
 } from "./shareCard";
 import { trackAnalytics } from "./analytics";
-import { TrainingStudio } from "./TrainingStudio";
 import {
   ModelLoadError,
   detectLandmarks,
@@ -580,6 +574,7 @@ export function App() {
     enabled: !guestSession,
   });
   const withdrawalEpoch = useRef(0);
+  const [comparisonEpoch, setComparisonEpoch] = useState(0);
   const [extraChecks, setExtraChecks] = useState<CheckRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -685,26 +680,7 @@ export function App() {
   const aiOn = visionConfigured && visionConsent && aiEnabled;
   const [confirmWithdrawal, setConfirmWithdrawal] = useState(false);
   const [withdrawing, setWithdrawing] = useState(false);
-  // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
-  const [scoringConsent, setScoringConsent] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem("oemo-scoring-consent") === "1";
-    } catch {
-      return false;
-    }
-  });
-  const scoringConsentRef = useRef(scoringConsent);
-  scoringConsentRef.current = scoringConsent;
-  const toggleScoringConsent = useCallback((next: boolean) => {
-    setScoringConsent(next);
-    try {
-      window.localStorage.setItem("oemo-scoring-consent", next ? "1" : "0");
-    } catch {
-      /* 세션 내 설정으로만 유지 */
-    }
-  }, []);
-  const [inferenceError, setInferenceError] = useState<string | null>(null);
-  const inferenceSeqRef = useRef(0);
+  const captureSeqRef = useRef(0);
   const toggleAi = useCallback((next: boolean) => {
     setAiEnabled(next);
     if (next) setVisionConsent(true);
@@ -983,7 +959,7 @@ export function App() {
     onSuccess: (_, id) => {
       void invalidate();
       if (checks.find(c => c.id === id)?.measurementId === sessionRef.current?.measurementId) {
-        inferenceSeqRef.current++;
+        captureSeqRef.current++;
         cancelAdvice();
         setVlmFailure(null);
         setSession(null);
@@ -997,7 +973,7 @@ export function App() {
     mutationFn: () => api.resetChecks({}),
     onSuccess: () => {
       void invalidate();
-      inferenceSeqRef.current++;
+      captureSeqRef.current++;
       cancelAdvice();
       setVlmFailure(null);
       setContent(null);
@@ -1054,12 +1030,10 @@ export function App() {
         typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const scoringReadyAtCapture = inferenceScoringReady();
-      const seq = ++inferenceSeqRef.current;
+      const seq = ++captureSeqRef.current;
       cancelAdvice();
       setVlmFailure(null);
       setContent(null);
-      setInferenceError(null);
       const contextAtCapture = { ...contextRef.current };
       const imgUrl = canvas.toDataURL("image/jpeg", 0.85);
       setScanning(true);
@@ -1283,7 +1257,7 @@ export function App() {
         const imageSha256 = image && crypto.subtle ? await hashImage(image.dataBase64) : undefined;
         const visionImageSha256 = visionImage && visionImage !== image && crypto.subtle
           ? await hashImage(visionImage.dataBase64) : undefined;
-        if (seq !== inferenceSeqRef.current) return;
+        if (seq !== captureSeqRef.current) return;
         const featureValues = Object.fromEntries(
           Object.entries(extraction.measured)
             .filter(([, m]) => m.valid && isNum(m.value))
@@ -1321,42 +1295,6 @@ export function App() {
               : null,
         });
         if (guestSession || result.status === "retake") setScanning(false);
-        let canonicalScore: number | null = null;
-        const inferenceEligible =
-          inferenceEnabled() &&
-          scoringConsentRef.current &&
-          !guestSession &&
-          result.status !== "retake" &&
-          extraction.box;
-        const headBox = extraction.box;
-        if (inferenceEligible && headBox) {
-          const localFeatures: Record<string, number | null> = {};
-          for (const key of [
-            "cheekWidthRatio",
-            "lowerFaceWidth",
-            "jawSharpness",
-            "eyeOpenness",
-            "rednessAreaRatio",
-            "blemishAreaRatio",
-            "skinTexture",
-            "glossDeviation",
-          ]) {
-            const m = extraction.measured[key];
-            localFeatures[key] =
-              m && m.valid && isNum(m.value) ? m.value : null;
-          }
-          try {
-            const r = await analyzeInference({ measurementId, canvas, image, box: headBox, gender: genderRef.current, localFeatures });
-            if (seq !== inferenceSeqRef.current) return;
-            if (r.status === "ok" && r.imageSha256 && r.imageSha256 !== imageSha256) {
-              throw new Error("사진과 분석 결과가 일치하지 않아요.");
-            }
-            canonicalScore = scoringReadyAtCapture && r.status === "ok" ? r.score : null;
-          } catch (e) {
-            if (seq !== inferenceSeqRef.current) return;
-            setInferenceError(e instanceof Error ? e.message : "서버 모델 분석에 실패했어요.");
-          }
-        }
         if (result.score == null) return;
         if (guestSession) {
           try {
@@ -1398,12 +1336,9 @@ export function App() {
           visual: extraction.visual,
           quality: extraction.quality,
           captureConditions: extraction.conditions,
-          clientScore: canonicalScore ?? result.score,
+          clientScore: result.score,
           imageSha256,
           visionImageSha256,
-          // 서버가 canonical 행을 조회해 대표 점수를 확정한다.
-          // pendingSave에 포함되므로 명시 저장/재시도에서도 유지된다.
-          applyCanonicalScore: canonicalScore != null,
           expectedRevision: checks.find((c) => c.dateKey === todayKey)?.revision,
           expectedBaselineRevision: data.data?.baselineRevision,
         };
@@ -1418,13 +1353,13 @@ export function App() {
           const epoch = withdrawalEpoch.current;
           const canonical = preview ? await api.evaluateCheck({ ...pendingSave, preview: true })
             : await saveMutation.mutateAsync(pendingSave);
-          if (seq !== inferenceSeqRef.current) return;
+          if (seq !== captureSeqRef.current) return;
           const check = canonical.preview ?? canonical.check;
           if (epoch !== withdrawalEpoch.current) return;
           if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
-            // 서버 확정 기록(canonical 적용 시 학습형 대표 점수)을 그대로 적용한다.
+            // 서버 확정 기록을 그대로 적용한다.
             return {
               ...prev,
               result: fromRecord(check),
@@ -1450,7 +1385,7 @@ export function App() {
             );
           }
         } catch (e) {
-          if (seq !== inferenceSeqRef.current) return;
+          if (seq !== captureSeqRef.current) return;
           const saveError = describeSaveFailure(
             e instanceof Error ? e.message : "",
           );
@@ -2422,6 +2357,7 @@ export function App() {
   };
   const clearAiResults = useCallback(() => {
     withdrawalEpoch.current++;
+    setComparisonEpoch(withdrawalEpoch.current);
     cancelAdvice();
     refreshedSnapshot.current = null;
     setVlmFailure(null);
@@ -2506,15 +2442,14 @@ export function App() {
     cancelAdvice();
     setContent(prev => prev?.error || prev?.analysis ? prev : null);
   }, [advicePreferences, cancelAdvice]);
-  useLayoutEffect(() => {
-    refreshedSnapshot.current = null;
-  }, [sessionMeasurementId, session?.signedSnapshot, imageHash]);
   // 같은 측정의 확정 결과를 프로필 변경이나 화면 재진입으로 다시 분석하지 않는다.
   useLayoutEffect(() => {
+    refreshedSnapshot.current = null;
     cancelAdvice();
     setContent(prev => {
       if (prev?.measurementId !== sessionMeasurementId || !prev?.analysis) return null;
-      if (session?.result.evaluation?.analysisKey) return prev;
+      if (session?.result.evaluation?.analysisKey === prev.diagnostics?.evaluation?.analysisKey &&
+          session?.result.evaluation?.analysisKey) return prev;
       // 미저장 분석의 승계가 불가능하면 새 점수와 기존 분석을 섞지 않는다.
       return { ...prev, analysis: null, diagnostics: undefined, error: "저장된 평가와 AI 분석을 연결할 수 없어요." };
     });
@@ -2709,48 +2644,12 @@ export function App() {
       <span className="hr-ai-switch" aria-hidden="true" />
     </button>
   );
-  const scoringToggle = inferenceEnabled() ? (
-    <div className="ai-toggle-row">
-      <div className="ai-toggle-text">
-        <b>학습형 채점 전송 동의</b>
-        <span>
-          {scoringConsent
-            ? inferenceScoringReady()
-              ? "켜짐 · 사진을 서버 모델로 보내 학습형 점수를 대표 점수로 받아요"
-              : "켜짐 · 사진을 서버로 보내 실험 평가를 확인해요. 승인된 모델은 대표 점수에 반영돼요."
-            : "꺼짐 · 사진이 채점 서버로 전송되지 않아요"}
-        </span>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={scoringConsent}
-        aria-label="학습형 채점 전송 동의"
-        className={"switch" + (scoringConsent ? " on" : "")}
-        onClick={() => {
-          if (!scoringConsent && guestSession) {
-            toast("학습형 점수는 로그인 후 이용할 수 있어요.");
-            return;
-          }
-          toggleScoringConsent(!scoringConsent);
-          toast(
-            !scoringConsent
-              ? "학습형 점수 전송을 켰어요. 다음 촬영부터 적용돼요"
-              : "학습형 점수 전송을 껐어요",
-          );
-        }}
-      >
-        <span className="switch-knob" aria-hidden="true" />
-      </button>
-    </div>
-  ) : null;
   const aiDetails = (
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
         AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력, TOP 3를 분석하는 데 동의한 것으로 봐요.
         끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요. 동의 철회는 MY의 내 데이터에서 할 수 있어요.
-        서버 채점은 별도로 선택할 수 있어요.
       </p>
     </details>
   );
@@ -3188,10 +3087,6 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
-            {display.evaluation?.shadow && inferenceScoringReady() && <>
-              <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
-              <EvaluationDetails value={display.evaluation.shadow} />
-            </>}
           </details>
 
           {/* key 접두사 필수: 같은 Fragment 형제인 ChallengeCard와 key가
@@ -3216,7 +3111,6 @@ export function App() {
               onRecapture={viewingRecord ? undefined : () => requireGender(() => recaptureAfterFix())}
             />
           )}
-          {!viewingRecord && inferenceError && <p role="alert">{inferenceError}</p>}
           {viewingRecord && (
             <p className="evidence" style={{ marginTop: 12 }}>
               저장된 기록에서 새 심화 분석을 요청하려면 사진을 다시 찍어주세요.
@@ -4076,7 +3970,7 @@ export function App() {
         <p>예전의 나와 지금의 나, 뭐가 달라졌을까?</p>
       </header>
 
-      <LongTermSection toast={toast} guest={guestSession} />
+      <LongTermSection toast={toast} guest={guestSession} withdrawalEpoch={comparisonEpoch} />
       {!guestSession && !withdrawing && <WrappedCard key={data.data?.baselineRevision} />}
 
       {viewingRecord && resultSection}
@@ -4502,12 +4396,11 @@ export function App() {
             </span>
           </>
         )}
-        {scoringToggle ?? (
           <div className="mock-set-row">
             <span className="mock-set-txt">
               <span className="mock-set-t1">학습형 채점 전송 동의</span>
               <span className="mock-set-t2">
-                지금은 준비 중이에요. 기기에서만 분석해요.
+                학습형 채점은 종료됐어요. AI 맞춤에서 분석할 수 있어요.
               </span>
             </span>
             <button
@@ -4521,7 +4414,6 @@ export function App() {
               <span className="switch-knob" aria-hidden="true" />
             </button>
           </div>
-        )}
         {aiDetails}
       </section>
 
@@ -5189,7 +5081,6 @@ export function App() {
               })()}
             </section>
             <Evaluation checks={checks} toast={toast} />
-            <TrainingStudio toast={toast} />
           </div>
           </div>
         ) : devRoute ? (

@@ -1,8 +1,8 @@
 # Repository Audit — mindangdang/Check
 
+현재 구조는 [PRODUCTION.md](PRODUCTION.md) 참조. 아래는 과거 감사 기록이다.
+
 Audit & Planning Phase 산출물. 제품 코드 수정 없이 수행했다. 관련 문서:
-[TARGET-ARCHITECTURE.md](TARGET-ARCHITECTURE.md) ·
-[DEVELOPMENT-ROADMAP.md](DEVELOPMENT-ROADMAP.md) ·
 [RELEASE-GATES.md](RELEASE-GATES.md) · 기존 [MIGRATION.md](MIGRATION.md)
 
 ## 1. Baseline (고정)
@@ -282,7 +282,7 @@ contract 0 · browser E2E 0 · real-device 0 · empirical 0.
 
 | ID | 결정 | 대안 | 추천 |
 |---|---|---|---|
-| OD-1 | Primary 배포 | Railway 단일 / Vercel+외부DB / 분리 | Railway 단일(TARGET-ARCHITECTURE) |
+| OD-1 | Primary 배포 | Railway 단일 / Vercel+외부DB / 분리 | Railway 단일 |
 | OD-2 | staging 공개 유지 여부 | protection 재활성 / 게이트 비밀 / 종료 | 즉시 protection 재활성 |
 | OD-3 | 모델 불가 환경 | 서버 분석 / 미지원 선언 | 실기기 실측 후 결정 |
 | OD-4 | 가입 정책 | 공개 매직링크 / allowlist / 초대제 | closed beta까지 allowlist |

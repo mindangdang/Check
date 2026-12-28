@@ -2,8 +2,7 @@
 
 외모체크를 Muse 플랫폼 없이 일반 HTTPS 웹 환경에서 실행·배포하기 위한
 구성과 절차. 기존 기능·알고리즘(neujoh-4.0.0)·데이터 정책은 보존하고,
-플랫폼 종속 부분만 `standalone/` 런타임으로 대체했다. 기존
-`client/`·`server/` 소스는 수정하지 않는다 (빌드 시 SDK import만 alias).
+플랫폼 종속 부분만 `standalone/` 런타임으로 대체했다. 빌드 시 SDK import를 alias한다.
 
 ## 1. 소스코드 확보
 
@@ -11,9 +10,7 @@
   가능한 tar.gz를 만든다 (frontend/backend/shared scoring/feature
   extraction/model loader/vision advisor/schema/migrations/tests/
   evaluation/docs 포함, DB·secret·node_modules·플랫폼 내부 상태 제외).
-- 내보낸 패키지의 루트 `package.json`은 독립용 manifest
-  (`standalone/package.json`)로 교체된다. Muse용 루트 manifest의
-  `file:` 의존성은 포함되지 않는다.
+- 루트 package.json과 bun.lock을 그대로 사용한다.
 - API key·플랫폼 secret은 소스에 없다. 전부 환경 변수다
   (`standalone/.env.example`).
 
@@ -24,11 +21,11 @@
 | 플랫폼 RPC | `client/src/api.ts`, `server/src/actions.ts`의 `defineAction` | 타입 안전 액션 호출 | `standalone/server.ts`의 `POST /api/actions/:name` + 요청/응답 zod 검증. 클라이언트는 `standalone/shims/client.tsx`의 fetch 프록시 | 중 | 액션 스키마·핸들러 무변경 |
 | 인증/owner 계약 | `actions.ts`의 `ctx.viewer.isOwner` fail-closed | 소유자만 접근 | Supabase Auth JWT를 서버에서 JWKS 검증(`standalone/auth.ts`), 검증된 `sub`만 identity로 사용. 사용자별 DB 파일이라 `isOwner=true`가 동등 계약 | 중 | 클라이언트 userId 불신뢰 유지 |
 | DB 연결 | `ctx.db`, `ctx.invalidateQueries` | Drizzle SQLite + 쿼리 무효화 | 사용자별 SQLite 파일 + drizzle-orm/bun-sqlite(`standalone/db.ts`). 동기 드라이버의 raw SQL 즉시 실행을 deferred thenable로 감싸고 `db.batch`를 transaction으로 구현해 revision guard 원자성 보존 | 중 | schema·migration·JSON 의미 무변경 |
-| Vision 호출 | `ctx.inference.complete` (analyzeStyleVision) | 플랫폼 멀티모달 모델 | OpenAI 호환 Chat Completions(`standalone/vision.ts`). 스키마를 JSON Schema로 변환해 지시하고 응답을 zod로 검증, timeout·bounded retry(3회)·사용자별 rate limit(분당 6회) | 중 | 동의·멱등(measurementId)·비동기 UX 무변경. 키 없으면 Vision만 비활성, 로컬 분석 정상 |
+| Vision 호출 | `ctx.inference.complete` (analyzeContent) | 플랫폼 멀티모달 모델 | OpenAI 호환 Chat Completions(`standalone/vision.ts`). 스키마를 JSON Schema로 변환해 지시하고 응답을 zod로 검증, timeout·요청당 단일 호출·사용자별 rate limit(분당 6회) | 중 | 동의·멱등(measurementId)·비동기 UX 무변경. 키 없으면 Vision만 비활성, 로컬 분석 정상 |
 | 정적 리소스 | `client/src/face/faceMesh.ts` 번들 자산 | MediaPipe WASM/graph/data same-origin | Bun.build가 동일 자산을 해시 파일로 출력, 서버가 `application/wasm` 등 MIME + immutable 캐시로 제공. CSP는 CDN fallback을 허용하지 않음(번들 자산만) | 하 | 모델 버전 0.4.1633559619 고정 유지 |
 | 기기 권한 | 카메라 상태 머신(`client/src/camera.ts`) | getUserMedia + fallback | 표준 Web API 그대로. 서버가 `Permissions-Policy: camera=(self)` 전송, HTTPS는 배포 플랫폼 TLS. 카카오톡 WebView 제약은 사진 경로로 유지 | 하 | 호스트 iframe 정책 차단이 사라짐 |
 | 플랫폼 UI | `SafeAreaTopScrim`, `spaceQueryClient`, fields macro | 호스트 chrome/공유 QueryClient/input 속성 | `standalone/shims/*`: CSS safe-area, 일반 QueryClient, 사용 필드만 명시한 macro shim | 하 | 화면·동작 무변경 |
-| 배포 설정 | `space.json`, `client/build.mjs` | 플랫폼 빌드 | `standalone/build.ts`(Bun.build + tailwind), `standalone/Dockerfile`, `railway.toml` | 하 | — |
+| 배포 설정 | Muse 빌드 | 플랫폼 빌드 | `standalone/build.ts`(Bun.build + tailwind), `standalone/Dockerfile`, `railway.toml` | 하 | — |
 | 환경 변수 | 없음(플랫폼 주입) | — | `.env.example`에 전수 문서화 | 하 | secret은 서버에만 |
 
 플랫폼 독립 모듈(스코어링 엔진, feature extraction, 카메라 상태 머신,
@@ -109,11 +106,8 @@ production에서는 기동 거부(fail-closed).
 
 ## 8. Vision API
 
-OpenAI 호환 API (기본 `gpt-4o-mini`, `VISION_MODEL`로 교체 가능).
-키 서버 보관, 촬영 전 동의(기존 스키마 강제), ROI만 전송, 서버 저장
-없음, rate limit, timeout, bounded retry, measurementId 멱등(기존
-액션), 비동기 UX(기존) 유지. 제공자 측 이미지 보존 정책은 계약 시
-확인해야 한다. Vision 실패 시 로컬 결과 유지.
+
+Luna 모델과 서명 키 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조.
 
 ## 9. 배포 절차 (사용자 계정 필요)
 

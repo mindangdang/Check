@@ -1,5 +1,7 @@
 # Hybrid Face Scoring Engine (neujoh-3.0.0)
 
+이 문서는 과거 채점 계약의 기록이다. 현재 경로는 [PRODUCTION.md](PRODUCTION.md) 참조.
+
 상태 구분: **IMPLEMENTED** / **AUTOMATED_TEST_PASS** (49/49) /
 **EMPIRICALLY_VALIDATED 아님** — 실제 이미지 반복 측정, calibration,
 점수 분포는 미검증이다. 느좋력은 주관적 시각 인상·컨디션에 관한

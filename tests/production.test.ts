@@ -16,15 +16,7 @@ import {
   resolveShareCardSpec,
   sanitizeAnalyticsEvent,
   scoreBandFor,
-  validateEncoderManifest,
-  validateModelArtifactForActivation,
-  type EncoderManifest,
 } from "../server/src/shared/production";
-import {
-  computeNormalization,
-  sealArtifact,
-  type ModelArtifact,
-} from "../server/src/shared/learnedEngine";
 import {
   hashUsageSubject,
   openUsageStore,
@@ -226,120 +218,6 @@ describe("share card spec", () => {
     ]);
     expect(wrapShareText("", 100, measure)).toEqual([]);
     expect(wrapShareText("짧다", 100, measure)).toEqual(["짧다"]);
-  });
-});
-
-function validEncoderManifest(): EncoderManifest {
-  return {
-    encoderId: "clip-vit-b-32",
-    revision: "rev-1",
-    checksumSha256: "a".repeat(64),
-    embeddingDim: 512,
-    inputSize: 224,
-    dtype: "float32",
-    preprocessingVersion: "learned-preprocess-1.0.0",
-    featureSchemaVersion: "learned-features-1.0.0",
-    runtime: "onnx",
-    sourceUrl: "https://example.com/encoder.onnx",
-    license: "MIT",
-  };
-}
-
-function validArtifact(
-  overrides: Partial<ModelArtifact["manifest"]> = {},
-): ModelArtifact {
-  return sealArtifact({
-    manifest: {
-      modelVersion: "neujoh-learned-1.0.0-test",
-      encoderId: "clip-vit-b-32",
-      encoderRevision: "rev-1",
-      encoderChecksum: "a".repeat(64),
-      featureSchemaVersion: "learned-features-1.0.0",
-      preprocessingVersion: "learned-preprocess-1.0.0",
-      headArchitecture: "linear",
-      embeddingOnly: true,
-      datasetVersion: "synthetic-test",
-      calibrationVersion: "calibration-default-1.0.0",
-      trainConfig: null,
-      evaluation: { pairwiseAccuracy: 0.8 },
-      createdAt: new Date().toISOString(),
-      status: "READY_FOR_ACTIVATION",
-      ...overrides,
-    },
-    head: { kind: "linear", weights: [0.1, -0.2, 0.3], bias: 0 },
-    calibration: { kind: "sigmoid", center: 0, temperature: 1, version: "t" },
-    normalization: computeNormalization([]),
-  });
-}
-
-describe("encoder manifest / artifact 검증", () => {
-  test("정상 manifest 통과, 불일치·형식 오류 차단", () => {
-    expect(
-      validateEncoderManifest(validEncoderManifest(), {
-        encoderId: "clip-vit-b-32",
-        embeddingDim: 512,
-      }).ok,
-    ).toBe(true);
-    expect(
-      validateEncoderManifest(
-        { ...validEncoderManifest(), checksumSha256: "xyz" },
-        {},
-      ).ok,
-    ).toBe(false);
-    expect(
-      validateEncoderManifest(
-        { ...validEncoderManifest(), embeddingDim: 256 },
-        { embeddingDim: 512 },
-      ).ok,
-    ).toBe(false);
-    expect(
-      validateEncoderManifest(
-        { ...validEncoderManifest(), sourceUrl: "http://example.com/x" },
-        {},
-      ).ok,
-    ).toBe(false);
-    expect(validateEncoderManifest(null).ok).toBe(false);
-  });
-
-  test("정상 artifact 활성화 가능, 상태 게이트·손상·불일치 차단", () => {
-    const ok = validateModelArtifactForActivation(validArtifact(), {
-      encoderManifest: validEncoderManifest(),
-    });
-    expect(ok.issues).toEqual([]);
-    expect(ok.ok).toBe(true);
-
-    // 학습 데이터 부족 상태는 기본 기준(QUALITY_VALIDATED) 미만
-    const notReady = validateModelArtifactForActivation(
-      validArtifact({ status: "TRAINING_DATA_REQUIRED" }),
-    );
-    expect(notReady.ok).toBe(false);
-    expect(notReady.issues.join(" ")).toContain("status");
-
-    // encoder 불일치
-    expect(
-      validateModelArtifactForActivation(
-        validArtifact({ encoderId: "other-encoder" }),
-      ).ok,
-    ).toBe(false);
-
-    // checksum 손상 (seal 후 변조)
-    const tampered: ModelArtifact = {
-      ...validArtifact(),
-      calibration: { kind: "sigmoid", center: 9, temperature: 1, version: "t" },
-    };
-    const tamperedResult = validateModelArtifactForActivation(tampered);
-    expect(tamperedResult.ok).toBe(false);
-    expect(tamperedResult.issues.join(" ")).toContain("checksum");
-
-    // encoder manifest revision 불일치
-    expect(
-      validateModelArtifactForActivation(validArtifact(), {
-        encoderManifest: { ...validEncoderManifest(), revision: "rev-2" },
-      }).ok,
-    ).toBe(false);
-
-    expect(validateModelArtifactForActivation(null).ok).toBe(false);
-    expect(validateModelArtifactForActivation({}).ok).toBe(false);
   });
 });
 

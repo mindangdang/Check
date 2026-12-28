@@ -1,6 +1,5 @@
 // 남은 연결 작업 회귀 테스트:
 // 1. usage store ↔ Vision 경로 (재시작 후 일일 상한, kill switch)
-// 3. NEUJOH_ENGINE config.js 노출 + scoreLearned legacy fallback
 // 4. /api/analytics sink (sanitize된 이벤트만 구조화 로그, PII 금지)
 // 공유 카드 포맷 UI는 브라우저 canvas라 여기서 검증하지 않는다
 // (spec/헬퍼는 production.test.ts, 실기기 동작은 NOT_VERIFIED).
@@ -46,16 +45,6 @@ function stagingApp(
   });
 }
 
-function actionReq(name: string, args: unknown): Request {
-  return new Request(`https://staging.example/api/actions/${name}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-staging-token": TOKEN,
-    },
-    body: JSON.stringify({ args }),
-  });
-}
 
 const usageConfig: UsageConfig = {
   subjectDailyLimit: 1,
@@ -156,42 +145,6 @@ describe("usage ↔ Vision 연결", () => {
     );
     expect(overridden.subjectDailyLimit).toBe(3);
     expect(overridden.globalDailyLimit).toBe(70);
-  });
-});
-
-describe("NEUJOH_ENGINE 연결", () => {
-  test("config.js 기본 legacy, learned/prototype 노출, 무효값은 legacy", async () => {
-    for (const [env, expected] of [
-      [{}, '"neujohEngine":"legacy"'],
-      [{ NEUJOH_ENGINE: "learned" }, '"neujohEngine":"learned"'],
-      [{ NEUJOH_ENGINE: "prototype" }, '"neujohEngine":"prototype"'],
-      [{ NEUJOH_ENGINE: "bogus" }, '"neujohEngine":"legacy"'],
-    ] as const) {
-      const app = stagingApp(env);
-      const res = await app.handle(
-        new Request("https://staging.example/config.js"),
-      );
-      expect(await res!.text()).toContain(expected);
-    }
-  });
-
-  test("scoreLearned: legacy 기본·활성 모델 없으면 fallback, 가짜 점수 없음", async () => {
-    const args = {
-      embedding: new Array(512).fill(0.01),
-      gender: "male",
-      localFeatures: null,
-    };
-    for (const env of [{}, { NEUJOH_ENGINE: "learned" }, { NEUJOH_ENGINE: "prototype" }] as Record<string, string>[]) {
-      const app = stagingApp(env);
-      const res = await app.handle(actionReq("scoreLearned", args));
-      expect(res?.status).toBe(200);
-      const body = (await res!.json()) as {
-        result: { score: number | null; fallback: boolean; engine: string };
-      };
-      expect(body.result.score).toBeNull();
-      expect(body.result.fallback).toBe(true);
-      expect(body.result.engine).toBe(env.NEUJOH_ENGINE ?? "legacy");
-    }
   });
 });
 

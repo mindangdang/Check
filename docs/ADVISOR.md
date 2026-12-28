@@ -5,19 +5,15 @@
 Engine·Dual Baseline·서버 canonical 재계산·백엔드 무결성은 그대로다.
 어드바이저는 점수를 바꾸지 않는다.
 
-## 아키텍처 (Hybrid)
+## 아키텍처
 
-1. **로컬 어드바이저** (`server/src/shared/advisor.ts`, 클라이언트 실행):
+**로컬 어드바이저** (`server/src/shared/advisor.ts`, 클라이언트 실행):
    정량 feature의 개인 기준선 대비 z-score·reliability와 기기 내 색상
    샘플(입술·피부·상의 HSL, 옆머리 비율)만으로 부위별 관찰과 수정안을
    만든다. 사진은 서버로 나가지 않는다. 기본값이며 동의 없이 동작한다.
-2. **Vision 어드바이저** (서버 액션 `analyzeStyleVision`): 사용자가
-   명시적으로 동의한 경우에만 Style ROI(머리·목선·어깨·상의 포함 크롭,
-   최대 768px JPEG)를 플랫폼 멀티모달 모델(`ctx.inference`)에 전송한다.
-   사진은 저장하지 않는다. 출력은 `AppearanceAdvice` zod 스키마로
-   검증되고, 클라이언트에서도 `validateAppearanceAdvice`로 재검증한다.
-   API key는 클라이언트에 노출되지 않는다 (플랫폼 추론 채널).
-   동의하지 않으면 로컬 조언만으로 완결된다.
+
+AI 맞춤은 동의한 경우에만 서버의 analyzeContent가 Style ROI를 Luna에 전송한다.
+서버는 lunaContentSchema와 의미 검증을 거쳐 점수와 TOP3, facialInsights를 반환한다.
 
 브라우저 내 경량 Vision Model은 채택하지 않았다: 검증 가능한 모델·
 가중치 라이선스·모바일 성능을 이 환경에서 확인할 수 없어, 동작 중인

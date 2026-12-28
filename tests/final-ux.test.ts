@@ -1,7 +1,7 @@
 // 최종 UX 정책 회귀 테스트 (소스 수준 + 장기비교 검증 동작).
 // - Vision/VLM은 대표 점수(score/scoreKind)를 대체하지 않는다.
 //   조언(TOP 3)과 enhancedScore 별도 참고값만 반영한다.
-// - 클라이언트 자동 재시도 없음, 서버 Vision은 총 2회까지만 시도한다.
+// - 클라이언트 자동 재시도 없음, Luna는 요청당 한 번만 호출한다.
 // - 학습형 점수는 실험 라벨로만, 채점 동의 토글은 inferenceEnabled일 때만.
 // - 장기비교: 빈 배열·status·estimatedMinutes 범위, insert 전 재검증.
 
@@ -9,7 +9,6 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateLongTermResult } from "../server/src/shared/longTerm";
-import { VISION_SERVER_MAX_ATTEMPTS } from "../standalone/vision";
 
 const root = join(import.meta.dir, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -28,15 +27,6 @@ describe("Vision/VLM 대표 점수 비(非)대체", () => {
     expect(app).not.toContain("dispatchVision");
   });
 
-  test("서버 legacy Vision이 기록 대표 점수를 덮어쓰지 않는다", () => {
-    expect(actions).not.toMatch(/score:\s*combined\.enhancedScore/);
-    expect(actions).not.toContain(
-      'scoreKind: combined.complete ? "enhanced" : "basic"',
-    );
-    // enhancedScore는 snapshot 별도 필드에만 저장된다
-    expect(actions).toContain("enhancedScore: combined.enhancedScore");
-  });
-
   test("Advisor는 조언 TOP 3를 유지하고 점수 대체 금지를 안내한다", () => {
     expect(advisor).toContain("바로 바꿔볼 부분 TOP 3");
     expect(advisor).toContain("지금 고칠 것 TOP 3");
@@ -51,27 +41,10 @@ describe("재시도 상한", () => {
     expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27 토글 자동 분석
   });
 
-  test("서버 Vision은 총 2회까지만 시도한다", () => {
-    expect(VISION_SERVER_MAX_ATTEMPTS).toBe(2);
-    expect(standaloneVision).toContain(
-      "attempt < VISION_SERVER_MAX_ATTEMPTS",
-    );
-    expect(standaloneVision).not.toMatch(/attempt < 3/);
-    expect(standaloneVision).not.toMatch(/attempt >= 2\) break/);
-  });
-});
-
-describe("학습형 점수 카드/토글", () => {
-  test("실험 라벨을 달고 대표 점수 비(非)대체를 명시한다", () => {
-    expect(app).toContain("실험 평가 · VNext");
-    expect(app).toContain("승인된 모델은 대표 점수에 반영돼요");
-  });
-
-  test("채점 동의 토글은 inferenceEnabled일 때만 노출된다", () => {
-    expect(app).toMatch(
-      /const scoringToggle = inferenceEnabled\(\) \? \(/,
-    );
-    expect(app).toContain(") : null;");
+  test("Luna는 요청당 한 번만 호출한다", () => {
+    expect(standaloneVision.match(/await fetch\(/g)).toHaveLength(1);
+    expect(standaloneVision).not.toContain("maxAttempts");
+    expect(actions).toContain("maxAttempts: 1");
   });
 });
 

@@ -7,7 +7,7 @@
 
 ## 독립 실행 (Muse 플랫폼 없이)
 
-기존 React/TypeScript 클라이언트와 서버 액션을 수정 없이 재사용하고,
+React/TypeScript 클라이언트와 서버 액션을 공유하고,
 플랫폼 종속 부분만 `standalone/` 런타임으로 대체한다. 자세한 종속성
 감사·배포·데이터 이전 절차는 [docs/MIGRATION.md](docs/MIGRATION.md),
 Vercel staging(Preview 실기기 테스트) 구성은
@@ -33,6 +33,13 @@ bun run typecheck      # 독립 환경 타입체크 (tsconfig.standalone.json)
 ```bash
 AUTH_MODE=dev bun run dev
 ```
+
+## 평가 경로
+
+MediaPipe 특징과 촬영 품질을 기기에서 계산하고 서버가 규칙 점수를 확정한다.
+AI 맞춤에 동의하면 Luna를 한 번 호출해 TOP3와 얼굴별 조언을 만든다. 완전한 평가만
+규칙 30%와 Luna 70%로 합산한다. OFF는 기존 기록을 보존하고 철회는 AI 결과를
+삭제해 규칙 점수로 복원한다. [운영 구조와 PostgreSQL 전환 준비](docs/PRODUCTION.md)
 
 ## 배포
 

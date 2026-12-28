@@ -130,7 +130,7 @@ describe("content analysis strict (content-1.3.0)", () => {
     const prompt = buildContentPrompt("nerd", null);
     expect(prompt).not.toContain("expectedScoreGain");
     expect(prompt).not.toContain("totalExpectedScoreGain");
-    expect(prompt).toContain("topFixesStatus=complete");
+    expect(prompt).toContain("analysis.status는 assessable");
     expect(prompt).toContain("unassessable");
   });
 });
@@ -203,7 +203,7 @@ describe("content semantic validation + trusted context", () => {
   test("프롬프트에 trusted context canonical + snapshot ref 제한 포함", () => {
     const prompt = buildContentPrompt(null, context);
     expect(prompt).toContain(canonicalAdviceMetricContext(context));
-    expect(prompt).toContain("컨텍스트에 없는 ref는 쓰지 마라");
+    expect(prompt).toContain("서버 snapshot, 재추정 금지, 해석에만 사용");
   });
 });
 

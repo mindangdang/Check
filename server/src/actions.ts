@@ -38,7 +38,6 @@ import {
   VISUAL_RANGES,
   addDays,
   buildFaceScoreResult,
-  computeLocalCategories,
   configHash,
   extractBaseline,
   isNum,
@@ -50,27 +49,12 @@ import {
   type BaselineSnapshot,
   type HistoryRow,
   type MeasuredFeature,
-  type NeujohCategoryKey,
   type PreferencePair,
   type ScoringParams,
   type VisualKey,
 } from "./shared/scoring";
 import {
-  RUBRIC_SUB_CRITERIA,
-  RUBRIC_VERSION,
-  VISION_MODEL_VERSION,
-  VISION_PROMPT_VERSION,
-  buildStylingContextPromptLines,
-  combineVisionScore,
-  type VisionRubric,
-} from "./shared/vision";
-import {
-  VLM_ALGORITHM_VERSION,
-  VLM_PROMPT_VERSION,
-  VLM_RUBRIC_VERSION,
-  buildVlmPrompt,
-  computeVlmScore, representativeScore, ruleOnlyScore, scoringIdentity,
-  normalizeVisionEvaluation,
+  LUNA_MODEL, representativeScore, ruleOnlyScore, scoringIdentity,
 } from "./shared/vlmEngine";
 import {
   CAPTURE_CONFIG_VERSION,
@@ -79,13 +63,9 @@ import {
   type CaptureConditions,
 } from "./shared/capture";
 import {
-  ADVISOR_VERSION,
   STYLING_CATEGORY_KEYS,
   applyRecommendationFeedback,
   normalizeStylingProfile,
-  personalizeRecommendations,
-  resolveStylingContext,
-  type StylingContext,
   type StylingProfile,
 } from "./shared/advisor";
 import {
@@ -97,32 +77,7 @@ import {
   type ExperimentType,
 } from "./shared/evaluation";
 import {
-  ENCODER_DIM as LEARNED_ENCODER_DIM,
-  ENCODER_ID as LEARNED_ENCODER_ID,
-  FEATURE_SCHEMA_VERSION as LEARNED_FEATURE_SCHEMA_VERSION,
-  LEARNED_ENGINE_VERSION,
-  LOCAL_FEATURE_KEYS as LEARNED_LOCAL_FEATURE_KEYS,
-  PREPROCESSING_VERSION as LEARNED_PREPROCESSING_VERSION,
-  buildFusionVector,
-  buildPrototype,
-  computeNormalization as computeLearnedNormalization,
-  fitSigmoidCalibration,
-  headRawScore,
-  pairwiseAccuracy as learnedPairwiseAccuracy,
-  prototypeRawScore,
-  parseModelArtifact,
-  evaluateModelArtifactActivation,
-  scoreWithArtifact,
-  sealArtifact,
-  suggestPairs as suggestLearnedPairs,
-  trainLinearHead,
-  trainMlpHead,
-  verifyArtifact,
-  type MeasuredFeature as MeasuredFeatureLike,
-  type ModelArtifact as LearnedModelArtifact,
-} from "./shared/learnedEngine";
-import {
-  LONGTERM_PROMPT_VERSION,
+  CONSENT_VERSIONS, LONGTERM_PROMPT_VERSION,
   buildLongTermPrompt,
   longTermCacheKeyMaterial,
   longTermQuestion,
@@ -134,84 +89,10 @@ import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis, validateContentSemantics,
   adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, contentResultSchema,
-  lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema, type ContentResult, type VisionUsage,
+  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema, type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
-import { buildEvaluation, SNAPSHOT_VERSION, VNEXT_VERSION, type EvaluationSnapshot, type VNextPrediction } from "./shared/scoringVNext";
-import { CONSENT_VERSIONS } from "./shared/encoderContract";
-
-
-// ---- 학습형 엔진 헬퍼 ----
-function safeJsonArray(raw: string): string[] {
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-function safeJsonNumberArray(raw: string | null): number[] | null {
-  if (!raw) return null;
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return Array.isArray(v) && v.every((x) => typeof x === "number" && Number.isFinite(x))
-      ? (v as number[])
-      : null;
-  } catch {
-    return null;
-  }
-}
-function safeJsonRecord(raw: string | null): Record<string, unknown> | null {
-  if (!raw) return null;
-  try {
-    const v = JSON.parse(raw) as unknown;
-    return v != null && typeof v === "object" && !Array.isArray(v)
-      ? (v as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-function safeParseArtifact(raw: string): LearnedModelArtifact | null {
-  return parseModelArtifact(raw);
-}
-async function activeLearnedArtifact(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  db: any,
-): Promise<LearnedModelArtifact | null> {
-  const [row] = await db
-    .select()
-    .from(schema.learnedModels)
-    .where(eq(schema.learnedModels.active, 1));
-  if (!row) return null;
-  const artifact = safeParseArtifact(row.artifact);
-  return artifact && verifyArtifact(artifact) ? artifact : null;
-}
-function learnedManifest(
-  modelVersion: string,
-  headArchitecture: "prototype" | "linear" | "mlp",
-  embeddingOnly: boolean,
-  accuracy: number | null,
-): LearnedModelArtifact["manifest"] {
-  return {
-    modelVersion,
-    encoderId: LEARNED_ENCODER_ID,
-    encoderRevision: "unverified-local",
-    encoderChecksum: "unverified-local",
-    featureSchemaVersion: LEARNED_FEATURE_SCHEMA_VERSION,
-    preprocessingVersion: LEARNED_PREPROCESSING_VERSION,
-    headArchitecture,
-    embeddingOnly,
-    datasetVersion: `training-samples-${new Date().toISOString().slice(0, 10)}`,
-    calibrationVersion: "calibration-fit-1.0.0",
-    trainConfig: null,
-    evaluation: { pairwiseAccuracyTrain: accuracy },
-    createdAt: new Date().toISOString(),
-    // 실제 학습 데이터 품질 검증 전에는 활성화 준비 상태로 표시하지 않는다.
-    status: "MODEL_TRAINED",
-  };
-}
-
+import { buildEvaluation, SNAPSHOT_VERSION, type EvaluationSnapshot } from "./shared/scoringVNext";
 const categoryScores = z.object({
   puffiness: z.number().min(0).max(100).nullable(),
   skin: z.number().min(0).max(100).nullable(),
@@ -389,93 +270,6 @@ const stylingProfileSchema = z
 const stylingProfileInputSchema = stylingProfileSchema.extend({
   genderPreference: z.enum(["male", "female"]),
 });
-/** Vision 요청에 선택적으로 실리는 개인화 맥락. 프로필 필드를 포함할
- * 수 있으며, 알 수 없는 필드는 버린다 (불필요 개인정보 전달 방지). */
-const stylingContextSchema = z.object({
-  occasion: z.string().max(40).nullable().optional(),
-  desiredVibe: z.string().max(60).nullable().optional(),
-  genderPreference: z
-    .enum(["male", "female", "custom", "unspecified"])
-    .optional(),
-  preferredVibes: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
-  preferredCategories: categoryListSchema.optional(),
-  excludedCategories: categoryListSchema.optional(),
-  makeupPreference: z
-    .enum(["none", "minimal", "regular", "unspecified"])
-    .optional(),
-  availableTimeSeconds: z
-    .number()
-    .int()
-    .min(0)
-    .max(7200)
-    .nullable()
-    .optional(),
-  onboardingDone: z.boolean().optional(),
-  categoryFeedback: categoryFeedbackSchema.optional(),
-});
-type StylingContextInput = z.infer<typeof stylingContextSchema>;
-
-const adviceRecommendationSchema = z.object({
-  category: z.enum([...STYLING_CATEGORY_KEYS, "outfit"]),
-  title: z.string().max(120),
-  targetRegion: z.string().max(60),
-  reason: z.string().max(500),
-  instructions: z.array(z.string().max(300)).min(1).max(5),
-  expectedVisualEffect: z.string().max(400),
-  estimatedTimeSeconds: z.number().min(5).max(1800).nullable(),
-  confidence: z.number().min(0).max(1),
-  priority: z.number().min(0).max(1),
-  colorSwatches: z
-    .array(
-      z.object({
-        name: z.string().max(40),
-        hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
-      }),
-    )
-    .max(4)
-    .optional(),
-  observation: z.string().max(500).optional(),
-  recommendation: z.string().max(500).optional(),
-  personalizationReason: z.string().max(500).optional(),
-  evidenceConfidence: z.number().min(0).max(1).optional(),
-});
-/** 개인화 추천: 기존 추천 확장 + 관찰/수정/개인화 이유/근거 신뢰도 필수 */
-const personalizedRecommendationSchema = adviceRecommendationSchema.extend({
-  category: stylingCategorySchema,
-  observation: z.string().max(500),
-  recommendation: z.string().max(500),
-  personalizationReason: z.string().max(500),
-  evidenceConfidence: z.number().min(0).max(1),
-});
-/** 스타일링 어드바이저 구조화 출력 (shared/advisor.ts AppearanceAdvice와 동일 계약) */
-const appearanceAdviceSchema = z.object({
-  summary: z.string().max(500),
-  context: z.object({
-    makeupDetected: z.boolean().nullable(),
-    hairVisible: z.boolean(),
-    outfitVisible: z.boolean(),
-    referenceAvailable: z.boolean(),
-  }),
-  observations: z
-    .array(
-      z.object({
-        region: z.string().max(40),
-        observation: z.string().max(400),
-        baselineDifference: z.string().max(400).nullable(),
-        visualEffect: z.string().max(400),
-        evidence: z.array(z.string().max(200)).max(5),
-        confidence: z.number().min(0).max(1),
-      }),
-    )
-    .max(12),
-  recommendations: z.array(adviceRecommendationSchema).max(8),
-  personalizedRecommendations: z
-    .array(personalizedRecommendationSchema)
-    .max(8)
-    .optional(),
-  limitations: z.array(z.string().max(300)).max(6),
-});
-type AppearanceAdviceOut = z.infer<typeof appearanceAdviceSchema>;
 const anchorInfo = z
   .object({
     days: z.number(),
@@ -547,36 +341,6 @@ async function saveStylingProfile(
   return normalized;
 }
 
-/**
- * Vision/저장 조언에 개인화 랭킹을 적용한다. 제외 영역과 메이크업
- * 비선호 카테고리를 제거하고 priority를 개인화 공식으로 다시
- * 계산한다. 점수(rubric·enhanced)는 건드리지 않으므로 소급 점수
- * 변경이 없다.
- */
-function personalizeAdvice(
-  advice: AppearanceAdviceOut,
-  profile: StylingProfile | null,
-  context: StylingContext | null | undefined,
-  legacy?: {
-    occasion?: string | null;
-    desiredStyle?: string | null;
-    makeup?: boolean | null;
-  },
-): AppearanceAdviceOut {
-  const resolved = resolveStylingContext(profile, context, legacy);
-  const personalized = personalizeRecommendations(
-    advice.recommendations,
-    resolved.profile,
-    resolved.context,
-    advice.observations,
-  );
-  return {
-    ...advice,
-    recommendations: personalized,
-    personalizedRecommendations: personalized,
-  };
-}
-
 // 동일한 소유자·평가·설정으로 요청한 심화 분석은 진행 중인 결과를 공유한다.
 const contentFailureSchema = z.object({
   stage: z.enum(["inference", "semantic_validation", "final_validation"]),
@@ -631,7 +395,7 @@ async function savedContent(ctx: Ctx, evaluation: EvaluationSnapshot): Promise<C
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
 const previews = new Map<string, {
-  id: string; evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentResult>;
+  id: string; evaluation: EvaluationSnapshot; payloadHash: string;
   settled?: { evaluation: EvaluationSnapshot; result: ContentResult };
 }>();
 function previewKey(ctx: Ctx, measurementId: string) {
@@ -639,8 +403,7 @@ function previewKey(ctx: Ctx, measurementId: string) {
 }
 function rememberPreview(key: string, evaluation: EvaluationSnapshot, payloadHash: string,
   settled?: { evaluation: EvaluationSnapshot; result: ContentResult }, expiresAt = Date.now() + 15 * 60_000) {
-  const entry = { id: crypto.randomUUID(), evaluation, payloadHash,
-    analyses: new Map<string, ContentResult>(), settled };
+  const entry = { id: crypto.randomUUID(), evaluation, payloadHash, settled };
   if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
   previews.set(key, entry);
   setTimeout(() => {
@@ -649,20 +412,14 @@ function rememberPreview(key: string, evaluation: EvaluationSnapshot, payloadHas
   return entry;
 }
 function clearPreviews(ctx: Ctx) {
+  for (const key of longtermInFlight.keys()) {
+    if (JSON.parse(key)[0] === ctx.viewer?.museId) longtermInFlight.delete(key);
+  }
   if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId);
   for (const key of previews.keys()) {
     if (JSON.parse(key)[0] === ctx.viewer?.museId) previews.delete(key);
   }
 }
-/**
- * Vision 동시 중복 호출 claim (SEC-05). 같은 measurementId의 분석이
- * 진행 중이면 두 번째 호출은 제공자를 다시 부르지 않고 거부한다.
- * 저장된 기록이 있으면 DB 상태(pending->running revision guard)가
- * 1차 claim이고, 이 맵은 기록 없는 세션까지 덮는 프로세스 내 claim이다.
- */
-const visionInFlight = new Map<string, { startedAt: number; cancelled: boolean }>();
-const VISION_CLAIM_STALE_MS = 180_000;
-
 interface ParsedRow {
   record: CheckRecordOut;
   history: HistoryRow;
@@ -1680,11 +1437,6 @@ const evaluateCheck = defineAction({
         captureConditions: captureConditionsSchema.optional(),
         /** 촬영 전 Vision 동의 여부 (snapshot 상태 기록용, payload hash 제외) */
         visionConsent: z.boolean().optional(),
-        /** 검증된 학습형 canonical 점수를 대표 점수로 적용할지 여부.
-         * 클라이언트 점수는 신뢰하지 않는다: 서버가 measurementId로
-         * canonical_inference_results의 ok 행을 조회해 그 점수만 적용하고,
-         * 행이 없거나 불일치하면 fail-closed로 거부한다. */
-        applyCanonicalScore: z.boolean().optional(),
         imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         visionImageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         preview: z.boolean().optional(),
@@ -1768,10 +1520,6 @@ const evaluateCheck = defineAction({
       }
 
       // ---- Idempotency: 같은 measurementId 재전송 처리 ----
-      // applyCanonicalScore는 대표 점수를 바꾸는 의도이므로 payload
-      // 동일성 판단에 포함한다. 단, false/생략 시에는 필드를 넣지 않아
-      // 기존(legacy) 기록의 payload hash와 호환을 유지한다
-      // (stableStringify가 undefined 필드를 제외한다).
       const payloadHash = await payloadHashOf({
         dateKey: args.dateKey,
         slot: args.slot,
@@ -1786,7 +1534,6 @@ const evaluateCheck = defineAction({
         captureConditions: args.captureConditions ?? null,
         imageSha256: args.imageSha256,
         visionImageSha256: args.visionImageSha256,
-        applyCanonicalScore: args.applyCanonicalScore ? true : undefined,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
       const principalId = ctx.viewer?.museId;
@@ -1854,57 +1601,6 @@ const evaluateCheck = defineAction({
         );
       }
 
-      let canonical: {
-        score: number; modelVersion: string | null; artifactSha256: string | null;
-      } | null = null;
-      const unavailable = (): never => fail("CANONICAL_SCORE_UNAVAILABLE", "사진과 분석 결과를 확인할 수 없어요. 다시 check해주세요.");
-      const [rowInference] = args.measurementId ? await db.select().from(schema.canonicalInferenceResults)
-        .where(eq(schema.canonicalInferenceResults.measurementId, args.measurementId)) : [];
-      const persistedRaw = rowInference?.status === "ok" ? parseJsonField<{
-        requestId?: string; status: string; score: number | null; imageSha256?: string;
-        model: Record<string, unknown>; vnext?: VNextPrediction; embedding?: { sha256: string };
-        crop?: { bboxNormalized: {x0: number; x1: number; y0: number; y1: number};
-          cropBoxPixels: {x0: number; x1: number; y0: number}; imageSize: {width: number; height: number} };
-      } | null>(rowInference.result, null).value : null;
-      // 행 자체가 measurementId로 조회되므로 requestId가 없는 구 행도
-      // 같은 측정에 묶인다. requestId가 있으면 반드시 일치해야 한다.
-      // 무결성이 깨진 행은 canonical 적용 시에만 차단하고, 플래그가
-      // 없으면 legacy 저장을 막지 않되 파생 정보(crop/vnext)는 쓰지 않는다.
-      const persistedValid = !!persistedRaw && persistedRaw.status === "ok" &&
-        (persistedRaw.requestId == null || persistedRaw.requestId === args.measurementId) &&
-        persistedRaw.score === rowInference?.score &&
-        (!persistedRaw.imageSha256 || persistedRaw.imageSha256 === args.imageSha256);
-      if (args.applyCanonicalScore && rowInference?.status === "ok" && !persistedValid) unavailable();
-      const persisted = persistedValid ? persistedRaw : null;
-      if (args.applyCanonicalScore) {
-        if (!persisted || !rowInference || !isNum(rowInference.score) ||
-            rowInference.score < 0 || rowInference.score > 100) unavailable();
-        const model =
-          persisted!.model && typeof persisted!.model === "object"
-            ? (persisted!.model as Record<string, unknown>)
-            : null;
-        const resultArtifactSha =
-          model && typeof model.artifactSha256 === "string"
-            ? model.artifactSha256
-            : null;
-        if (
-          rowInference!.artifactSha256 &&
-          resultArtifactSha &&
-          rowInference!.artifactSha256 !== resultArtifactSha
-        ) {
-          unavailable();
-        }
-        canonical = {
-          // 대표 점수는 정수 계약이다 (기록·문구·공유 카드 공통).
-          score: Math.round(rowInference!.score!),
-          modelVersion:
-            model && typeof model.modelVersion === "string"
-              ? model.modelVersion
-              : null,
-          artifactSha256: rowInference!.artifactSha256 ?? resultArtifactSha,
-        };
-      }
-
       // ---- canonical 재계산 ----
       const [history, anchor] = await Promise.all([
         loadBaselineHistory(ctx, args.dateKey),
@@ -1945,26 +1641,11 @@ const evaluateCheck = defineAction({
         visualRaw[k] = args.visual[k]?.value ?? null;
         visualReliability[k] = args.visual[k]?.reliability ?? 0;
       }
-      const crop = persisted?.crop;
-      const face = crop?.bboxNormalized;
-      const hairInFrame = !!crop && !!face &&
-        crop.cropBoxPixels.y0 <= (face.y0 - (face.y1 - face.y0) * 0.25) * crop.imageSize.height &&
-        crop.cropBoxPixels.x0 < face.x0 * crop.imageSize.width &&
-        crop.cropBoxPixels.x1 > face.x1 * crop.imageSize.width;
       const evaluation = buildEvaluation({
+        result, measured: args.measured, visual: args.visual,
         measurementId: args.measurementId, imageSha256: args.imageSha256,
-        prediction: persisted?.vnext ? {
-          ...persisted.vnext, approved: persisted.vnext.approved &&
-            persisted.vnext.calibrationChecksum === (ctx.inference as { approvedVNext?: string }).approvedVNext,
-        } : undefined, embeddingSha256: persisted?.embedding?.sha256,
-        hairInFrame, result, measured: args.measured, visual: args.visual, quality: args.quality, legacy: canonical,
       });
       if (args.visionImageSha256) evaluation.visionImageSha256 = args.visionImageSha256;
-      if (evaluation.engine === "vnext") {
-        canonical = evaluation.score == null ? null : {
-          score: evaluation.score, modelVersion: evaluation.modelVersion, artifactSha256: evaluation.headChecksum,
-        };
-      }
       evaluation.rules = ruleFixes(evaluation, snapshots ? profile : await loadStylingProfile(ctx), args.quality.lighting);
       evaluation.scoring = representativeScore(evaluation.score, CONFIG_VERSION);
       const previewEntry = args.measurementId ? previews.get(previewKey(ctx, args.measurementId)) : undefined;
@@ -1983,7 +1664,7 @@ const evaluateCheck = defineAction({
         measurementId: args.measurementId ?? null,
         dateKey: args.dateKey,
         featureSchemaVersion: FEATURE_SCHEMA_VERSION,
-        algorithmVersion: evaluation.engine === "vnext" ? VNEXT_VERSION : ALGORITHM_VERSION,
+        algorithmVersion: ALGORITHM_VERSION,
         calibrationVersion: evaluation.calibrationVersion,
         modelVersion: evaluation.modelVersion,
         configVersion: CONFIG_VERSION,
@@ -2002,16 +1683,9 @@ const evaluateCheck = defineAction({
         visualRawFeatures: visualRaw,
         visualReliability,
         qualitySummary: result.qualitySummary,
-        // V3 snapshot: 기본/enhanced 구분, 카테고리, Vision 상태와 버전.
-        // Vision 완료 시 analyzeStyleVision이 이 객체를 갱신한다.
         v3: {
-          // canonical 적용 시 대표 점수는 학습형 점수다. localScore는
-          // 기존 로컬 기본 점수를 그대로 보존해 비교·rollback 근거로 둔다.
-          scoreKind: canonical || evaluation.engine === "vnext" ? ("learned" as const) : ("basic" as const),
+          scoreKind: "basic" as const,
           localScore: result.localScore,
-          canonicalScore: canonical?.score ?? null,
-          canonicalModelVersion: canonical?.modelVersion ?? null,
-          canonicalArtifactSha256: canonical?.artifactSha256 ?? null,
           enhancedScore: null as number | null,
           categoryScores: {
             harmony: result.localCategories.harmony,
@@ -2022,9 +1696,6 @@ const evaluateCheck = defineAction({
           },
           skinSubScores: result.skinSubScores,
           visionAnalysisStatus: "skipped",
-          rubricVersion: RUBRIC_VERSION,
-          visionModelVersion: null as string | null,
-          promptVersion: VISION_PROMPT_VERSION,
           baselineComparison: {
             conditionScore: result.dailyConditionScore,
             categories: result.categories,
@@ -2059,7 +1730,6 @@ const evaluateCheck = defineAction({
           conditionUnavailableReason: result.conditionUnavailableReason,
         },
       };
-      // 대표 점수: canonical 적용 시 학습형 점수, 아니면 로컬 재계산 점수.
 
       const values = {
         dateKey: args.dateKey,
@@ -2078,7 +1748,7 @@ const evaluateCheck = defineAction({
         visualIndicators: JSON.stringify(result.visualIndicators),
         features: JSON.stringify(featureValues),
         qualityOk,
-        algorithmVersion: evaluation.engine === "vnext" ? VNEXT_VERSION : ALGORITHM_VERSION,
+        algorithmVersion: ALGORITHM_VERSION,
         featureSchemaVersion: FEATURE_SCHEMA_VERSION,
         calibrationVersion: evaluation.calibrationVersion,
         capturedAt: args.capturedAt,
@@ -3208,805 +2878,6 @@ export const Actions = {
     },
   }),
 
-  analyzeStyleVision: defineAction({
-    description:
-      "촬영 전 명시적으로 동의한 경우에만 얼굴·스타일 ROI 사진을 플랫폼 멀티모달 모델로 분석해 rubric 기반 Vision 카테고리 참고값과 스타일링 조언을 반환한다. 사진은 저장하지 않으며, enhancedScore는 snapshot에 별도 참고값으로만 보관하고 기록의 대표 점수(score/scoreKind)는 덮어쓰지 않는다.",
-    request: z
-      .object({
-        consent: z.literal(true),
-        measurementId: z.string().min(8).max(80),
-        image: z.object({
-          dataBase64: z.string().min(100).max(2_000_000),
-          mimeType: z.string(),
-        }),
-        faceImage: z
-          .object({
-            dataBase64: z.string().min(100).max(2_000_000),
-            mimeType: z.string(),
-          })
-          .nullable()
-          .optional(),
-        referenceImage: z
-          .object({
-            dataBase64: z.string().min(100).max(2_000_000),
-            mimeType: z.string(),
-          })
-          .nullable()
-          .optional(),
-        occasion: z.string().max(40).nullable().optional(),
-        desiredStyle: z.string().max(60).nullable().optional(),
-        makeup: z.boolean().nullable().optional(),
-        /** 개인화 맥락 (occasion/desiredVibe·선호/제외·메이크업 선호·가용 시간) */
-        stylingContext: stylingContextSchema.nullable().optional(),
-        scoreSummary: z.string().max(1500).optional(),
-        /** 기록이 없는 세션(수정 후 재촬영 등) 표시용 로컬 카테고리.
-         * 저장된 기록이 있으면 서버 재계산값이 우선한다. */
-        localCategories: z
-          .object({
-            harmony: z.number().min(0).max(100).nullable(),
-            skin: z.number().min(0).max(100).nullable(),
-          })
-          .optional(),
-      })
-      .strict(),
-    response: z.object({
-      advisorVersion: z.string(),
-      rubricVersion: z.string(),
-      visionModelVersion: z.string(),
-      promptVersion: z.string(),
-      advice: appearanceAdviceSchema,
-      rubric: z.record(
-        z.string(),
-        z.object({
-          subCriteria: z.array(
-            z.object({
-              key: z.string(),
-              label: z.string(),
-              level: z.number().int().min(0).max(4).nullable(),
-              evidence: z.string(),
-            }),
-          ),
-          confidence: z.number(),
-          limitations: z.array(z.string()),
-        }),
-      ),
-      categoryScores: z.object({
-        harmony: z.number().nullable(),
-        skin: z.number().nullable(),
-        hairFraming: z.number().nullable(),
-        colorStyling: z.number().nullable(),
-        vibe: z.number().nullable(),
-      }),
-      enhancedScore: z.number().nullable(),
-      complete: z.boolean(),
-      visionStatus: z.enum(["ready", "partial", "cancelled"]),
-      persisted: z.boolean(),
-      record: checkRecord.nullable(),
-    }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      const claimKey = `${ctx.viewer?.museId ?? ""}:${args.measurementId}`;
-      const active = visionInFlight.get(claimKey);
-      if (active && Date.now() - active.startedAt < VISION_CLAIM_STALE_MS) {
-        fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
-      }
-      const claim = { startedAt: Date.now(), cancelled: false };
-      visionInFlight.set(claimKey, claim);
-      try {
-        const result = await runVisionAnalysis(ctx, args);
-        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-        return result;
-      } finally {
-        if (visionInFlight.get(claimKey) === claim) visionInFlight.delete(claimKey);
-      }
-
-      async function runVisionAnalysis(
-        ctx: Ctx,
-        args: {
-          consent: true;
-          measurementId: string;
-          image: { dataBase64: string; mimeType: string };
-          faceImage?: { dataBase64: string; mimeType: string } | null;
-          referenceImage?: { dataBase64: string; mimeType: string } | null;
-          occasion?: string | null;
-          desiredStyle?: string | null;
-          makeup?: boolean | null;
-          stylingContext?: StylingContextInput | null;
-          scoreSummary?: string;
-          localCategories?: {
-            harmony: number | null;
-            skin: number | null;
-          };
-        },
-      ) {
-      const db = ctx.db<typeof schema>();
-      const storedProfile = await loadStylingProfile(ctx);
-      const legacyContext = {
-        occasion: args.occasion ?? null,
-        desiredStyle: args.desiredStyle ?? null,
-        makeup: args.makeup ?? null,
-      };
-
-      // 멱등성: 같은 measurementId로 이미 완료된 Vision 결과가 있으면
-      // 모델을 다시 호출하지 않고 저장된 결과를 반환한다.
-      if (args.measurementId) {
-        const [prior] = await db
-          .select()
-          .from(schema.checks)
-          .where(eq(schema.checks.measurementId, args.measurementId));
-        if (prior) {
-          const snap = parseJsonField<Record<string, unknown> | null>(
-            prior.snapshot,
-            null,
-          ).value;
-          const v3 =
-            snap && typeof snap.v3 === "object" && snap.v3
-              ? (snap.v3 as Record<string, unknown>)
-              : null;
-          if (
-            v3 &&
-            v3.visionAnalysisStatus === "ready" &&
-            v3.rubric &&
-            v3.advice &&
-            v3.categoryScores
-          ) {
-            const record = parseRow(prior).record;
-            return {
-              advisorVersion: ADVISOR_VERSION,
-              rubricVersion: RUBRIC_VERSION,
-              visionModelVersion: VISION_MODEL_VERSION,
-              promptVersion: VISION_PROMPT_VERSION,
-              advice: personalizeAdvice(
-                v3.advice as AppearanceAdviceOut,
-                storedProfile,
-                args.stylingContext,
-                legacyContext,
-              ),
-              rubric: v3.rubric as VisionRubric,
-              categoryScores: record.categoryScores ?? {
-                harmony: null, skin: null, hairFraming: null,
-                colorStyling: null, vibe: null,
-              },
-              enhancedScore: record.enhancedScore,
-              complete: true,
-              visionStatus: "ready" as const,
-              persisted: true,
-              record,
-            };
-          }
-          if (v3 && v3.visionAnalysisStatus === "cancelled") {
-            fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-          }
-        }
-      }
-
-      // 이미지 총량 캡: 장당 상한(스키마)과 별도로 합계를 제한한다.
-      const totalImageChars =
-        args.image.dataBase64.length +
-        (args.faceImage?.dataBase64.length ?? 0) +
-        (args.referenceImage?.dataBase64.length ?? 0);
-      if (totalImageChars > 4_500_000) {
-        fail("PAYLOAD_TOO_LARGE", "Vision 이미지 총량이 너무 커요.");
-      }
-
-      // DB claim: 저장된 기록이 있으면 pending/partial/failed ->
-      // running 전이를 revision guard로 원자적으로 수행한다. 이미
-      // running이고 신선하면 동시 중복 호출로 거부한다 (SEC-05).
-      let claimRevision: number | null = null;
-      let claimRowId: number | null = null;
-      {
-        const [row] = await db
-          .select()
-          .from(schema.checks)
-          .where(eq(schema.checks.measurementId, args.measurementId));
-        if (row) {
-          const snap = parseJsonField<Record<string, unknown> | null>(
-            row.snapshot,
-            null,
-          ).value;
-          const v3 =
-            snap && typeof snap.v3 === "object" && snap.v3
-              ? (snap.v3 as Record<string, unknown>)
-              : null;
-          if (snap && v3) {
-            const status = v3.visionAnalysisStatus;
-            if (claim.cancelled || status === "cancelled") {
-              return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-            }
-            const claimedAt =
-              typeof v3.visionClaimedAt === "number" ? v3.visionClaimedAt : 0;
-            if (
-              status === "running" &&
-              Date.now() - claimedAt < VISION_CLAIM_STALE_MS
-            ) {
-              fail(
-                "VISION_IN_PROGRESS",
-                "같은 측정의 Vision 분석이 이미 진행 중이에요.",
-              );
-            }
-            const nextSnap = {
-              ...snap,
-              v3: {
-                ...v3,
-                visionAnalysisStatus: "running",
-                visionClaimedAt: Date.now(),
-              },
-            };
-            const claimed = await db
-              .update(schema.checks)
-              .set({
-                snapshot: JSON.stringify(nextSnap),
-                revision: sql`${schema.checks.revision} + 1`,
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(schema.checks.id, row.id),
-                  eq(schema.checks.revision, row.revision),
-                ),
-              )
-              .returning();
-            if (!claimed.length) {
-              fail(
-                "VISION_IN_PROGRESS",
-                "같은 측정의 Vision 분석이 이미 진행 중이에요.",
-              );
-            }
-            claimRowId = row.id;
-            claimRevision = row.revision + 1;
-          }
-        }
-      }
-
-      const images: {
-        dataBase64: string;
-        mimeType: "image/jpeg" | "image/png";
-        caption: string;
-      }[] = [];
-      const pushImage = (
-        img: { dataBase64: string; mimeType: string },
-        caption: string,
-      ) => {
-        if (img.mimeType !== "image/jpeg" && img.mimeType !== "image/png") {
-          fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
-        }
-        images.push({
-          dataBase64: img.dataBase64,
-          mimeType: img.mimeType as "image/jpeg" | "image/png",
-          caption,
-        });
-      };
-      pushImage(args.image, "현재 모습 (Style ROI: 얼굴·헤어·목선·상의 일부)");
-      if (args.faceImage) {
-        pushImage(args.faceImage, "현재 모습 (Face ROI: 얼굴 중심 확대)");
-      }
-      if (args.referenceImage) {
-        pushImage(args.referenceImage, "사용자가 평소 잘 나왔다고 생각하는 참고 사진");
-      }
-      const contextLines = [
-        ...buildStylingContextPromptLines(
-          args.stylingContext,
-          storedProfile,
-          legacyContext,
-        ),
-        args.makeup === true
-          ? "사용자 신고: 현재 메이크업 한 상태"
-          : args.makeup === false
-            ? "사용자 신고: 현재 메이크업 안 한 상태 (화장을 강요하지 말 것)"
-            : null,
-        args.scoreSummary
-          ? `로컬 정량 측정 요약 (기본 분석, 이 값을 바꾸지 말 것): ${args.scoreSummary}`
-          : null,
-        args.referenceImage
-          ? "마지막 이미지는 참고 사진이다. 같은 부위를 비교해 오늘 달라진 점을 설명하라."
-          : "참고 사진은 없다. 평소 모습과의 비교는 정량 측정 요약 범위에서만 하라.",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      const rubricCategorySchema = (keys: string[]) =>
-        z.object({
-          subCriteria: z
-            .array(
-              z.object({
-                key: z.enum(keys as [string, ...string[]]),
-                level: z.number().int().min(0).max(4).nullable(),
-                evidence: z.string().max(300),
-              }),
-            )
-            .min(1)
-            .max(3),
-          confidence: z.number().min(0).max(1),
-          limitations: z.array(z.string().max(300)).max(4),
-        });
-      const visionOutputSchema = z.object({
-        advice: appearanceAdviceSchema.omit({
-          personalizedRecommendations: true,
-        }),
-        rubric: z.object({
-          harmony: rubricCategorySchema(RUBRIC_SUB_CRITERIA.harmony.map((c) => c.key)),
-          skin: rubricCategorySchema(RUBRIC_SUB_CRITERIA.skin.map((c) => c.key)),
-          hairFraming: rubricCategorySchema(RUBRIC_SUB_CRITERIA.hairFraming.map((c) => c.key)),
-          colorStyling: rubricCategorySchema(RUBRIC_SUB_CRITERIA.colorStyling.map((c) => c.key)),
-          vibe: rubricCategorySchema(RUBRIC_SUB_CRITERIA.vibe.map((c) => c.key)),
-        }),
-      });
-      const rubricGuide = (
-        Object.entries(RUBRIC_SUB_CRITERIA) as [
-          NeujohCategoryKey,
-          { key: string; label: string }[],
-        ][]
-      )
-        .map(
-          ([cat, subs]) =>
-            `- ${cat}: ${subs.map((sub) => `${sub.key}(${sub.label})`).join(", ")}`,
-        )
-        .join("\n");
-
-      let output: z.infer<typeof visionOutputSchema>;
-      try {
-        output = await ctx.inference.complete(
-        [
-          "첨부한 현재 모습 사진을 보고 (1) 영역별 rubric 평가와 (2) 외출 직전 바로 수정할 수 있는 스타일링 조언을 구조화해 반환하라.",
-          "",
-          contextLines,
-          "",
-          "Rubric 세부 기준:",
-          rubricGuide,
-          "",
-          "Rubric 규칙:",
-          "- 각 세부 기준에 0~4 level을 매긴다. 0=조화가 매우 제한적, 1=개선 여지가 큼, 2=일반적으로 조화로움, 3=높은 수준의 조화, 4=해당 스타일에서 매우 뛰어난 조화.",
-          "- level 2가 보통의 좋은 상태다. 모든 항목에 3~4를 주지 마라. level 4는 드물어야 한다.",
-          "- 정보가 부족한 세부 기준(예: 상의가 안 보임, 헤어가 프레임 밖)은 0점이 아니라 level=null로 둔다.",
-          "- 각 level에는 사진에서 실제로 관찰한 근거(evidence)를 쓴다. 근거 없는 점수를 만들지 않는다.",
-          "- 표정의 자연스러움·미소 여부는 매력 평가 기준이 아니다. 무표정·미소·시크한 표정 어느 쪽도 가산·감점하지 않는다.",
-          "- 특정 얼굴형·피부색·성별 표현·획일적인 미적 이상을 기준으로 삼지 않는다. 특징적인 이목구비와 개성 있는 스타일링도 높게 평가할 수 있다.",
-          "- 피부색의 밝기 자체, 화장 여부, 특정 스타일 자체를 가산·감점 기준으로 쓰지 않는다.",
-          "- 배경, 고가의 의류, 사진 필터, 카메라 성능이 점수를 지배하지 않게 한다.",
-          "- 로컬 측정에서 국소 붉은기·잡티가 확인됐다는 요약이 있으면 skin rubric에서 이를 근거 없이 무시하지 않는다.",
-          "- confidence는 검증된 확률이 아니라 근거 충분성 heuristic(0..1)이다.",
-          "",
-          "조언 규칙:",
-          "- 이미지에서 실제로 관찰되는 것만 말한다. 착장이 보이지 않으면 outfitVisible=false로 두고 옷 색상을 지어내지 않는다.",
-          "- 부위별(눈썹, 눈매, 눈 밑, 볼, 입술, 턱·하관, 헤어스타일, 착장 조화)로 observation, visualEffect, evidence를 쓴다.",
-          "- 추천은 지금 상태에서 최소 수정으로 가능한 것만: 립 컬러(스와치 hex 포함), 헤어(묶기/풀기/가르마/옆머리 등 현재 길이에서 가능한 것), 메이크업 조정, 착장 조화, 그루밍.",
-          "- 추천 category는 hair·skin·brow·makeup·lip·grooming·fashion 중 하나를 쓴다. 각 추천에 observation(관찰), reason(인상에 미치는 영향), recommendation(수정 행동), expectedVisualEffect(기대 효과), personalizationReason, evidenceConfidence를 채운다.",
-          "- 확인되지 않은 특징을 단정하지 말고, 기준선 정보가 없으면 평소 대비 변화를 만들지 마라. 제외 카테고리와 메이크업 관심 없음 설정은 반드시 지킨다.",
-          "- 시술·성형·다이어트·장기 피부 관리·건강 상태 추정은 제안하지 않는다. 누구에게나 맞는 일반 조언을 피한다.",
-          "- 조명·자동 노출·화이트밸런스 영향 가능성은 limitations에 적는다. 단일 사진으로 퍼스널 컬러를 확정하지 않는다.",
-          "- 모든 텍스트는 한국어로, 부정적 외모 표현 없이 구체적으로 쓴다.",
-        ].join("\n"),
-        {
-          schema: visionOutputSchema,
-          system:
-            "너는 개인 스타일링 어드바이저이자 시각 인상 평가자다. 느좋력은 현재 얼굴과 스타일링이 얼마나 매력적이고 조화로우며 감각적인 인상을 주는지를 뜻한다. 평소 대비 컨디션이나 건강 상태가 아니다. rubric level과 관찰 근거만 반환하고 전체 점수는 만들지 않는다.",
-          images,
-          timeout_secs: 50,
-        },
-        );
-      } catch (e) {
-        // 실패 시 claim을 failed로 풀어 재시도를 허용한다. 분석 중
-        // 동의 철회(cancelled)가 있었다면 revision이 달라 건드리지 않는다.
-        if (claimRowId != null && claimRevision != null) {
-          const [current] = await db
-            .select()
-            .from(schema.checks)
-            .where(eq(schema.checks.id, claimRowId));
-          if (current && current.revision === claimRevision) {
-            const snap = parseJsonField<Record<string, unknown> | null>(
-              current.snapshot,
-              null,
-            ).value;
-            const v3 =
-              snap && typeof snap.v3 === "object" && snap.v3
-                ? (snap.v3 as Record<string, unknown>)
-                : null;
-            if (snap && v3 && v3.visionAnalysisStatus === "running") {
-              await db
-                .update(schema.checks)
-                .set({
-                  snapshot: JSON.stringify({
-                    ...snap,
-                    v3: { ...v3, visionAnalysisStatus: "failed" },
-                  }),
-                  revision: sql`${schema.checks.revision} + 1`,
-                  updatedAt: new Date(),
-                })
-                .where(
-                  and(
-                    eq(schema.checks.id, claimRowId),
-                    eq(schema.checks.revision, claimRevision),
-                  ),
-                );
-            }
-          }
-        }
-        throw e;
-      }
-
-      const labelOf = (cat: NeujohCategoryKey, key: string) =>
-        RUBRIC_SUB_CRITERIA[cat].find((c) => c.key === key)?.label ?? key;
-      const rubric = Object.fromEntries(
-        (Object.keys(RUBRIC_SUB_CRITERIA) as NeujohCategoryKey[]).map((cat) => [
-          cat,
-          {
-            subCriteria: output.rubric[cat].subCriteria.map((sub) => ({
-              key: sub.key,
-              label: labelOf(cat, sub.key),
-              level: sub.level as VisionRubric[NeujohCategoryKey]["subCriteria"][number]["level"],
-              evidence: sub.evidence,
-            })),
-            confidence: output.rubric[cat].confidence,
-            limitations: output.rubric[cat].limitations,
-          },
-        ]),
-      ) as VisionRubric;
-      const advice = personalizeAdvice(
-        {
-          ...output.advice,
-          recommendations: [...output.advice.recommendations].sort(
-            (a, b) => b.priority - a.priority,
-          ),
-        },
-        storedProfile,
-        args.stylingContext,
-        legacyContext,
-      );
-
-      // canonical 적용: 저장된 기록이 있으면 로컬 H·S를 서버가 snapshot
-      // feature에서 재계산한다 (클라이언트가 보낸 점수를 신뢰하지 않음).
-      let local = args.localCategories ?? { harmony: null, skin: null };
-      let persisted = false;
-      let record: CheckRecordOut | null = null;
-      let visionStatus: "ready" | "partial" | "cancelled" = "partial";
-
-      if (args.measurementId) {
-        const [row] = await db
-          .select()
-          .from(schema.checks)
-          .where(eq(schema.checks.measurementId, args.measurementId));
-        if (row && row.algorithmVersion === ALGORITHM_VERSION) {
-          const snap = parseJsonField<Record<string, unknown> | null>(
-            row.snapshot,
-            null,
-          ).value;
-          const v3 =
-            snap && typeof snap.v3 === "object" && snap.v3
-              ? (snap.v3 as Record<string, unknown>)
-              : null;
-          if (v3 && (claim.cancelled || v3.visionAnalysisStatus === "cancelled" || row.revision !== claimRevision)) {
-            return fail("VISION_CANCELLED", "평가 기록이나 동의가 변경됐어요.");
-          }
-          if (snap && v3) {
-            const visualRaw =
-              typeof snap.visualRawFeatures === "object" && snap.visualRawFeatures
-                ? (snap.visualRawFeatures as Record<string, unknown>)
-                : {};
-            const visualRel =
-              typeof snap.visualReliability === "object" && snap.visualReliability
-                ? (snap.visualReliability as Record<string, unknown>)
-                : {};
-            const featRel =
-              typeof snap.featureReliability === "object" && snap.featureReliability
-                ? (snap.featureReliability as Record<string, unknown>)
-                : {};
-            const visual: Partial<Record<VisualKey, MeasuredFeature>> = {};
-            for (const k of Object.keys(VISUAL_RANGES) as VisualKey[]) {
-              const v = visualRaw[k];
-              visual[k] = {
-                value: isNum(v) ? v : null,
-                reliability: isNum(visualRel[k]) ? (visualRel[k] as number) : 0,
-                valid: isNum(v),
-                reasons: [],
-              };
-            }
-            const measured: Record<string, MeasuredFeature> = {};
-            const feats =
-              typeof snap.features === "object" && snap.features
-                ? (snap.features as Record<string, unknown>)
-                : {};
-            for (const k of FEATURE_KEYS) {
-              const v = feats[k];
-              measured[k] = {
-                value: isNum(v) ? v : null,
-                reliability: isNum(featRel[k]) ? (featRel[k] as number) : 0,
-                valid: isNum(v) && isValidFeatureValue(k, v),
-                reasons: [],
-              };
-            }
-            const recomputed = computeLocalCategories(visual, measured);
-            local = { harmony: recomputed.harmony, skin: recomputed.skin };
-            const combined = combineVisionScore(local, rubric);
-            visionStatus = combined.complete ? "ready" : "partial";
-            const nextSnap = {
-              ...snap,
-              v3: {
-                ...v3,
-                // 대표 점수 종류는 그대로 유지한다 (learned 포함). Vision
-                // 완료 여부와 무관하게 enhanced로 승격하지 않는다.
-                scoreKind:
-                  v3.scoreKind === "legacy"
-                    ? "legacy"
-                    : v3.scoreKind === "learned"
-                      ? "learned"
-                      : "basic",
-                localCategories: local,
-                enhancedScore: combined.enhancedScore,
-                categoryScores: combined.categories,
-                visionCategories: combined.visionCategories,
-                generalizedScore: combined.generalizedScore,
-                visionAnalysisStatus: visionStatus,
-                rubricVersion: RUBRIC_VERSION,
-                visionModelVersion: VISION_MODEL_VERSION,
-                promptVersion: VISION_PROMPT_VERSION,
-                rubric,
-                advice,
-                visionCompletedAt: Date.now(),
-              },
-            };
-            // revision guard: 동시 저장과 경합하면 적용하지 않고 현재 기록 반환.
-            // 기준선 revision은 건드리지 않는다 (Vision이 기준선을 중복 갱신하지 않음).
-            const updated = await db
-              .update(schema.checks)
-              .set({
-                // 대표 점수(score/status)는 덮어쓰지 않는다.
-                // enhancedScore·categoryScores는 snapshot 별도 필드에만 둔다.
-                snapshot: JSON.stringify(nextSnap),
-                revision: sql`${schema.checks.revision} + 1`,
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(schema.checks.id, row.id),
-                  eq(schema.checks.revision, row.revision),
-                ),
-              )
-              .returning();
-            if (!updated.length) return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
-            persisted = true;
-            record = parseRow(updated[0] as CheckRow).record;
-            ctx.invalidateQueries();
-            return {
-              advisorVersion: ADVISOR_VERSION,
-              rubricVersion: RUBRIC_VERSION,
-              visionModelVersion: VISION_MODEL_VERSION,
-              promptVersion: VISION_PROMPT_VERSION,
-              advice,
-              rubric,
-              categoryScores: combined.categories,
-              enhancedScore: combined.enhancedScore,
-              complete: combined.complete,
-              visionStatus,
-              persisted,
-              record,
-            };
-          }
-        }
-      }
-
-      // 기록이 없는 세션: 표시용 결합만 수행하고 저장하지 않는다
-      const combined = combineVisionScore(local, rubric);
-      return {
-        advisorVersion: ADVISOR_VERSION,
-        rubricVersion: RUBRIC_VERSION,
-        visionModelVersion: VISION_MODEL_VERSION,
-        promptVersion: VISION_PROMPT_VERSION,
-        advice,
-        rubric,
-        categoryScores: combined.categories,
-        enhancedScore: combined.enhancedScore,
-        complete: combined.complete,
-        visionStatus: combined.complete ? ("ready" as const) : ("partial" as const),
-        persisted: false,
-        record: null,
-      };
-      }
-    },
-  }),
-
-
-  analyzeStyleVisionLite: defineAction({
-    description:
-      "경량 VLM 단일 호출 엔진(neujoh-vlm-1.0.0, feature flag). 이미지 1장으로 카테고리 rubric 평가와 스타일링 추천을 한 번에 받아 서버가 점수를 계산한다. 기존 기록의 대표 점수는 덮어쓰지 않고 snapshot.vlm에 버전과 함께 보관한다. 촬영 전 명시적 동의 필수, 사진은 저장하지 않는다.",
-    request: z
-      .object({
-        consent: z.literal(true),
-        measurementId: z.string().min(8).max(80),
-        image: z.object({
-          dataBase64: z.string().min(100).max(2_000_000),
-          mimeType: z.string(),
-        }),
-        gender: z.enum(["male", "female"]),
-        occasion: z.string().max(40).nullable().optional(),
-        desiredStyle: z.string().max(60).nullable().optional(),
-        stylingContext: stylingContextSchema.nullable().optional(),
-      })
-      .strict(),
-    response: z.object({
-      algorithmVersion: z.string(),
-      promptVersion: z.string(),
-      rubricVersion: z.string(),
-      assessable: z.boolean(),
-      complete: z.boolean(),
-      /** 완전한 VLM 느좋력 (4영역 모두 평가 시에만) */
-      score: z.number().nullable(),
-      /** 부분 평가 참고값 — 완전한 점수와 구분 표시 */
-      partialScore: z.number().nullable(),
-      categoryScores: z.object({
-        harmony: z.number().nullable(),
-        skin: z.number().nullable(),
-        styling: z.number().nullable(),
-        vibe: z.number().nullable(),
-      }),
-      strongestPoint: z.string(),
-      improvementPoint: z.string().nullable(),
-      recommendations: z.array(
-        z.object({
-          category: z.string(),
-          observation: z.string(),
-          action: z.string(),
-          reason: z.string(),
-          estimatedSeconds: z.number().nullable(),
-          colorHex: z.string().optional(),
-        }),
-      ),
-      limitations: z.array(z.string()),
-      persisted: z.boolean(),
-    }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      if (args.image.mimeType !== "image/jpeg" && args.image.mimeType !== "image/png") {
-        fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
-      }
-      const claimKey = `${ctx.viewer?.museId ?? ""}:vlm:${args.measurementId}`;
-      const active = visionInFlight.get(claimKey);
-      if (active && Date.now() - active.startedAt < VISION_CLAIM_STALE_MS) {
-        fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
-      }
-      const claim = { startedAt: Date.now(), cancelled: false };
-      visionInFlight.set(claimKey, claim);
-      try {
-        const db = ctx.db<typeof schema>();
-        const storedProfile = await loadStylingProfile(ctx);
-        // 멱등성: 같은 measurementId의 완료된 VLM 결과가 있으면 재호출하지 않는다.
-        const [prior] = await db
-          .select()
-          .from(schema.checks)
-          .where(eq(schema.checks.measurementId, args.measurementId));
-        const priorSnap = prior
-          ? parseJsonField<Record<string, unknown> | null>(prior.snapshot, null).value
-          : null;
-        const priorVlm =
-          priorSnap && typeof priorSnap.vlm === "object" && priorSnap.vlm
-            ? (priorSnap.vlm as Record<string, unknown>)
-            : null;
-        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-        if (priorVlm && priorVlm.status === "ready" && priorVlm.result) {
-          return priorVlm.result as {
-            algorithmVersion: string; promptVersion: string; rubricVersion: string;
-            assessable: boolean; complete: boolean; score: number | null;
-            partialScore: number | null;
-            categoryScores: { harmony: number | null; skin: number | null; styling: number | null; vibe: number | null };
-            strongestPoint: string; improvementPoint: string | null;
-            recommendations: { category: string; observation: string; action: string; reason: string; estimatedSeconds: number | null; colorHex?: string }[];
-            limitations: string[]; persisted: boolean;
-          };
-        }
-        if (priorVlm && priorVlm.status === "cancelled") {
-          fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-        }
-        const resolved = resolveStylingContext(storedProfile, args.stylingContext, {
-          occasion: args.occasion ?? null,
-          desiredStyle: args.desiredStyle ?? null,
-          makeup: null,
-        });
-        const { system, prompt } = buildVlmPrompt({
-          gender: args.gender,
-          preferredCategories: resolved.context.preferredCategories,
-          excludedCategories: resolved.context.excludedCategories,
-          occasion: resolved.context.occasion ?? args.occasion ?? null,
-          desiredVibe: resolved.context.desiredVibe ?? args.desiredStyle ?? null,
-          makeupPreference: resolved.context.makeupPreference ?? null,
-        });
-        const scoreSchema = z.number().min(0).max(10).nullable();
-        const outputSchema = z.object({
-          assessable: z.boolean(),
-          scores: z.object({
-            harmony: scoreSchema,
-            skin: scoreSchema,
-            styling: scoreSchema,
-            vibe: scoreSchema,
-          }),
-          observations: z.object({
-            strongestPoint: z.string().max(300),
-            improvementPoint: z.string().max(300).nullable(),
-          }),
-          recommendations: z
-            .array(
-              z.object({
-                category: z.string().max(40),
-                observation: z.string().max(300),
-                action: z.string().max(300),
-                reason: z.string().max(300),
-                estimatedSeconds: z.number().min(0).max(3600).nullable(),
-                colorHex: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
-              }),
-            )
-            .max(3),
-          limitations: z.array(z.string().max(300)).max(4),
-        });
-        const raw = await ctx.inference.complete(prompt, {
-          schema: outputSchema,
-          system,
-          images: [
-            {
-              dataBase64: args.image.dataBase64,
-              mimeType: args.image.mimeType as "image/jpeg" | "image/png",
-              caption: "현재 모습 (얼굴·헤어·상의 포함)",
-            },
-          ],
-          timeout_secs: 30,
-        });
-        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-        const evaluation = normalizeVisionEvaluation(raw);
-        if (!evaluation) fail("VISION_FAILED", "AI 맞춤 분석 결과를 해석하지 못했어요.");
-        const scored = computeVlmScore(evaluation);
-        const result = {
-          algorithmVersion: VLM_ALGORITHM_VERSION,
-          promptVersion: VLM_PROMPT_VERSION,
-          rubricVersion: VLM_RUBRIC_VERSION,
-          assessable: evaluation.assessable,
-          complete: scored.complete,
-          score: scored.score,
-          partialScore: scored.partialScore,
-          categoryScores: scored.categoryScores,
-          strongestPoint: evaluation.observations.strongestPoint,
-          improvementPoint: evaluation.observations.improvementPoint,
-          recommendations: evaluation.recommendations,
-          limitations: evaluation.limitations,
-          persisted: false,
-        };
-        // 저장된 기록이 있으면 snapshot.vlm에만 보관한다. 대표 점수와
-        // 기준선은 건드리지 않는다 (버전 간 점수 혼합 방지, rollback 가능).
-        if (prior && priorSnap) {
-          const nextSnap = {
-            ...priorSnap,
-            vlm: {
-              status: "ready",
-              algorithmVersion: VLM_ALGORITHM_VERSION,
-              promptVersion: VLM_PROMPT_VERSION,
-              rubricVersion: VLM_RUBRIC_VERSION,
-              evaluation,
-              result: { ...result, persisted: true },
-              completedAt: Date.now(),
-            },
-          };
-          const updated = await db
-            .update(schema.checks)
-            .set({
-              snapshot: JSON.stringify(nextSnap),
-              revision: sql`${schema.checks.revision} + 1`,
-              updatedAt: new Date(),
-            })
-            .where(
-              and(
-                eq(schema.checks.id, prior.id),
-                eq(schema.checks.revision, prior.revision),
-              ),
-            )
-            .returning();
-          if (!updated.length) return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
-          result.persisted = true;
-          ctx.invalidateQueries();
-        }
-        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
-        return result;
-      } finally {
-        if (visionInFlight.get(claimKey) === claim) visionInFlight.delete(claimKey);
-      }
-    },
-  }),
-
   cancelVisionAnalysis: defineAction({
     description: "AI 맞춤 동의 철회 시 분석만 삭제하고 측정 당시의 규칙 점수를 복원한다.",
     request: z.union([
@@ -4023,14 +2894,6 @@ export const Actions = {
         previews.delete(previewKey(ctx, measurementId));
       } else {
         clearPreviews(ctx);
-      }
-
-      const ownerPrefix = `${ctx.viewer?.museId ?? ""}:`;
-      for (const [key, claim] of visionInFlight) {
-        const matches = measurementId
-          ? key === ownerPrefix + measurementId || key === ownerPrefix + "vlm:" + measurementId
-          : key.startsWith(ownerPrefix);
-        if (matches) claim.cancelled = true;
       }
 
       // 같은 트랜잭션 안에서 최신 snapshot을 읽는다. 분석이 먼저 저장됐으면
@@ -4080,6 +2943,7 @@ export const Actions = {
       ] as unknown as BatchItem<"sqlite">[];
       if (!measurementId) {
         statements.push(
+          db.delete(schema.longtermComparisons) as unknown as BatchItem<"sqlite">,
           db.delete(schema.viralChallenges).where(hybridShare(schema.viralChallenges.modelVersion)) as unknown as BatchItem<"sqlite">,
           db.update(schema.viralChallenges).set({
             challengerScore: null, challengerTags: null, challengerStyleId: null, challengerSelfEstimate: null,
@@ -4171,458 +3035,6 @@ export const Actions = {
           alarmSlot: row?.alarmSlot ?? args.alarmSlot,
         },
       };
-    },
-  }),
-  // ---- 학습형 엔진 관리자 (Training Studio) ----
-  // 서버측 관리자 게이트는 standalone/app.ts의 TRAINING_ACTIONS가 담당한다
-  // (ADMIN_USER_IDS 또는 staging/dev). 여기서는 owner 검증 + 입력 검증.
-  // 원본 이미지는 받지 않는다: imageRef 참조 + embedding 파생 벡터만.
-
-  listTrainingSamples: defineAction({
-    description: "관리자 학습 샘플 목록 (embedding 제외 요약).",
-    request: z.object({}).strict(),
-    response: z.object({
-      samples: z.array(
-        z.object({
-          id: z.string(),
-          imageRef: z.string(),
-          subjectGroupId: z.string(),
-          gender: z.enum(["male", "female"]),
-          aestheticTier: z.string(),
-          styleTags: z.array(z.string()),
-          sourceType: z.string(),
-          usagePermission: z.string(),
-          hasEmbedding: z.boolean(),
-          createdAt: z.number(),
-        }),
-      ),
-    }),
-    async handler(ctx) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.trainingSamples)
-        .orderBy(asc(schema.trainingSamples.createdAt));
-      return {
-        samples: rows.map((r) => ({
-          id: r.id,
-          imageRef: r.imageRef,
-          subjectGroupId: r.subjectGroupId,
-          gender: r.gender,
-          aestheticTier: r.aestheticTier,
-          styleTags: safeJsonArray(r.styleTags),
-          sourceType: r.sourceType,
-          usagePermission: r.usagePermission,
-          hasEmbedding: r.embedding != null,
-          createdAt: r.createdAt,
-        })),
-      };
-    },
-  }),
-
-  registerTrainingSample: defineAction({
-    description:
-      "학습 샘플 등록. 학습 이용 권한이 확보된 사진만 허용하며 권한 근거를 필수로 기록한다.",
-    request: z
-      .object({
-        id: z.string().trim().min(1).max(120),
-        imageRef: z.string().trim().min(1).max(500),
-        subjectGroupId: z.string().trim().min(1).max(120),
-        gender: z.enum(["male", "female"]),
-        aestheticTier: z.enum([
-          "exceptional",
-          "high",
-          "ordinary",
-          "needs_styling",
-          "unlabeled",
-        ]),
-        styleTags: z.array(z.string().trim().min(1).max(40)).max(20),
-        sourceType: z.string().trim().min(1).max(80),
-        usagePermission: z.string().trim().min(1).max(300),
-        embedding: z
-          .array(z.number().finite())
-          .length(LEARNED_ENCODER_DIM)
-          .nullable(),
-        localFeatures: z
-          .record(z.string().max(40), z.number().finite().nullable())
-          .nullable(),
-      })
-      .strict(),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      await db
-        .insert(schema.trainingSamples)
-        .values({
-          id: args.id,
-          imageRef: args.imageRef,
-          subjectGroupId: args.subjectGroupId,
-          gender: args.gender,
-          aestheticTier: args.aestheticTier,
-          styleTags: JSON.stringify(args.styleTags),
-          sourceType: args.sourceType,
-          usagePermission: args.usagePermission,
-          embedding: args.embedding ? JSON.stringify(args.embedding) : null,
-          localFeatures: args.localFeatures
-            ? JSON.stringify(args.localFeatures)
-            : null,
-          embeddingVersion: args.embedding ? LEARNED_ENCODER_ID : null,
-          featureVersion: args.localFeatures
-            ? LEARNED_FEATURE_SCHEMA_VERSION
-            : null,
-          createdAt: Date.now(),
-        })
-        .onConflictDoUpdate({
-          target: schema.trainingSamples.id,
-          set: {
-            imageRef: args.imageRef,
-            subjectGroupId: args.subjectGroupId,
-            gender: args.gender,
-            aestheticTier: args.aestheticTier,
-            styleTags: JSON.stringify(args.styleTags),
-            sourceType: args.sourceType,
-            usagePermission: args.usagePermission,
-            embedding: args.embedding ? JSON.stringify(args.embedding) : null,
-            localFeatures: args.localFeatures
-              ? JSON.stringify(args.localFeatures)
-              : null,
-          },
-        });
-      ctx.invalidateQueries();
-      return { ok: true };
-    },
-  }),
-
-  deleteTrainingSample: defineAction({
-    description: "학습 샘플과 관련 pairwise 라벨 삭제.",
-    request: z.object({ id: z.string().min(1).max(120) }).strict(),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      await db
-        .delete(schema.trainingPairs)
-        .where(eq(schema.trainingPairs.sampleAId, args.id));
-      await db
-        .delete(schema.trainingPairs)
-        .where(eq(schema.trainingPairs.sampleBId, args.id));
-      await db
-        .delete(schema.trainingSamples)
-        .where(eq(schema.trainingSamples.id, args.id));
-      ctx.invalidateQueries();
-      return { ok: true };
-    },
-  }),
-
-  saveTrainingPair: defineAction({
-    description: "관리자 pairwise 라벨 저장 (1=A, 0.5=비슷, 0=B).",
-    request: z
-      .object({
-        sampleAId: z.string().min(1).max(120),
-        sampleBId: z.string().min(1).max(120),
-        label: z.union([z.literal(0), z.literal(0.5), z.literal(1)]),
-      })
-      .strict(),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      if (args.sampleAId === args.sampleBId)
-        throw new Error("INVALID_INPUT: 같은 샘플끼리는 비교할 수 없어요.");
-      const db = ctx.db<typeof schema>();
-      await db.insert(schema.trainingPairs).values({
-        sampleAId: args.sampleAId,
-        sampleBId: args.sampleBId,
-        label: args.label,
-        createdAt: Date.now(),
-      });
-      ctx.invalidateQueries();
-      return { ok: true };
-    },
-  }),
-
-  listTrainingPairs: defineAction({
-    description: "pairwise 라벨 목록과 active learning 제안 쌍.",
-    request: z.object({}).strict(),
-    response: z.object({
-      pairs: z.array(
-        z.object({
-          sampleAId: z.string(),
-          sampleBId: z.string(),
-          label: z.number(),
-        }),
-      ),
-      suggested: z.array(
-        z.object({ aId: z.string(), bId: z.string(), gap: z.number() }),
-      ),
-    }),
-    async handler(ctx) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      const pairs = await db.select().from(schema.trainingPairs);
-      const samples = await db.select().from(schema.trainingSamples);
-      const active = await activeLearnedArtifact(db);
-      const scored = samples
-        .filter((s) => s.embedding != null)
-        .map((s) => {
-          const emb = safeJsonNumberArray(s.embedding);
-          const z = active && emb
-            ? (scoreWithArtifact(active, emb, {}, s.gender)?.z ?? 0)
-            : 0;
-          return { id: s.id, z };
-        });
-      const existing = new Set(
-        pairs.map((p) => `${p.sampleAId}|${p.sampleBId}`),
-      );
-      return {
-        pairs: pairs.map((p) => ({
-          sampleAId: p.sampleAId,
-          sampleBId: p.sampleBId,
-          label: p.label,
-        })),
-        suggested: suggestLearnedPairs(scored, existing, 20),
-      };
-    },
-  }),
-
-  trainLearnedModel: defineAction({
-    description:
-      "등록된 embedding+라벨로 prototype/linear/mlp 학습해 artifact를 registry에 저장한다. 활성화는 별도 액션.",
-    request: z
-      .object({
-        architecture: z.enum(["prototype", "linear", "mlp"]),
-        embeddingOnly: z.boolean(),
-      })
-      .strict(),
-    response: z.object({
-      modelVersion: z.string(),
-      status: z.string(),
-      sampleCount: z.number(),
-      pairCount: z.number(),
-      pairwiseAccuracy: z.number().nullable(),
-    }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      const samples = (await db.select().from(schema.trainingSamples)).filter(
-        (s) => s.embedding != null,
-      );
-      const pairs = await db.select().from(schema.trainingPairs);
-      const byId = new Map(samples.map((s) => [s.id, s]));
-      const embOf = (id: string) =>
-        safeJsonNumberArray(byId.get(id)?.embedding ?? null);
-      const featureRows = samples.map((s) =>
-        LEARNED_LOCAL_FEATURE_KEYS.map((k) => {
-          const lf = safeJsonRecord(s.localFeatures);
-          const v = lf?.[k];
-          return typeof v === "number" && Number.isFinite(v) ? v : null;
-        }),
-      );
-      const normalization = computeLearnedNormalization(featureRows);
-      const fusionOf = (s: (typeof samples)[number]) => {
-        const lf = safeJsonRecord(s.localFeatures) ?? {};
-        const features: Record<string, MeasuredFeatureLike> = {};
-        for (const k of LEARNED_LOCAL_FEATURE_KEYS) {
-          const v = lf[k];
-          features[k] = {
-            value: typeof v === "number" && Number.isFinite(v) ? v : null,
-            reliability: 1,
-            valid: typeof v === "number" && Number.isFinite(v),
-            reasons: [],
-          };
-        }
-        return buildFusionVector(
-          embOf(s.id)!,
-          features as never,
-          normalization,
-          { embeddingOnly: args.embeddingOnly },
-        );
-      };
-
-      const modelVersion = `${LEARNED_ENGINE_VERSION}-${args.architecture}-${Date.now()}`;
-      let artifact: LearnedModelArtifact;
-      let accuracy: number | null = null;
-      const calibrationRows: { z: number; tier: never }[] = [];
-
-      if (args.architecture === "prototype") {
-        const prototype = buildPrototype(
-          samples.map((s) => ({
-            gender: s.gender,
-            tier: s.aestheticTier,
-            embedding: embOf(s.id)!,
-          })),
-        );
-        for (const s of samples) {
-          const z = prototypeRawScore(prototype, embOf(s.id)!, s.gender);
-          if (z != null)
-            calibrationRows.push({ z, tier: s.aestheticTier as never });
-        }
-        const calibration = fitSigmoidCalibration(calibrationRows);
-        accuracy = learnedPairwiseAccuracy(
-          pairs.flatMap((p) => {
-            const a = byId.get(p.sampleAId);
-            const b = byId.get(p.sampleBId);
-            if (!a || !b) return [];
-            const zA = prototypeRawScore(prototype, embOf(a.id)!, a.gender);
-            const zB = prototypeRawScore(prototype, embOf(b.id)!, b.gender);
-            return zA == null || zB == null
-              ? []
-              : [{ zA, zB, label: p.label }];
-          }),
-        );
-        artifact = sealArtifact({
-          manifest: learnedManifest(modelVersion, "prototype", args.embeddingOnly, accuracy),
-          prototype,
-          calibration,
-          normalization,
-        });
-      } else {
-        const pairExamples = pairs.flatMap((p) => {
-          const a = byId.get(p.sampleAId);
-          const b = byId.get(p.sampleBId);
-          if (!a || !b) return [];
-          return [{ xA: fusionOf(a), xB: fusionOf(b), label: p.label }];
-        });
-        const anchors = samples.map((s) => ({
-          x: fusionOf(s),
-          tier: s.aestheticTier as never,
-        }));
-        const preCalibration = fitSigmoidCalibration([]);
-        const trained =
-          args.architecture === "linear"
-            ? trainLinearHead(pairExamples, anchors, preCalibration)
-            : trainMlpHead(pairExamples);
-        for (const s of samples)
-          calibrationRows.push({
-            z: headRawScore(trained.head, fusionOf(s)),
-            tier: s.aestheticTier as never,
-          });
-        const calibration = fitSigmoidCalibration(calibrationRows);
-        accuracy = learnedPairwiseAccuracy(
-          pairExamples.map((p) => ({
-            zA: headRawScore(trained.head, p.xA),
-            zB: headRawScore(trained.head, p.xB),
-            label: p.label,
-          })),
-        );
-        artifact = sealArtifact({
-          manifest: learnedManifest(modelVersion, args.architecture, args.embeddingOnly, accuracy),
-          head: trained.head,
-          calibration,
-          normalization,
-        });
-      }
-
-      await db.insert(schema.learnedModels).values({
-        modelVersion,
-        artifact: JSON.stringify(artifact),
-        status: artifact.manifest.status,
-        active: 0,
-        createdAt: Date.now(),
-      });
-      ctx.invalidateQueries();
-      return {
-        modelVersion,
-        status: artifact.manifest.status,
-        sampleCount: samples.length,
-        pairCount: pairs.length,
-        pairwiseAccuracy: accuracy,
-      };
-    },
-  }),
-
-  listLearnedModels: defineAction({
-    description: "모델 registry 목록 (artifact 본문 제외).",
-    request: z.object({}).strict(),
-    response: z.object({
-      models: z.array(
-        z.object({
-          modelVersion: z.string(),
-          status: z.string(),
-          active: z.boolean(),
-          createdAt: z.number(),
-        }),
-      ),
-    }),
-    async handler(ctx) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.learnedModels)
-        .orderBy(desc(schema.learnedModels.createdAt));
-      return {
-        models: rows.map((r) => ({
-          modelVersion: r.modelVersion,
-          status: r.status,
-          active: r.active === 1,
-          createdAt: r.createdAt,
-        })),
-      };
-    },
-  }),
-
-  activateLearnedModel: defineAction({
-    description:
-      "모델 활성화 (원자 교체). modelVersion이 null이면 비활성화=legacy rollback.",
-    request: z
-      .object({ modelVersion: z.string().min(1).max(200).nullable() })
-      .strict(),
-    response: z.object({ activeModelVersion: z.string().nullable() }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      if (args.modelVersion != null) {
-        const [row] = await db
-          .select()
-          .from(schema.learnedModels)
-          .where(eq(schema.learnedModels.modelVersion, args.modelVersion));
-        if (!row) throw new Error("INVALID_INPUT: 모델을 찾을 수 없어요.");
-        const artifact = safeParseArtifact(row.artifact);
-        const gate = artifact ? evaluateModelArtifactActivation(artifact) : null;
-        if (!artifact || !gate?.eligible)
-          throw new Error(
-            `INVALID_INPUT: artifact 활성화 조건 미충족 (${gate?.issues.join(";") ?? "PARSE_FAILED"}).`,
-          );
-      }
-      await db.update(schema.learnedModels).set({ active: 0 });
-      if (args.modelVersion != null) {
-        await db
-          .update(schema.learnedModels)
-          .set({ active: 1 })
-          .where(eq(schema.learnedModels.modelVersion, args.modelVersion));
-      }
-      ctx.invalidateQueries();
-      return { activeModelVersion: args.modelVersion };
-    },
-  }),
-
-  scoreLearned: defineAction({
-    description:
-      "활성 학습 모델로 채점 (유료 VLM 호출 없음). NEUJOH_ENGINE이 legacy(기본)이거나 활성 모델이 없거나 엔진-아키텍처가 맞지 않으면 score null + fallback=true — 호출자는 legacy 점수를 그대로 쓰고 가짜 점수를 만들지 않는다.",
-    request: z
-      .object({
-        embedding: z.array(z.number().finite()).length(LEARNED_ENCODER_DIM),
-        gender: z.enum(["male", "female"]),
-        localFeatures: z
-          .record(z.string().max(40), z.number().finite().nullable())
-          .nullable(),
-      })
-      .strict(),
-    response: z.object({
-      score: z.number().nullable(),
-      modelVersion: z.string().nullable(),
-      engine: z.enum(["legacy", "prototype", "learned"]),
-      fallback: z.boolean(),
-    }),
-    async handler(ctx, _args) {
-      requireOwner(ctx);
-      // 클라이언트가 보낸 embedding은 신뢰할 수 없으므로 채점에 쓰지
-      // 않는다. 학습형 대표 점수는 서버 canonical inference 경로
-      // (/api/inference/analyze)에서만 산출한다.
-      const engine = ctx.neujohEngine ?? "legacy";
-      return { score: null, modelVersion: null, engine, fallback: true };
     },
   }),
   /* ---------- 장기기록: 과거/현재 사진 + 질문별 VLM 비교 ----------
@@ -4904,7 +3316,7 @@ export const Actions = {
       };
       const visionModelIdentity =
         (ctx.inference as { modelIdentity?: string }).modelIdentity ??
-        VISION_MODEL_VERSION;
+        LUNA_MODEL;
       const cacheKey = await payloadHashOf(
         longTermCacheKeyMaterial({
           questionId: args.questionId,
@@ -4923,13 +3335,19 @@ export const Actions = {
         return { comparison: toLongtermComparisonRecord(hit), cached: true };
       }
       // single-flight: 같은 cacheKey 동시 요청은 VLM을 한 번만 호출한다.
-      const flightKey = `${ctx.viewer?.museId ?? ""}:${cacheKey}`;
+      const flightKey = JSON.stringify([ctx.viewer?.museId, cacheKey]);
+      const assertCurrent = (request: Promise<unknown>) => {
+        if (ctx.requestSignal?.aborted || longtermInFlight.get(flightKey) !== request) {
+          fail("REVISION_CONFLICT", "비교 요청이 취소됐어요.");
+        }
+      };
       const existing = longtermInFlight.get(flightKey);
       if (existing) {
         const comparison = await existing;
+        assertCurrent(existing);
         return { comparison, cached: true };
       }
-      const run = (async () => {
+      const run = Promise.resolve().then(async () => {
         const outputSchema = z
           .object({
             questionId: z.enum(["older", "head-size", "uglier", "style-gap", "camera-unfair"]),
@@ -5031,6 +3449,7 @@ export const Actions = {
             "REVISION_CONFLICT",
             "비교하는 동안 사진이 변경됐어요. 결과를 저장하지 않았으니 새로고침 후 다시 비교해주세요.",
           );
+        assertCurrent(run);
         const id = `lt-${cacheKey.slice(0, 32)}`;
         await db
           .insert(schema.longtermComparisons)
@@ -5053,14 +3472,15 @@ export const Actions = {
           .from(schema.longtermComparisons)
           .where(eq(schema.longtermComparisons.cacheKey, cacheKey));
         return toLongtermComparisonRecord(row!);
-      })();
+      });
       longtermInFlight.set(flightKey, run);
       try {
         const comparison = await run;
+        assertCurrent(run);
         ctx.invalidateQueries();
         return { comparison, cached: false };
       } finally {
-        longtermInFlight.delete(flightKey);
+        if (longtermInFlight.get(flightKey) === run) longtermInFlight.delete(flightKey);
       }
     },
   }),
@@ -5080,124 +3500,6 @@ export const Actions = {
     },
   }),
 
-  /* ---------- Training Studio ↔ Python 파이프라인 연결 ----------
-   * export: 등록 샘플·라벨을 clip_pipeline dataset.json/embeddings.json
-   * 형식으로 내보낸다 (원본 사진 없음). import: Python이 만든 canonical
-   * artifact를 registry에 저장한다. 실제 runtime 활성화(파일 배치 +
-   * worker reload)는 standalone /api/inference/activate가 담당한다. */
-
-  exportTrainingDataset: defineAction({
-    description:
-      "관리자 학습 샘플·pair 라벨을 Python 파이프라인 입력(dataset/embeddings) 형식으로 내보낸다.",
-    request: z.object({}).strict(),
-    response: z.object({
-      dataset: z.object({
-        samples: z.array(z.record(z.string(), z.unknown())),
-        pairs: z.array(z.record(z.string(), z.unknown())),
-        anchors: z.array(z.record(z.string(), z.unknown())),
-      }),
-      embeddings: z.record(z.string(), z.array(z.number())),
-      sampleCount: z.number(),
-      pairCount: z.number(),
-    }),
-    async handler(ctx) {
-      requireOwner(ctx);
-      const db = ctx.db<typeof schema>();
-      const samples = await db.select().from(schema.trainingSamples);
-      const pairs = await db.select().from(schema.trainingPairs);
-      const embeddings: Record<string, number[]> = {};
-      for (const s of samples) {
-        const emb = safeJsonNumberArray(s.embedding);
-        if (emb) embeddings[s.id] = emb;
-      }
-      return {
-        dataset: {
-          samples: samples.map((s) => ({
-            id: s.id,
-            imageRef: s.imageRef,
-            subjectGroupId: s.subjectGroupId,
-            gender: s.gender,
-            tier:
-              s.aestheticTier === "exceptional" || s.aestheticTier === "high"
-                ? "positive"
-                : s.aestheticTier === "unlabeled"
-                  ? "unlabeled"
-                  : "ordinary",
-            aestheticTier: s.aestheticTier,
-            styleTags: safeJsonArray(s.styleTags),
-            sourceType: s.sourceType,
-            usagePermission: s.usagePermission,
-            localFeatures: safeJsonRecord(s.localFeatures),
-          })),
-          pairs: pairs.map((p) => ({
-            aId: p.sampleAId,
-            bId: p.sampleBId,
-            label: p.label,
-          })),
-          anchors: [],
-        },
-        embeddings,
-        sampleCount: samples.length,
-        pairCount: pairs.length,
-      };
-    },
-  }),
-
-  importCanonicalArtifact: defineAction({
-    description:
-      "Python 파이프라인 canonical artifact(JSON)를 검증해 모델 registry에 저장한다. 활성화는 별도 runtime 절차이며, 검증 실패 artifact는 저장하지 않는다.",
-    request: z
-      .object({ artifactJson: z.string().min(2).max(2_000_000) })
-      .strict(),
-    response: z.object({
-      modelVersion: z.string(),
-      status: z.string(),
-      encoderId: z.string().nullable(),
-    }),
-    async handler(ctx, args) {
-      requireOwner(ctx);
-      let raw: unknown;
-      try {
-        raw = JSON.parse(args.artifactJson);
-      } catch {
-        fail("INVALID_INPUT", "artifact JSON 파싱에 실패했어요.");
-      }
-      // registry import gate: strict canonical schema + checksum 검증을
-      // 통과한 artifact만 저장한다. status 미선언을 MODEL_TRAINED로
-      // 승격하지 않는다.
-      const parsed = parseModelArtifact(raw);
-      if (!parsed)
-        fail(
-          "INVALID_INPUT",
-          "canonical artifact strict 검증(schema/checksum/status)에 실패했어요.",
-        );
-      const manifest = parsed!.manifest as unknown as Record<string, unknown>;
-      const modelVersion = parsed!.manifest.modelVersion;
-      const status = parsed!.manifest.status;
-      const db = ctx.db<typeof schema>();
-      await db
-        .insert(schema.learnedModels)
-        .values({
-          modelVersion,
-          artifact: args.artifactJson,
-          status,
-          active: 0,
-          createdAt: Date.now(),
-        })
-        .onConflictDoUpdate({
-          target: schema.learnedModels.modelVersion,
-          set: { artifact: args.artifactJson, status },
-        });
-      ctx.invalidateQueries();
-      return {
-        modelVersion,
-        status,
-        encoderId:
-          typeof manifest.encoderId === "string" ? manifest.encoderId : null,
-      };
-    },
-  }),
-  /* ---------- Viral: 통합 콘텐츠 분석 (VLM 1회, 캐시) ---------- */
   getContentAnalysis: defineAction({
     description: "저장된 측정의 분석만 조회한다. 사진이나 모델 호출은 사용하지 않는다.",
     request: z.object({ measurementId: z.string().min(8).max(80), revision: z.number().int().positive() }).strict(),
@@ -5231,7 +3533,7 @@ export const Actions = {
     async handler(ctx, args) {
       requireOwner(ctx);
       const owner = ctx.viewer?.museId;
-      const { modelIdentity, luna } = ctx.inference;
+      const { modelIdentity } = ctx.inference;
       if (!owner || !modelIdentity) return fail("VISION_UNAVAILABLE", "분석 모델을 확인할 수 없어요.");
       if (args.image.mimeType !== "image/jpeg" || !args.image.dataBase64.startsWith("/9j/")) {
         return fail("INVALID_IMAGE", "JPEG 사진을 확인해주세요.");
@@ -5271,15 +3573,13 @@ export const Actions = {
         pending = rememberPreview(key, signed.evaluation, signed.payloadHash, undefined, signed.expiresAt);
       }
       const trusted = adviceContext(snapshot);
-      if (luna) trusted.snapshotId = null;
+      trusted.snapshotId = null;
       const profile = signed ? signed.profile : await loadStylingProfile(ctx);
       const desiredStyleId = args.desiredStyleId ?? null;
       const material = contentCacheKeyMaterial({
         photoHash, modelIdentity: modelIdentity!, desiredStyleId, metricContextHash: adviceMetricContextHash(trusted),
       });
-      const digest = await payloadHashOf(luna
-        ? { owner, material, profile, rules: snapshot.rules, lunaVersion: LUNA_CONTENT_VERSION }
-        : { owner, material, profile, evaluation: snapshot, revision: signed?.revision ?? check?.revision ?? null });
+      const digest = await payloadHashOf({ owner, material, profile, rules: snapshot.rules, lunaVersion: LUNA_CONTENT_VERSION });
       const cacheKey = args.measurementId + ":" + digest;
       // 이전에 발급된 payloadHash 없는 서명도 분석 가능하되 발급 시점별로 분리한다.
       const flightKey = cacheKey + ":" + (check?.revision ?? pending?.id ?? signed?.issuedAt);
@@ -5305,7 +3605,7 @@ export const Actions = {
           if (!stored) return fail("SNAPSHOT_CHANGED", "저장된 분석을 확인해주세요.");
           return stored;
         }
-        return pending?.analyses.get(cacheKey) ?? ctx.contentSnapshots?.getCached(flightKey) ?? null;
+        return ctx.contentSnapshots?.getCached(flightKey) ?? null;
       };
       const respond = async ({ result, cached, failure, usage }: ContentAttempt) => {
         await assertCurrent();
@@ -5313,25 +3613,13 @@ export const Actions = {
         let finalized = snapshot;
         let revision = check?.revision ?? null;
         const experimental = result?.experimental;
-        const scored = experimental && computeVlmScore({
-          assessable: result.analysis.status !== "unassessable",
-          scores: {
-            harmony: experimental.categories.harmony.level,
-            skin: experimental.categories.skin.level,
-            styling: experimental.categories.styling.level,
-            vibe: experimental.categories.vibe.level,
-          },
-        });
+        const { scored, scoring } = result
+          ? scoreContent(snapshot, result, modelIdentity, check?.configVersion ?? CONFIG_VERSION)
+          : { scored: undefined, scoring: undefined };
         if (pending?.settled && !snapshot.analysisKey) {
           return fail("SNAPSHOT_CHANGED", "이미 확정된 평가가 있어요.");
         }
-        if (result && !snapshot.analysisKey) {
-          const scoring = representativeScore(
-            snapshot.scoring?.ruleScore ?? snapshot.score, check?.configVersion ?? CONFIG_VERSION,
-            luna && scored ? {
-              score: scored.score, model: modelIdentity,
-              status: result.analysis.status === "unassessable" ? "unassessable" : scored.complete ? "complete" : "partial",
-            } : undefined);
+        if (result && scoring && !snapshot.analysisKey) {
           finalized = { ...snapshot, score: scoring.finalScore, scoring, analysisKey: cacheKey };
           if (check) {
             const saved = JSON.parse(check.snapshot!);
@@ -5356,10 +3644,9 @@ export const Actions = {
             ctx.invalidateQueries();
             assertLive();
           } else if (pending) {
-            pending.analyses.set(cacheKey, result);
             pending.settled = { evaluation: finalized, result };
           }
-          if (signed && !check) ctx.contentSnapshots!.cacheResult(flightKey, signed, result);
+          if (signed && !check && !pending) ctx.contentSnapshots!.cacheResult(flightKey, signed, result);
         }
         return {
           analysis: result?.analysis ?? null, cached, failure: failure ?? null,
@@ -5395,7 +3682,7 @@ export const Actions = {
           preferredVibes: profile?.preferredVibes, makeupPreference: profile?.makeupPreference,
           availableTimeSeconds: profile?.availableTimeSeconds,
         };
-        const prompt = buildContentPrompt(desiredStyleId, trusted, luna) +
+        const prompt = buildContentPrompt(desiredStyleId, trusted) +
           "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences);
         let usage: VisionUsage | undefined;
         const options = {
@@ -5404,11 +3691,9 @@ export const Actions = {
           timeout_secs: 50, maxAttempts: 1 as const,
           onUsage: (value: VisionUsage) => { usage = value; },
         };
-        let raw: z.infer<typeof lunaContentSchema> | { analysis: ContentResult["analysis"] };
+        let raw: z.infer<typeof lunaContentSchema>;
         try {
-          raw = luna
-            ? await ctx.inference.complete(prompt, { ...options, schema: lunaContentSchema })
-            : { analysis: await ctx.inference.complete(prompt, { ...options, schema: contentAnalysisSchema }) };
+          raw = await ctx.inference.complete(prompt, { ...options, schema: lunaContentSchema });
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -5419,25 +3704,19 @@ export const Actions = {
             })),
           } };
         }
-        const generated = "candidates" in raw.analysis ? raw.analysis.candidates.length : raw.analysis.topFixes.length;
-        let candidateAnalysis: ContentResult["analysis"];
-        if ("candidates" in raw.analysis) {
-          const { candidates, status, ...content } = raw.analysis;
-          candidateAnalysis = {
-            ...content, status: status === "unassessable" ? status : "partial",
-            topFixes: candidates, potentialUnlocks: [],
-          };
-        } else {
-          candidateAnalysis = raw.analysis;
-        }
-        const semantic = validateContentSemantics(candidateAnalysis, trusted);
+        const { candidates, status, ...content } = raw.analysis;
+        const generated = candidates.length;
+        const semantic = validateContentSemantics({
+          ...content, status: status === "unassessable" ? status : "partial",
+          topFixes: candidates, potentialUnlocks: [],
+        }, trusted);
         if (!semantic.ok) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
         const analysis = semantic.analysis;
-        const experimental = "experimental" in raw ? raw.experimental : undefined;
+        const experimental = raw.experimental;
         const removed = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (analysis.status !== "unassessable") {
           const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");

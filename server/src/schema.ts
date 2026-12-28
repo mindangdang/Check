@@ -150,44 +150,6 @@ export const settings = sqliteTable("settings", {
   stylingProfile: text("styling_profile"),
 });
 
-/** 학습형 엔진 관리자 학습 샘플. 원본 이미지 미저장 — 참조+embedding만. */
-export const trainingSamples = sqliteTable("training_samples", {
-  id: text("id").primaryKey(),
-  imageRef: text("image_ref").notNull(),
-  subjectGroupId: text("subject_group_id").notNull(),
-  gender: text("gender", { enum: ["male", "female"] }).notNull(),
-  aestheticTier: text("aesthetic_tier", {
-    enum: ["exceptional", "high", "ordinary", "needs_styling", "unlabeled"],
-  }).notNull(),
-  styleTags: text("style_tags").notNull().default("[]"),
-  sourceType: text("source_type").notNull(),
-  usagePermission: text("usage_permission").notNull(),
-  embedding: text("embedding"),
-  localFeatures: text("local_features"),
-  embeddingVersion: text("embedding_version"),
-  featureVersion: text("feature_version"),
-  createdAt: integer("created_at").notNull(),
-});
-
-/** 관리자 pairwise 라벨 (1=A 우세, 0.5=비슷, 0=B 우세). */
-export const trainingPairs = sqliteTable("training_pairs", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  sampleAId: text("sample_a_id").notNull(),
-  sampleBId: text("sample_b_id").notNull(),
-  label: real("label").notNull(),
-  createdAt: integer("created_at").notNull(),
-});
-
-/** 학습 모델 artifact registry. active=1인 행이 최대 1개(원자 교체). */
-export const learnedModels = sqliteTable("learned_models", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  modelVersion: text("model_version").notNull().unique(),
-  artifact: text("artifact").notNull(),
-  status: text("status").notNull(),
-  active: integer("active").notNull().default(0),
-  createdAt: integer("created_at").notNull(),
-});
-
 /** 장기기록 사진 (과거/현재). 일일 checks·baseline과 완전히 분리되며
  * 어떤 기준선 계산도 이 테이블을 읽지 않는다 (baseline 오염 금지).
  * 사진은 저장 동의(photoStorage) 후에만, 다운스케일 JPEG로만 보관한다.

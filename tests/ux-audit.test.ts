@@ -10,10 +10,6 @@ import {
   type StyleColorContext,
   type StylingProfile,
 } from "../server/src/shared/advisor";
-import {
-  initialVisionJobState,
-  visionJobReducer,
-} from "../server/src/shared/vision";
 
 const features = (): AdvisorFeatureInput => ({
   zByFeature: { underEyeDiff: -1.5, redness: -1.2, eyeOpenness: -1.1 },
@@ -116,34 +112,6 @@ describe("UX audit regressions", () => {
     const { now } = tierRecommendations(advice.recommendations);
     const cats = now.map((r) => r.category);
     if (cats.length === 3) expect(new Set(cats).size).toBeGreaterThan(1);
-  });
-
-  test("수동 Vision 재시도는 자동 상한 이후에도 허용된다", () => {
-    let s = visionJobReducer(initialVisionJobState, {
-      type: "local_started",
-      measurementId: "m-test-1234",
-    });
-    s = visionJobReducer(s, { type: "local_ready", consent: true });
-    for (let i = 0; i < 2; i++) {
-      s = visionJobReducer(s, {
-        type: "vision_dispatched",
-        measurementId: "m-test-1234",
-      });
-      s = visionJobReducer(s, {
-        type: "vision_failed",
-        measurementId: "m-test-1234",
-      });
-      s = visionJobReducer(s, {
-        type: "vision_retry",
-        measurementId: "m-test-1234",
-      });
-    }
-    // 자동 재시도 상한 도달 상태에서도 수동 재시도는 pending으로 간다
-    const manual = visionJobReducer(
-      { ...s, phase: "VISION_FAILED" },
-      { type: "vision_retry", measurementId: "m-test-1234", manual: true },
-    );
-    expect(manual.phase).toBe("VISION_PENDING");
   });
 
   test("원인 확정 문구가 일반 화면 소스에 없다", () => {

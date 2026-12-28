@@ -15,9 +15,12 @@ const claimsSchema = z.object({
     const evaluation = value as EvaluationSnapshot | null;
     return evaluation?.version === SNAPSHOT_VERSION && Array.isArray(evaluation.adviceMetrics) &&
       Array.isArray(evaluation.rules) && Array.isArray(evaluation.limitations) &&
-      !!evaluation.features && !!(evaluation.canonical ?? evaluation.shadow);
+      !!evaluation.features && (evaluation.engine === "basic"
+        ? evaluation.scoring?.finalScore === evaluation.score && !!evaluation.scoring
+        : !!(evaluation.canonical ?? evaluation.shadow));
   }),
   profile: z.object({}).passthrough().transform(normalizeStylingProfile).nullable(),
+  epoch: z.number().int().nonnegative().optional(),
   revision: z.number().int().nonnegative().nullable(),
   // 미저장 평가를 다른 인스턴스에서 분석한 뒤 명시 저장할 때 원래 측정과 대조한다.
   payloadHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -26,7 +29,7 @@ const claimsSchema = z.object({
 }).strict();
 
 type Claims = z.infer<typeof claimsSchema>;
-type Input = Pick<Claims, "principalId" | "measurementId" | "imageHash" | "evaluation" | "profile" | "revision" | "payloadHash">;
+type Input = Pick<Claims, "principalId" | "measurementId" | "imageHash" | "evaluation" | "profile" | "revision" | "epoch" | "payloadHash">;
 
 // 서버 전용. 서명된 본문은 클라이언트에서도 읽을 수 있으므로 사진과 인증 토큰은 넣지 않는다.
 export function createContentSnapshots(secret: string | undefined) {

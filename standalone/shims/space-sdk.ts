@@ -50,16 +50,10 @@ export interface Ctx {
   requestSignal?: AbortSignal;
   viewer: Viewer | null | undefined;
   contentSnapshots?: ContentSnapshots;
-  /**
-   * NEUJOH_ENGINE으로 선택된 채점 엔진 (standalone app.ts가 주입).
-   * 없으면 legacy로 본다 — learned/prototype 점수는 명시 설정 시에만.
-   */
-  neujohEngine?: "legacy" | "prototype" | "learned";
   db<TSchema extends Record<string, unknown> = Record<string, never>>(): SpaceDb<TSchema>;
   invalidateQueries(): void;
   inference: {
     modelIdentity?: string;
-    luna?: boolean;
     complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T>;
   };
 }

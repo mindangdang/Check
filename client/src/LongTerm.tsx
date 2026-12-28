@@ -1,14 +1,14 @@
 // 장기기록 비교 UI: 과거 사진 vs 현재 사진.
 //
 // - 과거 사진은 일일 통계·baseline에 반영되지 않는다 (서버 분리 테이블).
-// - 동의 분리: 저장 동의(필수) / 학습 동의(선택, 기본 꺼짐) /
-//   VLM 비교 동의(비교 시점). 채점 전송 동의와도 별개다.
+// - 동의 분리: 저장 동의(필수) /
+//   VLM 비교 동의(비교 시점). 기존 학습 동의는 표시용으로만 유지한다.
 // - 질문은 정확히 세 가지. 결과 순서: 핵심답변 → 변화 TOP3 →
 //   개선 → 촬영 조건 차이.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { loadImageFileWithInfo } from "./face/imageFile";
-import { canvasToJpegBase64 } from "./inferenceClient";
+import { canvasToJpegBase64 } from "./image";
 import {
   LONGTERM_QUESTIONS,
   photoDateLabel,
@@ -53,7 +53,9 @@ const ATTRIBUTION_LABEL: Record<string, string> = {
 export function LongTermSection({
   toast,
   guest,
+  withdrawalEpoch,
 }: {
+  withdrawalEpoch: number;
   toast: (m: string) => void;
   guest: boolean;
 }) {
@@ -75,10 +77,20 @@ export function LongTermSection({
   const currentInput = useRef<HTMLInputElement>(null);
   const replaceInput = useRef<HTMLInputElement>(null);
 
+  const epoch = useRef(withdrawalEpoch);
+  useLayoutEffect(() => {
+    epoch.current = withdrawalEpoch;
+    setComparisons([]);
+    setResult(null);
+    setVlmConsent(false);
+  }, [withdrawalEpoch]);
+
   const reload = useCallback(async () => {
+    const requestedAt = epoch.current;
     if (guest) return;
     try {
       const r = await api.listLongTermPhotos({});
+      if (requestedAt !== epoch.current) return;
       setPhotos(r.photos);
       setComparisons(r.comparisons);
     } catch {
@@ -260,6 +272,7 @@ export function LongTermSection({
     }
     setBusy(true);
     try {
+      const requestedAt = epoch.current;
       const r = await api.compareLongTerm({
         questionId,
         pastPhotoId: pastId,
@@ -267,6 +280,7 @@ export function LongTermSection({
         vlmConsent: true,
         vlmConsentVersion: VLM_CONSENT_VERSION,
       });
+      if (requestedAt !== epoch.current) return;
       setResult(r);
       await reload();
     } catch (e) {
@@ -451,12 +465,9 @@ export function LongTermSection({
             <input
               type="checkbox"
               checked={photo.trainingConsent}
-              disabled={busy}
-              onChange={(e) =>
-                void updateMeta(photo, { trainingConsent: e.target.checked })
-              }
+              disabled
             />
-            학습 사용 동의
+            학습 사용 종료
           </label>
           <div className="row">
             <button
@@ -615,17 +626,9 @@ export function LongTermSection({
                     <input
                       type="checkbox"
                       checked={item.trainingConsent}
-                      onChange={(e) =>
-                        setPending((prev) =>
-                          prev.map((p) =>
-                            p.key === item.key
-                              ? { ...p, trainingConsent: e.target.checked }
-                              : p,
-                          ),
-                        )
-                      }
+                      disabled
                     />
-                    학습 사용 동의 (선택)
+                    학습 사용 종료
                   </label>
                   <button
                     type="button"
