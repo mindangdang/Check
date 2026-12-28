@@ -199,6 +199,7 @@ export function countOccurrences(source: string, needle: string): number {
 // 각 항목은 Owner 지시로 확정된 화면 계약이다. 근거는 복기 문서 참조.
 const REQUIRED: { file: string; source: string; needle: string; count: number; why: string }[] = [
   { file: "App.tsx", source: app, needle: '["오류", vlmFailure ? JSON.stringify', count: 1, why: "PR #30 Owner 요청 — 실행 환경 진단에 VLM 실패 원인 표시" },
+  { file: "App.tsx", source: app, needle: "AI 맞춤 동의 철회</span>", count: 1, why: "Owner 요청으로 내 데이터에서 AI 맞춤 OFF와 동의 철회를 분리" },
   // 의미 계약 중심: JSX 줄바꿈·클래스 순서·구현 문자열 차이는 실패로 보지 않는다.
   { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },

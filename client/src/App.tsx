@@ -1,4 +1,4 @@
-import { scoringIdentity, VLM_CATEGORY_LABELS, VLM_CATEGORY_WEIGHTS } from "../../server/src/shared/vlmEngine";
+import { ruleOnlyScore, scoringIdentity, VLM_CATEGORY_LABELS, VLM_CATEGORY_WEIGHTS } from "../../server/src/shared/vlmEngine";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
@@ -270,6 +270,19 @@ function forecastFor(r: DisplayResult) {
     poseQuality: r.poseQuality,
     confidence: r.confidence,
   });
+}
+
+// 철회 직후에는 서버 재조회 전에도 기존 측정의 규칙 점수만 사용한다.
+function withoutAi<T extends CheckRecord | DisplayResult>(record: T): T {
+  if (record.enhancedScore != null || ("visionStatus" in record && ["ready", "partial"].includes(record.visionStatus))) {
+    record = { ...record, enhancedScore: null, categoryScores: null };
+  }
+  const evaluation = record.evaluation;
+  if (!evaluation?.scoring) return record;
+  const { ruleScore, configVersion, scoringVersion } = evaluation.scoring;
+  const restored = { ...evaluation, score: ruleScore, scoring: ruleOnlyScore(ruleScore, configVersion, scoringVersion) };
+  delete restored.analysisKey;
+  return { ...record, score: ruleScore, evaluation: restored };
 }
 
 function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResult) {
@@ -563,9 +576,10 @@ export function App() {
   );
   const data = useQuery({
     queryKey: ["checks"],
-    queryFn: () => api.listChecks({ limit: 60 }),
+    queryFn: ({ signal }) => api.listChecks({ limit: 60 }, { signal }),
     enabled: !guestSession,
   });
+  const withdrawalEpoch = useRef(0);
   const [extraChecks, setExtraChecks] = useState<CheckRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -599,7 +613,9 @@ export function App() {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     try {
+      const epoch = withdrawalEpoch.current;
       const page = await api.listChecks({ limit: 60, cursor: nextCursor });
+      if (epoch !== withdrawalEpoch.current) return;
       setExtraChecks((prev) => [...prev, ...page.checks]);
       setNextCursor(page.nextCursor);
     } catch {
@@ -651,14 +667,24 @@ export function App() {
     __OEMO_CONFIG__?: { visionConfigured?: boolean; visionMaxEdge?: number };
   }).__OEMO_CONFIG__;
   const visionConfigured = visionConfig?.visionConfigured !== false;
-  // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
-  const [visionConsent, setVisionConsent] = useState<boolean>(() => {
+  // 기존 동의 키는 유지하고, 새 분석을 실행할지 여부는 별도 설정으로 관리한다.
+  const [visionConsent, setVisionConsent] = useState(() => {
     try {
       return window.localStorage.getItem("oemo-vision-consent") === "1";
     } catch {
       return false;
     }
   });
+  const [aiEnabled, setAiEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem("oemo-ai-enabled") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const aiOn = visionConfigured && visionConsent && aiEnabled;
+  const [confirmWithdrawal, setConfirmWithdrawal] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
   const [scoringConsent, setScoringConsent] = useState<boolean>(() => {
     try {
@@ -679,10 +705,12 @@ export function App() {
   }, []);
   const [inferenceError, setInferenceError] = useState<string | null>(null);
   const inferenceSeqRef = useRef(0);
-  const toggleVisionConsent = useCallback((next: boolean) => {
-    setVisionConsent(next);
+  const toggleAi = useCallback((next: boolean) => {
+    setAiEnabled(next);
+    if (next) setVisionConsent(true);
     try {
-      window.localStorage.setItem("oemo-vision-consent", next ? "1" : "0");
+      if (next) window.localStorage.setItem("oemo-vision-consent", "1");
+      window.localStorage.setItem("oemo-ai-enabled", next ? "1" : "0");
     } catch {
       /* 저장 실패 시 세션 내 설정으로만 유지 */
     }
@@ -705,7 +733,7 @@ export function App() {
   } | null>(null);
   const adviceRequest = useRef<AbortController | null>(null);
   const [pageSuspended, setPageSuspended] = useState(false);
-  const withdrawal = useRef<Promise<void> | null>(null);
+  const withdrawal = useRef(false);
   const refreshedSnapshot = useRef<{ original: string; profile: string; token: string; revision: number } | null>(null);
   const cancelAdvice = useCallback(() => {
     adviceRequest.current?.abort();
@@ -1387,10 +1415,12 @@ export function App() {
         try {
           const preview = stylingOnly || !autoSave;
           const snapshotProfile = JSON.stringify(profileRef.current);
+          const epoch = withdrawalEpoch.current;
           const canonical = preview ? await api.evaluateCheck({ ...pendingSave, preview: true })
             : await saveMutation.mutateAsync(pendingSave);
           if (seq !== inferenceSeqRef.current) return;
           const check = canonical.preview ?? canonical.check;
+          if (epoch !== withdrawalEpoch.current) return;
           if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
@@ -1399,7 +1429,7 @@ export function App() {
               ...prev,
               result: fromRecord(check),
               signedSnapshot: canonical.signedSnapshot,
-              snapshotInput: canonical.signedSnapshot ? pendingSave : undefined,
+              snapshotInput: pendingSave,
               snapshotProfile,
               saved: !preview && !canonical.keptExisting && check.score != null,
               awaitingSaveConfirm: !stylingOnly && !autoSave && check.score != null,
@@ -1471,14 +1501,16 @@ export function App() {
     try {
       const targetId = session.measurementId;
       const snapshotProfile = JSON.stringify(profileRef.current);
+      const epoch = withdrawalEpoch.current;
       const canonical = await saveMutation.mutateAsync(session.pendingSave);
+      if (epoch !== withdrawalEpoch.current) return;
       setSession((prev) =>
         prev && prev.measurementId === targetId
           ? {
               ...prev,
               result: fromRecord(canonical.preview ?? canonical.check),
               signedSnapshot: canonical.signedSnapshot,
-              snapshotInput: canonical.signedSnapshot ? session.pendingSave ?? undefined : undefined,
+              snapshotInput: session.pendingSave ?? undefined,
               snapshotProfile,
               saved: !canonical.keptExisting && canonical.check.score != null,
               keptExisting: canonical.keptExisting,
@@ -2082,7 +2114,7 @@ export function App() {
 
   const historyAnalysis = useQuery({
     queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision],
-    enabled: !!viewingRecord?.measurementId && !guestSession,
+    enabled: !!viewingRecord?.measurementId && !guestSession && !withdrawing,
     queryFn: ({ signal }) => api.getContentAnalysis({
       measurementId: viewingRecord!.measurementId!, revision: viewingRecord!.revision,
     }, { signal }),
@@ -2382,27 +2414,25 @@ export function App() {
     updateDraft(patch as Partial<StylingProfile>);
   };
   const clearAiResults = useCallback(() => {
+    withdrawalEpoch.current++;
     cancelAdvice();
+    refreshedSnapshot.current = null;
     setVlmFailure(null);
     setContent(null);
-    setViewingId(null);
-    queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
     setStylingBefore(null);
-    setSession(prev => {
-      if (!prev?.result.evaluation?.analysisKey) return prev;
-      const evaluation = { ...prev.result.evaluation };
-      const ruleScore = evaluation.scoring?.ruleScore ?? evaluation.score;
-      const deleted = evaluation.scoring?.scoringMode === "hybrid";
-      delete evaluation.analysisKey;
-      delete evaluation.scoring;
-      return { ...prev, saved: !deleted && prev.saved, snapshotProfile: undefined,
-        result: { ...prev.result, evaluation: { ...evaluation, score: ruleScore }, score: ruleScore } };
-    });
+    setShareOpen(false);
+    void queryClient.cancelQueries({ queryKey: ["checks"] });
+    queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
+    setExtraChecks([]);
+    setSession(prev => prev && ({
+      ...prev, result: withoutAi(prev.result), snapshotProfile: undefined,
+    }));
     queryClient.setQueryData<typeof data.data>(["checks"], prev => prev && ({
-      ...prev, checks: prev.checks.filter(c => c.evaluation?.scoring?.scoringMode !== "hybrid"),
+      ...prev, checks: prev.checks.map(withoutAi),
     }));
   }, [cancelAdvice, queryClient]);
   const handleAiToggle = (next: boolean) => {
+    if (withdrawing) return;
     if (guestSession && next) {
       toast("AI 맞춤 분석은 로그인 후 이용할 수 있어요. 기본 분석은 지금 바로 가능해요");
       return;
@@ -2411,20 +2441,55 @@ export function App() {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
       return;
     }
-    toggleVisionConsent(next);
+    toggleAi(next);
     if (!next) {
-      clearAiResults();
-      if (!guestSession) {
-        const pending = api.cancelVisionAnalysis({ withdrawAll: true })
-          .then(() => void invalidate())
-          .catch(() => toast("서버의 분석 기록 삭제를 다시 시도해주세요."));
-        withdrawal.current = pending;
-        void pending.then(() => {
-          if (withdrawal.current === pending) withdrawal.current = null;
-        });
-      }
+      cancelAdvice();
+      setContent(prev => prev?.analysis ? prev : null);
+      setVlmFailure(null);
     }
   };
+  const withdrawAiConsent = async () => {
+    if (guestSession || withdrawal.current || withdrawing) return;
+    withdrawal.current = true;
+    setWithdrawing(true);
+    handleAiToggle(false);
+    setVisionConsent(false);
+    clearAiResults();
+    try {
+      window.localStorage.setItem("oemo-vision-consent", "withdrawing");
+    } catch {
+      /* 저장 실패 시 세션 내 설정으로만 유지 */
+    }
+    try {
+      const result = await api.cancelVisionAnalysis({ withdrawAll: true });
+      if (!result.ok || !result.applied) throw new Error("WITHDRAWAL_FAILED");
+      setConfirmWithdrawal(false);
+      toast("AI 분석을 삭제하고 기존 기록을 규칙 점수로 복원했어요.");
+    } catch {
+      toast("AI 동의 철회를 완료하지 못했어요. 다시 시도해주세요.");
+    } finally {
+      try {
+        window.localStorage.setItem("oemo-vision-consent", "0");
+      } catch {
+        /* 저장 실패 시 세션 내 설정으로만 유지 */
+      }
+      await queryClient.cancelQueries({ queryKey: ["checks"] });
+      withdrawal.current = false;
+      setWithdrawing(false);
+      void invalidate();
+    }
+  };
+  // 다른 탭에서 확정하거나 철회한 결과는 같은 측정의 최신 서버 revision으로 교체한다.
+  useLayoutEffect(() => {
+    if (!session?.saved || withdrawing) return;
+    const latest = checks.find(row => row.measurementId === session.measurementId);
+    if (!latest || latest.revision <= (session.result.revision ?? 0)) return;
+    cancelAdvice();
+    setContent(null);
+    setSession(prev => prev?.measurementId === latest.measurementId && latest.revision > (prev.result.revision ?? 0)
+      ? { ...prev, result: fromRecord(latest), snapshotProfile: undefined }
+      : prev);
+  }, [checks, session?.saved, session?.measurementId, session?.result.revision, withdrawing, cancelAdvice]);
   const resultActive = tab === "home" && resultOpen && !devRoute && viewingId == null &&
     !cameraOpen && !cameraOpening && !busy;
   const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256;
@@ -2449,14 +2514,6 @@ export function App() {
     setVlmFailure(null);
   }, [sessionMeasurementId, session?.signedSnapshot, imageHash, desiredStyle, cancelAdvice]);
   useLayoutEffect(() => {
-    if (!visionConsent) {
-      refreshedSnapshot.current = null;
-      setSession(prev => prev?.snapshotProfile !== undefined ? { ...prev, snapshotProfile: undefined } : prev);
-      setContent(null);
-      setVlmFailure(null);
-    }
-  }, [visionConsent]);
-  useLayoutEffect(() => {
     const leave = () => {
       cancelAdvice();
       setContent(prev => prev?.busy ? null : prev);
@@ -2467,11 +2524,19 @@ export function App() {
     };
     const show = () => setPageSuspended(false);
     const syncConsent = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== "oemo-vision-consent") return;
+      if (event.key === "oemo-ai-enabled" || event.key === null) {
+        setAiEnabled(event.newValue === "1");
+        if (event.newValue !== "1") {
+          cancelAdvice();
+          setContent(prev => prev?.analysis ? prev : null);
+        }
+      }
+      if (event.key !== "oemo-vision-consent" && event.key !== null) return;
+      setVisionConsent(event.newValue === "1");
       if (event.newValue === "1") return;
       clearAiResults();
-      setVisionConsent(false);
-      void invalidate();
+      setWithdrawing(event.newValue === "withdrawing");
+      if (event.newValue !== "withdrawing") void invalidate();
     };
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", show);
@@ -2482,7 +2547,7 @@ export function App() {
       window.removeEventListener("storage", syncConsent);
       leave();
     };
-  }, [available, visionConsent, cancelAdvice, clearAiResults, invalidate]);
+  }, [available, aiOn, cancelAdvice, clearAiResults, invalidate]);
   const categoryEvidence = viewingRecord ? historyAnalysis.data?.categories
     : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null;
   const sharedAdvice: SharedAdvice = {
@@ -2491,11 +2556,11 @@ export function App() {
       : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
     busy: viewingRecord ? historyAnalysis.isFetching : content?.busy ?? false,
     error: viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
-    consent: visionConsent,
+    consent: aiOn,
     available,
     onConsent: handleAiToggle,
     request: () => {
-      if (!session?.imageBase64 || !visionConsent || !available || adviceRequest.current || retryingSaveRef.current ||
+      if (!session?.imageBase64 || !aiOn || !available || withdrawing || adviceRequest.current || retryingSaveRef.current ||
           content?.busy || content?.analysis) return;
       const { measurementId, imageBase64, signedSnapshot, snapshotInput } = session;
       const controller = new AbortController();
@@ -2511,14 +2576,13 @@ export function App() {
         try {
           let token = signedSnapshot;
           let expectedRevision = session.result.revision;
-          if (signedSnapshot && snapshotInput && session.snapshotProfile !== advicePreferences) {
+          if (snapshotInput && session.snapshotProfile !== advicePreferences && (signedSnapshot || !session.saved)) {
             const refreshed = refreshedSnapshot.current;
-            if (refreshed?.original === signedSnapshot && refreshed.profile === advicePreferences) {
+            if (refreshed && refreshed.original === signedSnapshot && refreshed.profile === advicePreferences) {
               token = refreshed.token;
               expectedRevision = refreshed.revision;
             } else {
               // 철회로 폐기한 서명과 이전 프로필의 서명은 저장 없이 다시 발급받는다.
-              await withdrawal.current;
               if (signal.aborted) return;
               const preview = await api.evaluateCheck({
                 ...snapshotInput, preview: true, expectedBaselineRevision: undefined,
@@ -2532,8 +2596,10 @@ export function App() {
               }
               expectedRevision = refreshedCheck.revision;
               token = preview.signedSnapshot;
-              if (!token) throw Object.assign(new Error("서명된 평가가 없어요."), { code: "SNAPSHOT_MISMATCH" });
-              refreshedSnapshot.current = { original: signedSnapshot, profile: advicePreferences, token, revision: expectedRevision };
+              if (signedSnapshot && !token) throw Object.assign(new Error("서명된 평가가 없어요."), { code: "SNAPSHOT_MISMATCH" });
+              if (signedSnapshot && token) {
+                refreshedSnapshot.current = { original: signedSnapshot, profile: advicePreferences, token, revision: expectedRevision };
+              }
             }
           }
           stage = "analyzeContent";
@@ -2611,11 +2677,10 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (visionConsent && available && !content && !adviceRequest.current) sharedAdvice.request();
+    if (aiOn && available && !content && !adviceRequest.current) sharedAdvice.request();
   });
   // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
   // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
-  const aiOn = visionConfigured && visionConsent;
   const aiNote = !visionConfigured
     ? "지금은 AI 맞춤 분석을 준비 중이에요"
     : guestSession && !aiOn
@@ -2629,9 +2694,9 @@ export function App() {
       role="switch"
       aria-checked={aiOn}
       aria-label="AI 맞춤 스타일링"
-      disabled={!visionConfigured && !visionConsent}
+      disabled={!visionConfigured || withdrawing}
       className="hr-ai-toggle"
-      onClick={() => handleAiToggle(!visionConsent)}
+      onClick={() => handleAiToggle(!aiOn)}
     >
       <span className="hr-ai-lbl">AI 맞춤</span>
       <span className="hr-ai-switch" aria-hidden="true" />
@@ -2676,8 +2741,8 @@ export function App() {
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        AI 맞춤 토글을 켜면 사진 한 장을 외부 AI에 보내 점수와 숨은 느좋력, TOP 3를 함께 분석해요.
-        AI 맞춤을 끄면 저장된 AI 분석과 혼합 점수가 적용된 기록 전체가 삭제돼요.
+        AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력, TOP 3를 분석하는 데 동의한 것으로 봐요.
+        끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요. 동의 철회는 MY의 내 데이터에서 할 수 있어요.
         서버 채점은 별도로 선택할 수 있어요.
       </p>
     </details>
@@ -3127,7 +3192,7 @@ export function App() {
             fiber를 매 렌더 새로 만들고 옛 DOM을 지우지 않아 박스 2·3이
             Orphan DOM으로 누적된다 (2026-12-27 실측 재현). */}
           {(viewingRecord || display.evaluation || display.score != null) && (
-            <ViralPanel key={`viral-${display.measurementId}`} advice={sharedAdvice} measurementId={display.measurementId}
+            <ViralPanel key={`viral-${display.measurementId}-${display.revision}`} advice={sharedAdvice} measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
               forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
@@ -3400,7 +3465,7 @@ export function App() {
           </button>
           {/* 7. 친구 대결 (결과 화면 맨 아래) */}
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
-            <ChallengeCard key={`challenge-${display.measurementId}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
+            <ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
         </>
       )}
@@ -3872,7 +3937,7 @@ export function App() {
               className="hr-last"
               onClick={() => {
                 if (session && todayDisplay?.score != null &&
-                    (!session.saved || (visionConsent && session.imageBase64 && !content))) {
+                    (!session.saved || (aiOn && session.imageBase64 && !content))) {
                   setResultOpen(true);
                 } else {
                   setTab("history");
@@ -4005,7 +4070,7 @@ export function App() {
       </header>
 
       <LongTermSection toast={toast} guest={guestSession} />
-      {!guestSession && <WrappedCard />}
+      {!guestSession && !withdrawing && <WrappedCard key={data.data?.baselineRevision} />}
 
       {viewingRecord && resultSection}
 
@@ -4457,6 +4522,29 @@ export function App() {
         <h2 id="dataTitle" className="mock-sec-title">
           내 데이터
         </h2>
+        {!guestSession && (
+          <>
+            <button type="button" className="mock-set-row mock-link-row"
+              aria-expanded={confirmWithdrawal} disabled={withdrawing}
+              onClick={() => setConfirmWithdrawal(value => !value)}>
+              <span className="mock-set-txt">
+                <span className="mock-set-t1">AI 맞춤 동의 철회</span>
+                <span className="mock-set-t2">AI 분석을 삭제하고 기존 기록은 규칙 점수로 복원해요</span>
+              </span>
+            </button>
+            {confirmWithdrawal && (
+              <div className="mock-confirm" role="alert">
+                <p>AI 맞춤 동의를 철회할까요? 저장된 AI 분석과 혼합 점수로 만든 대결 링크가 삭제돼요. 측정 기록은 남아요.</p>
+                <div className="mock-confirm-btns">
+                  <button type="button" className="mock-confirm-cancel" disabled={withdrawing}
+                    onClick={() => setConfirmWithdrawal(false)}>취소</button>
+                  <button type="button" className="mock-confirm-del" disabled={withdrawing}
+                    onClick={() => void withdrawAiConsent()}>{withdrawing ? "철회 중…" : "동의 철회하기"}</button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
         <button
           type="button"
           className="mock-set-row mock-link-row"
@@ -4662,8 +4750,8 @@ export function App() {
               심화 분석을 요청하면 추천 결과도 저장해요.
             </li>
             <li>
-              <b>AI 맞춤 분석</b> — 동의 후 직접 요청할 때만 사진 한 장을 외부 AI에 전송해요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
-              동의가 철회되고 AI 분석과 혼합 점수가 적용된 기록 전체가 삭제돼요.
+              <b>AI 맞춤 분석</b> — AI 맞춤을 켜면 사진 한 장을 외부 AI에 보내 분석해요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요.
+              토글을 끄면 새 분석만 중단돼요. MY의 내 데이터에서 동의를 철회하면 AI 분석을 삭제하고 혼합 점수를 측정 당시의 규칙 점수로 복원해요.
             </li>
             <li>
               <b>개인화 취향</b> — 성별·분위기·관심 영역과 추천 피드백은

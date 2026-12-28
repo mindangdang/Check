@@ -24,18 +24,27 @@ export const HYBRID_CONFIG = {
   weights: { rule: 0.3, vlm: 0.7 },
 } as const;
 
+export function ruleOnlyScore(ruleScore: number | null, configVersion: string,
+  scoringVersion = HYBRID_CONFIG.version as string) {
+  return {
+    ruleScore, vlmScore: null, appliedWeights: { rule: 1, vlm: 0 },
+    finalScore: ruleScore, scoringMode: "rule_only" as const,
+    scoringVersion, configVersion,
+    vlmModel: null, rubricVersion: null, vlmStatus: "not_requested" as const,
+  };
+}
+
 export function representativeScore(ruleScore: number | null, configVersion: string,
   vlm?: { score: number | null; model: string; status: "complete" | "partial" | "unassessable" }) {
+  const base = ruleOnlyScore(ruleScore, configVersion + ":" + HYBRID_CONFIG.version);
   const vlmScore = vlm?.status === "complete" ? vlm.score : null;
   const hybrid = ruleScore != null && vlmScore != null && ruleScore >= 0 && ruleScore <= 100 &&
     vlmScore >= 0 && vlmScore <= 100;
-  const appliedWeights = hybrid ? HYBRID_CONFIG.weights : { rule: 1, vlm: 0 };
+  const appliedWeights = hybrid ? HYBRID_CONFIG.weights : base.appliedWeights;
   return {
-    ruleScore, vlmScore, appliedWeights,
+    ...base, vlmScore, appliedWeights,
     finalScore: hybrid ? Math.round(ruleScore * appliedWeights.rule + vlmScore * appliedWeights.vlm) : ruleScore,
     scoringMode: hybrid ? "hybrid" as const : "rule_only" as const,
-    scoringVersion: HYBRID_CONFIG.version,
-    configVersion: configVersion + ":" + HYBRID_CONFIG.version,
     vlmModel: vlm?.model ?? null,
     rubricVersion: vlm ? VLM_RUBRIC_VERSION : null,
     vlmStatus: vlm?.status ?? "not_requested" as const,

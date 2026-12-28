@@ -69,7 +69,7 @@ import {
   VLM_PROMPT_VERSION,
   VLM_RUBRIC_VERSION,
   buildVlmPrompt,
-  computeVlmScore, representativeScore, scoringIdentity,
+  computeVlmScore, representativeScore, ruleOnlyScore, scoringIdentity,
   normalizeVisionEvaluation,
 } from "./shared/vlmEngine";
 import {
@@ -631,7 +631,7 @@ async function savedContent(ctx: Ctx, evaluation: EvaluationSnapshot): Promise<C
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
 const previews = new Map<string, {
-  evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentResult>;
+  id: string; evaluation: EvaluationSnapshot; payloadHash: string; analyses: Map<string, ContentResult>;
   settled?: { evaluation: EvaluationSnapshot; result: ContentResult };
 }>();
 function previewKey(ctx: Ctx, measurementId: string) {
@@ -649,7 +649,7 @@ function clearPreviews(ctx: Ctx) {
  * 저장된 기록이 있으면 DB 상태(pending->running revision guard)가
  * 1차 claim이고, 이 맵은 기록 없는 세션까지 덮는 프로세스 내 claim이다.
  */
-const visionInFlight = new Map<string, number>();
+const visionInFlight = new Map<string, { startedAt: number; cancelled: boolean }>();
 const VISION_CLAIM_STALE_MS = 180_000;
 
 interface ParsedRow {
@@ -2073,7 +2073,7 @@ const evaluateCheck = defineAction({
       const preview = () => {
         if (args.measurementId && evaluation.imageSha256 && ctx.viewer?.museId) {
           const key = previewKey(ctx, args.measurementId);
-          const entry = { evaluation: reuse ? previewEntry!.evaluation : evaluation, payloadHash,
+          const entry = { id: crypto.randomUUID(), evaluation: reuse ? previewEntry!.evaluation : evaluation, payloadHash,
             analyses: new Map<string, ContentResult>(), settled: reuse };
           if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
           previews.set(key, entry);
@@ -3269,15 +3269,18 @@ export const Actions = {
     async handler(ctx, args) {
       requireOwner(ctx);
       const claimKey = `${ctx.viewer?.museId ?? ""}:${args.measurementId}`;
-      const claimedAt = visionInFlight.get(claimKey);
-      if (claimedAt && Date.now() - claimedAt < VISION_CLAIM_STALE_MS) {
+      const active = visionInFlight.get(claimKey);
+      if (active && Date.now() - active.startedAt < VISION_CLAIM_STALE_MS) {
         fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
       }
-      visionInFlight.set(claimKey, Date.now());
+      const claim = { startedAt: Date.now(), cancelled: false };
+      visionInFlight.set(claimKey, claim);
       try {
-        return await runVisionAnalysis(ctx, args);
+        const result = await runVisionAnalysis(ctx, args);
+        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+        return result;
       } finally {
-        visionInFlight.delete(claimKey);
+        if (visionInFlight.get(claimKey) === claim) visionInFlight.delete(claimKey);
       }
 
       async function runVisionAnalysis(
@@ -3390,6 +3393,9 @@ export const Actions = {
               : null;
           if (snap && v3) {
             const status = v3.visionAnalysisStatus;
+            if (claim.cancelled || status === "cancelled") {
+              return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
+            }
             const claimedAt =
               typeof v3.visionClaimedAt === "number" ? v3.visionClaimedAt : 0;
             if (
@@ -3651,23 +3657,8 @@ export const Actions = {
             snap && typeof snap.v3 === "object" && snap.v3
               ? (snap.v3 as Record<string, unknown>)
               : null;
-          if (v3 && v3.visionAnalysisStatus === "cancelled") {
-            // 분석 중 동의 철회: 결과를 기록에 적용하지 않는다
-            const combined = combineVisionScore(local, rubric);
-            return {
-              advisorVersion: ADVISOR_VERSION,
-              rubricVersion: RUBRIC_VERSION,
-              visionModelVersion: VISION_MODEL_VERSION,
-              promptVersion: VISION_PROMPT_VERSION,
-              advice,
-              rubric,
-              categoryScores: combined.categories,
-              enhancedScore: null,
-              complete: false,
-              visionStatus: "cancelled" as const,
-              persisted: false,
-              record: parseRow(row).record,
-            };
+          if (v3 && (claim.cancelled || v3.visionAnalysisStatus === "cancelled" || row.revision !== claimRevision)) {
+            return fail("VISION_CANCELLED", "평가 기록이나 동의가 변경됐어요.");
           }
           if (snap && v3) {
             const visualRaw =
@@ -3722,6 +3713,7 @@ export const Actions = {
                     : v3.scoreKind === "learned"
                       ? "learned"
                       : "basic",
+                localCategories: local,
                 enhancedScore: combined.enhancedScore,
                 categoryScores: combined.categories,
                 visionCategories: combined.visionCategories,
@@ -3753,17 +3745,10 @@ export const Actions = {
                 ),
               )
               .returning();
-            if (updated.length) {
-              persisted = true;
-              record = parseRow(updated[0] as CheckRow).record;
-              ctx.invalidateQueries();
-            } else {
-              const [current] = await db
-                .select()
-                .from(schema.checks)
-                .where(eq(schema.checks.id, row.id));
-              record = current ? parseRow(current).record : null;
-            }
+            if (!updated.length) return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
+            persisted = true;
+            record = parseRow(updated[0] as CheckRow).record;
+            ctx.invalidateQueries();
             return {
               advisorVersion: ADVISOR_VERSION,
               rubricVersion: RUBRIC_VERSION,
@@ -3857,11 +3842,12 @@ export const Actions = {
         fail("INVALID_IMAGE", "JPEG 또는 PNG 이미지만 분석할 수 있어요.");
       }
       const claimKey = `${ctx.viewer?.museId ?? ""}:vlm:${args.measurementId}`;
-      const claimedAt = visionInFlight.get(claimKey);
-      if (claimedAt && Date.now() - claimedAt < VISION_CLAIM_STALE_MS) {
+      const active = visionInFlight.get(claimKey);
+      if (active && Date.now() - active.startedAt < VISION_CLAIM_STALE_MS) {
         fail("VISION_IN_PROGRESS", "같은 측정의 Vision 분석이 이미 진행 중이에요.");
       }
-      visionInFlight.set(claimKey, Date.now());
+      const claim = { startedAt: Date.now(), cancelled: false };
+      visionInFlight.set(claimKey, claim);
       try {
         const db = ctx.db<typeof schema>();
         const storedProfile = await loadStylingProfile(ctx);
@@ -3877,6 +3863,7 @@ export const Actions = {
           priorSnap && typeof priorSnap.vlm === "object" && priorSnap.vlm
             ? (priorSnap.vlm as Record<string, unknown>)
             : null;
+        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
         if (priorVlm && priorVlm.status === "ready" && priorVlm.result) {
           return priorVlm.result as {
             algorithmVersion: string; promptVersion: string; rubricVersion: string;
@@ -3943,6 +3930,7 @@ export const Actions = {
           ],
           timeout_secs: 30,
         });
+        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
         const evaluation = normalizeVisionEvaluation(raw);
         if (!evaluation) fail("VISION_FAILED", "AI 맞춤 분석 결과를 해석하지 못했어요.");
         const scored = computeVlmScore(evaluation);
@@ -3990,101 +3978,102 @@ export const Actions = {
               ),
             )
             .returning();
-          if (updated.length) {
-            result.persisted = true;
-            ctx.invalidateQueries();
-          }
+          if (!updated.length) return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
+          result.persisted = true;
+          ctx.invalidateQueries();
         }
+        if (claim.cancelled) return fail("VISION_CANCELLED", "동의가 철회되어 Vision 분석을 중단했어요.");
         return result;
       } finally {
-        visionInFlight.delete(claimKey);
+        if (visionInFlight.get(claimKey) === claim) visionInFlight.delete(claimKey);
       }
     },
   }),
 
   cancelVisionAnalysis: defineAction({
-    description:
-      "Vision 분석 동의를 철회한다. 아직 완료되지 않은 분석은 기록에 적용되지 않도록 cancelled 상태로 표시한다.",
-    request: z
-      .object({ measurementId: z.string().min(8).max(80).optional(), withdrawAll: z.literal(true).optional() })
-      .strict(),
+    description: "AI 맞춤 동의 철회 시 분석만 삭제하고 측정 당시의 규칙 점수를 복원한다.",
+    request: z.union([
+      z.object({ withdrawAll: z.literal(true) }).strict(),
+      z.object({ measurementId: z.string().min(8).max(80) }).strict(),
+    ]),
     response: z.object({ ok: z.boolean(), applied: z.boolean() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
-      if (args.withdrawAll) {
+      const measurementId = "measurementId" in args ? args.measurementId : undefined;
+      if (measurementId) {
+        if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId, measurementId);
+        previews.delete(previewKey(ctx, measurementId));
+      } else {
         clearPreviews(ctx);
-        const hybrid = sql`CASE WHEN json_valid(snapshot)
-          THEN json_extract(snapshot, '$.evaluation.scoring.scoringMode') = 'hybrid' END`;
-        const ids = sql`SELECT measurement_id FROM checks WHERE ${hybrid}`;
-        await db.batch([
-          db.delete(schema.canonicalInferenceResults).where(sql`measurement_id IN (${ids})`),
-          db.delete(schema.anchorBaseline).where(sql`EXISTS (SELECT 1 FROM checks WHERE ${hybrid}
-            AND CASE WHEN json_valid(anchor_baseline.snapshot) THEN date_key BETWEEN
-              json_extract(anchor_baseline.snapshot, '$.window.start')
-              AND json_extract(anchor_baseline.snapshot, '$.window.end') END)`),
-          db.delete(schema.checks).where(hybrid),
-          db.update(schema.checks).set({
-            revision: sql`${schema.checks.revision} + 1`,
-            snapshot: sql`CASE WHEN NOT json_valid(snapshot) THEN snapshot
-              WHEN json_extract(snapshot, '$.evaluation.analysisKey') IS NOT NULL
-              THEN json_remove(snapshot, '$.evaluation.analysisKey', '$.evaluation.scoring') ELSE snapshot END`,
-          }),
-          db.delete(schema.contentAnalyses),
-          bumpRevisionStatement(ctx, null),
-        ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
-        ctx.invalidateQueries();
-        return { ok: true, applied: true };
       }
-      if (!args.measurementId) return fail("INVALID_INPUT", "측정 기록을 선택해주세요.");
-      if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId, args.measurementId);
-      previews.delete(previewKey(ctx, args.measurementId));
-      const [row] = await db
-        .select()
-        .from(schema.checks)
-        .where(eq(schema.checks.measurementId, args.measurementId));
-      if (!row) return { ok: true, applied: false };
-      const snap = parseJsonField<Record<string, unknown> | null>(
-        row.snapshot,
-        null,
-      ).value;
-      const v3 =
-        snap && typeof snap.v3 === "object" && snap.v3
-          ? (snap.v3 as Record<string, unknown>)
-          : null;
-      if (!snap || !v3) {
-        return { ok: true, applied: false };
+
+      const ownerPrefix = `${ctx.viewer?.museId ?? ""}:`;
+      for (const [key, claim] of visionInFlight) {
+        const matches = measurementId
+          ? key === ownerPrefix + measurementId || key === ownerPrefix + "vlm:" + measurementId
+          : key.startsWith(ownerPrefix);
+        if (matches) claim.cancelled = true;
       }
-      const evaluation = parseRow(row).record.evaluation;
-      if (evaluation?.scoring?.scoringMode === "hybrid") {
-        await Actions.deleteCheck.handler(ctx, { id: row.id });
-        return { ok: true, applied: true };
-      }
-      if (evaluation?.analysisKey) {
-        delete evaluation.analysisKey;
-        delete evaluation.scoring;
-        snap.evaluation = evaluation;
-      }
-      const nextSnap = {
-        ...snap,
-        v3: { ...v3, visionAnalysisStatus: "cancelled" },
-      };
-      const updated = await db
-        .update(schema.checks)
-        .set({
-          snapshot: JSON.stringify(nextSnap),
-          revision: sql`${schema.checks.revision} + 1`,
+
+      // 같은 트랜잭션 안에서 최신 snapshot을 읽는다. 분석이 먼저 저장됐으면
+      // 그 점수를 복원하고, 철회가 먼저 끝났으면 이전 revision의 쓰기를 차단한다.
+      const scoring = sql`json_extract(snapshot, '$.evaluation.scoring')`;
+      // 손상된 혼합 기록은 임의 점수로 대체하지 않는다. score의 NOT NULL 제약이 batch를 롤백한다.
+      const ruleScore = sql`CASE WHEN json_type(snapshot, '$.evaluation.scoring.ruleScore') IN ('integer', 'real')
+        AND json_extract(snapshot, '$.evaluation.scoring.ruleScore') BETWEEN 0 AND 100
+        THEN json_extract(snapshot, '$.evaluation.scoring.ruleScore') END`;
+      const hybrid = sql`json_extract(snapshot, '$.evaluation.scoring.scoringMode') = 'hybrid'`;
+      const restored = sql`json_set(json(${JSON.stringify(ruleOnlyScore(null, ""))}),
+        '$.ruleScore', ${ruleScore}, '$.finalScore', ${ruleScore},
+        '$.scoringVersion', json_extract(${scoring}, '$.scoringVersion'),
+        '$.configVersion', json_extract(${scoring}, '$.configVersion'))`;
+      const cleaned = sql`json_remove(snapshot, '$.evaluation.analysisKey', '$.vlm',
+        '$.v3.visionCategories', '$.v3.generalizedScore', '$.v3.visionModelVersion',
+        '$.v3.visionCompletedAt', '$.v3.visionClaimedAt', '$.v3.rubric', '$.v3.advice',
+        '$.v3.enhancedScore')`;
+      const withoutVision = sql`CASE
+        WHEN json_extract(snapshot, '$.v3.visionAnalysisStatus') IN ('ready', 'partial')
+          OR json_extract(snapshot, '$.v3.visionCategories') IS NOT NULL
+        THEN json_set(${cleaned}, '$.v3.visionAnalysisStatus', 'cancelled',
+          '$.v3.categoryScores', json_extract(snapshot, '$.v3.localCategories'))
+        WHEN json_extract(snapshot, '$.v3.visionAnalysisStatus') IN ('running', 'pending')
+        THEN json_set(${cleaned}, '$.v3.visionAnalysisStatus', 'cancelled')
+        ELSE ${cleaned} END`;
+      const scope = measurementId ? eq(schema.checks.measurementId, measurementId) : undefined;
+      const prefix = measurementId ? measurementId + ":" : "";
+      const cacheScope = measurementId ? sql`substr(cache_key, 1, ${prefix.length}) = ${prefix}` : undefined;
+      // 대결에는 측정 ID가 없으므로 혼합 점수의 비교 식별자로만 공유 정보를 정리한다.
+      const hybridShare = (model: typeof schema.viralChallenges.modelVersion | typeof schema.viralChallenges.challengerModelVersion) =>
+        sql`CASE WHEN json_valid(${model}) THEN json_extract(${model}, '$[1]') LIKE '["hybrid",%' END`;
+      const statements: BatchItem<"sqlite">[] = [
+        db.update(schema.checks).set({
+          score: sql`CASE WHEN json_valid(snapshot) THEN CASE WHEN ${hybrid} THEN ${ruleScore} ELSE score END ELSE score END`,
+          snapshot: sql`CASE WHEN NOT json_valid(snapshot) THEN snapshot
+            WHEN ${hybrid} OR json_extract(${scoring}, '$.vlmStatus') IN ('complete', 'partial', 'unassessable')
+            THEN json_set(${withoutVision},
+              '$.evaluation.score', ${ruleScore}, '$.scoringSnapshot.finalScore', ${ruleScore},
+              '$.evaluation.scoring', json(${restored}))
+            ELSE ${withoutVision} END`,
+          revision: sql`revision + 1`,
           updatedAt: new Date(),
-        })
-        .where(
-          and(eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision)),
-        )
-        .returning();
-      if (updated.length) {
-        await db.delete(schema.contentAnalyses).where(sql`substr(cache_key, 1, ${args.measurementId.length + 1}) = ${args.measurementId + ":"}`);
-        ctx.invalidateQueries();
+        }).where(scope),
+        db.delete(schema.contentAnalyses).where(cacheScope),
+        bumpRevisionStatement(ctx, null),
+      ] as unknown as BatchItem<"sqlite">[];
+      if (!measurementId) {
+        statements.push(
+          db.delete(schema.viralChallenges).where(hybridShare(schema.viralChallenges.modelVersion)) as unknown as BatchItem<"sqlite">,
+          db.update(schema.viralChallenges).set({
+            challengerScore: null, challengerTags: null, challengerStyleId: null, challengerSelfEstimate: null,
+            challengerModelVersion: null, challengerCalibrationVersion: null, challengerConsent: false,
+          }).where(hybridShare(schema.viralChallenges.challengerModelVersion)) as unknown as BatchItem<"sqlite">,
+        );
       }
-      return { ok: true, applied: updated.length > 0 };
+      const [first, ...rest] = statements;
+      await db.batch([first!, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, applied: true };
     },
   }),
 
@@ -5264,14 +5253,16 @@ export const Actions = {
         ? { owner, material, profile, rules: snapshot.rules, lunaVersion: LUNA_CONTENT_VERSION }
         : { owner, material, profile, evaluation: snapshot, revision: signed?.revision ?? check?.revision ?? null });
       const cacheKey = args.measurementId + ":" + digest;
-      const flightKey = cacheKey + ":" + (signed?.revision ?? check?.revision ?? "preview");
-      const assertCurrent = async () => {
-        if (ctx.requestSignal?.aborted) return fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
-        if (signed) ctx.contentSnapshots!.assertCurrent(signed);
-        if (signed?.revision === null) {
-          if (previews.get(key) !== pending) fail("SNAPSHOT_CHANGED", "미저장 평가가 변경됐어요.");
-          return;
+      const flightKey = cacheKey + ":" + (check?.revision ?? pending?.id);
+      const assertLive = () => {
+        if (ctx.requestSignal?.aborted || (pending && previews.get(key) !== pending)) {
+          return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
         }
+        if (signed) ctx.contentSnapshots!.assertCurrent(signed);
+      };
+      const assertCurrent = async () => {
+        assertLive();
+        if (signed?.revision === null) return;
         const [current] = await db!.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
         if ((check ? !current || current.revision !== check.revision || current.snapshot !== check.snapshot
             : current || previews.get(key) !== pending) ||
@@ -5289,6 +5280,7 @@ export const Actions = {
       };
       const respond = async ({ result, cached, failure, usage }: ContentAttempt) => {
         await assertCurrent();
+        assertLive();
         let finalized = snapshot;
         let revision = check?.revision ?? null;
         const experimental = result?.experimental;
@@ -5312,8 +5304,6 @@ export const Actions = {
               status: result.analysis.status === "unassessable" ? "unassessable" : scored.complete ? "complete" : "partial",
             } : undefined);
           finalized = { ...snapshot, score: scoring.finalScore, scoring, analysisKey: cacheKey };
-          if (signed) ctx.contentSnapshots!.assertCurrent(signed);
-          if (ctx.requestSignal?.aborted) return fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
           if (check) {
             const saved = JSON.parse(check.snapshot!);
             saved.evaluation = finalized;
@@ -5335,6 +5325,7 @@ export const Actions = {
             }
             revision = check.revision + 1;
             ctx.invalidateQueries();
+            assertLive();
           } else if (pending) {
             pending.analyses.set(cacheKey, result);
             pending.settled = { evaluation: finalized, result };
@@ -5362,15 +5353,13 @@ export const Actions = {
       const existing = contentFlights.get(flightKey);
       if (existing) {
         const shared = await existing;
-        if (ctx.requestSignal?.aborted) return fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
-        if (signed) ctx.contentSnapshots!.assertCurrent(signed);
+        assertLive();
         return { ...shared, cached: true, usage: null };
       }
       const run = (async (): Promise<ContentAttempt> => {
         await assertCurrent();
         const cached = await readCached();
-        if (signed) ctx.contentSnapshots!.assertCurrent(signed);
-        if (ctx.requestSignal?.aborted) return fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
+        assertLive();
         if (cached) return { result: cached, cached: true };
         const preferences = {
           preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
@@ -5475,13 +5464,19 @@ export const Actions = {
       const token = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
       const tokenHash = await sha256OfBase64(btoa(token));
       const expiresAt = Date.now() + 7 * 86400_000;
-      await db.insert(schema.viralChallenges).values({
-        id: crypto.randomUUID(), tokenHash, ownerScore: args.score,
-        ownerTags: JSON.stringify(args.tags), ownerStyleId: args.styleId ?? null,
-        ownerSelfEstimate: args.selfEstimate ?? null, modelVersion: comparisonModel(row!),
-        calibrationVersion: row!.calibrationVersion, shareConsent: true,
-        expiresAt, createdAt: Date.now(),
-      });
+      // 점수 조회와 링크 저장 사이에 동의가 철회되면 이전 점수로 링크를 만들지 않는다.
+      const inserted = await db.all<Record<string, unknown>>(sql`
+        INSERT INTO viral_challenges (
+          id, token_hash, owner_score, owner_tags, owner_style_id, owner_self_estimate,
+          model_version, calibration_version, share_consent, expires_at, created_at
+        )
+        SELECT ${crypto.randomUUID()}, ${tokenHash}, ${args.score}, ${JSON.stringify(args.tags)},
+          ${args.styleId ?? null}, ${args.selfEstimate ?? null}, ${comparisonModel(row!)},
+          ${row!.calibrationVersion}, 1, ${expiresAt}, ${Date.now()}
+        WHERE EXISTS (SELECT 1 FROM checks WHERE id = ${row!.id} AND revision = ${row!.revision})
+        RETURNING id
+      `);
+      if (!inserted.length) return fail("SNAPSHOT_CHANGED", "평가 기록이 변경됐어요.");
       return { token, expiresAt };
     },
   }),
@@ -5531,12 +5526,15 @@ export const Actions = {
       const [row] = await db.select().from(schema.viralChallenges).where(eq(schema.viralChallenges.tokenHash, tokenHash));
       if (!row || row.revokedAt || row.expiresAt < Date.now()) fail("CHALLENGE_NOT_FOUND", "대결 링크가 만료됐거나 철회됐어요.");
       if (row!.challengerScore != null) return { ok: true, alreadyJoined: true };
-      await db.update(schema.viralChallenges).set({
+      const updated = await db.update(schema.viralChallenges).set({
         challengerScore: args.score, challengerTags: JSON.stringify(args.tags),
         challengerStyleId: args.styleId ?? null, challengerSelfEstimate: args.selfEstimate ?? null,
         challengerModelVersion: comparisonModel(challenger!),
         challengerCalibrationVersion: challenger!.calibrationVersion, challengerConsent: true,
-      }).where(eq(schema.viralChallenges.id, row!.id));
+      }).where(and(eq(schema.viralChallenges.id, row!.id),
+        sql`EXISTS (SELECT 1 FROM checks WHERE id = ${challenger!.id} AND revision = ${challenger!.revision})`,
+      )).returning({ id: schema.viralChallenges.id });
+      if (!updated.length) return fail("SNAPSHOT_CHANGED", "평가 기록이나 대결이 변경됐어요.");
       return { ok: true, alreadyJoined: false };
     },
   }),
