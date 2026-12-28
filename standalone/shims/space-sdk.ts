@@ -10,7 +10,6 @@
 import { z } from "zod";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { BatchItem } from "drizzle-orm/batch";
-import type { ContentSnapshots } from "../content-snapshot";
 import type { VisionUsage } from "../../server/src/shared/viral";
 
 /** 플랫폼 ctx.db 계약: Drizzle DB + 원자적 batch (standalone/db.ts가 구현). */
@@ -49,17 +48,11 @@ export interface InferenceOptions<T> {
 export interface Ctx {
   requestSignal?: AbortSignal;
   viewer: Viewer | null | undefined;
-  contentSnapshots?: ContentSnapshots;
-  /**
-   * NEUJOH_ENGINE으로 선택된 채점 엔진 (standalone app.ts가 주입).
-   * 없으면 legacy로 본다 — learned/prototype 점수는 명시 설정 시에만.
-   */
-  neujohEngine?: "legacy" | "prototype" | "learned";
+  postgres?: import("../postgres/store").PostgresStore;
   db<TSchema extends Record<string, unknown> = Record<string, never>>(): SpaceDb<TSchema>;
   invalidateQueries(): void;
   inference: {
     modelIdentity?: string;
-    luna?: boolean;
     complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T>;
   };
 }

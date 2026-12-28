@@ -18,9 +18,7 @@ import {
 } from "../server/src/shared/longTerm";
 import {
   CONSENT_VERSIONS,
-  ENCODERS,
-  LOCAL_FEATURE_KEYS,
-} from "../server/src/shared/encoderContract";
+} from "../server/src/shared/longTerm";
 
 const TOKEN = "test-staging-token-0123456789";
 const migrationsDir = join(import.meta.dir, "..", "drizzle");
@@ -43,7 +41,7 @@ function stagingApp(extraEnv: Record<string, string> = {}) {
     env: {
       STAGING_MODE: "1",
       STAGING_ACCESS_TOKEN: TOKEN,
-      VERCEL_ENV: "preview",
+      NODE_ENV: "test",
       DATA_DIR: dataDir,
       ...extraEnv,
     },
@@ -152,23 +150,10 @@ describe("long-term contract", () => {
   });
 });
 
-describe("encoder contract parity", () => {
-  test("TS/Python 계약 상수가 일치한다", () => {
-    const py = readFileSync(join(repoRoot, "training/encoder_contract.py"), "utf8");
-    for (const key of LOCAL_FEATURE_KEYS) expect(py).toContain(`"${key}"`);
-    for (const enc of Object.values(ENCODERS)) {
-      expect(py).toContain(enc.encoderId);
-      expect(py).toContain(enc.revision);
-      expect(py).toContain(enc.onnxRevision);
-      expect(py).toContain(enc.preprocessingVersion);
-    }
-    expect(ENCODERS["siglip2-base-patch16-224"]!.embeddingDim).toBe(768);
-    expect(ENCODERS["siglip2-base-patch16-224"]!.productionCandidate).toBe(true);
-    expect(ENCODERS["clip-vit-b-32"]!.productionCandidate).toBe(false);
-  });
+describe("장기 기록 동의", () => {
   test("동의 목적이 분리되어 있다", () => {
     const versions = Object.values(CONSENT_VERSIONS);
-    expect(new Set(versions).size).toBe(4);
+    expect(new Set(versions).size).toBe(3);
   });
 });
 
@@ -278,39 +263,13 @@ describe("long-term actions (staging, mock VLM)", () => {
   });
 });
 
-describe("inference endpoints", () => {
-  test("비활성 시 health는 disabled, analyze는 503 model_unavailable", async () => {
-    const { app } = stagingApp();
-    const health = await app.handle(
-      new Request("https://staging.example/api/inference/health", {
-        headers: { "x-staging-token": TOKEN },
-      }),
-    );
-    expect(health?.status).toBe(200);
-    const healthBody = (await health!.json()) as { enabled: boolean };
-    expect(healthBody.enabled).toBe(false);
-    const analyze = await app.handle(
-      new Request("https://staging.example/api/inference/analyze", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-staging-token": TOKEN,
-        },
-        body: JSON.stringify({ consent: true }),
-      }),
-    );
-    expect(analyze?.status).toBe(503);
-  });
-});
-
 describe("frontend wiring (static)", () => {
   const appTsx = readFileSync(join(repoRoot, "client/src/App.tsx"), "utf8");
   const longTermTsx = readFileSync(join(repoRoot, "client/src/LongTerm.tsx"), "utf8");
-  test("채점 동의 분리 + stale 방지 + 별도 카드", () => {
-    expect(appTsx).toContain("oemo-scoring-consent");
-    expect(appTsx).toContain("inferenceSeqRef");
+  test("채점 종료 안내 + stale 방지 + 과거 점수", () => {
+    expect(appTsx).toContain("학습형 채점 전송 동의");
+    expect(appTsx).toContain("captureSeqRef");
     expect(appTsx).toContain("학습형 점수");
-    expect(appTsx).toContain("analyzeInference");
   });
   test("그래프 노출(목업) + 장기기록 섹션 + 결과 순서", () => {
     expect(appTsx).toContain("mock-chart");

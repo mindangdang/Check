@@ -4,7 +4,7 @@
 //   -> .vercel/output/static/                 정적 클라이언트
 //        index.html, login.html, assets/* (MediaPipe WASM/graph/data 포함)
 //   -> .vercel/output/functions/server.func/  Node 런타임 함수
-//        index.mjs (액션 API 번들), drizzle/*.sql (migration)
+//        index.mjs (액션 API 번들)
 //   -> .vercel/output/config.json             라우팅 + 보안 헤더
 //
 // vercel.json이 install/build 커맨드를 지정하므로 Vercel git 연동
@@ -43,9 +43,6 @@ if (!funcBuild.success) {
   for (const log of funcBuild.logs) console.error(log);
   throw new Error("vercel function build failed");
 }
-cpSync(join(repoRoot, "drizzle"), join(funcDir, "drizzle"), {
-  recursive: true,
-});
 writeFileSync(
   join(funcDir, ".vc-config.json"),
   JSON.stringify(

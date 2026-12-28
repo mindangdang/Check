@@ -1,8 +1,7 @@
 # Release Checklist — G1~G5
 
 기존 [RELEASE-GATES.md](RELEASE-GATES.md)의 Gate A/B/C를 G1~G5로
-재편한 체크리스트다. A→G1, B→G2, C→G4에 대응하고, 학습형 엔진
-활성화(G3)와 운영 지속(G5)을 분리했다. RELEASE-GATES.md의 세부
+재편한 체크리스트다. A→G1, B→G2, C→G4에 대응하고, 공유 저장소 전환(G3)와 운영 지속(G5)을 분리했다. RELEASE-GATES.md의 세부
 항목(SEC/RT/CAM/TEST ID)은 그 문서가 원본이며 여기서 중복하지 않는다.
 
 원칙: 증거(실행 결과/실기기 기록) 없이 체크하지 않는다.
@@ -14,7 +13,7 @@
 |---|---|---|
 | G1 Staging 실기기 | **미통과** | 실기기 전 항목 NOT_VERIFIED |
 | G2 Closed Beta | **미통과** | 코드·테스트 일부 완료, 실배포 NOT_VERIFIED |
-| G3 학습형 엔진 활성화 | **미통과** | 구현 완료, 학습 데이터 없음 (`TRAINING_DATA_REQUIRED`) |
+| G3 공유 저장소 | **미통과** | PostgreSQL 연결 코드 반영. SQL 적용과 운영 검증 대기 |
 | G4 Production | **미통과** | G1~G3 선행 |
 | G5 운영 지속 | **미시작** | 배포 전 |
 
@@ -43,28 +42,13 @@
 
 절차: [OWNER-SETUP.md](OWNER-SETUP.md) §8~§9, [DEPLOYMENT.md](DEPLOYMENT.md).
 
-## G3 — 학습형 엔진 활성화 (신규)
-
-기본 엔진은 legacy다. 아래를 전부 통과하고 소유자가 승인하기 전에는
-학습형 모델을 활성화하지 않는다. 구조는 [LEARNED-ENGINE.md](LEARNED-ENGINE.md),
-수치는 [BENCHMARK-REPORT.md](BENCHMARK-REPORT.md) 기준.
-
-- [ ] 학습 사진 사용 권한 근거 확보·기록 (`usagePermission` 전수)
-- [ ] subjectGroupId split으로 held-out pairwise accuracy 실측
-      (train 지표만으로 통과 금지)
-- [ ] calibration 분리 set fit, 점수 분포 목표 대조
-- [ ] shortcut 점검: 배경/조명/화질 변화에 점수 안정성
-- [ ] 피부톤·메이크업·성별 구간 편향 점검
-- [ ] encoder 라이선스/상업 이용 공식 확인, revision·checksum 고정
-- [ ] 추론 경로 결정·구현 (브라우저 ONNX vs CPU 서버 —
-      [PRODUCTION.md](PRODUCTION.md) §2. 현재는 embedding 입력 전제,
-      일반 사용자 여정 미연결)
-- [ ] 전역 모델 배포 구조 (현재 활성 모델은 관리자 DB에만 있음)
-- [ ] rollback(legacy 복귀) 리허설
+## G3 — 공유 저장소 전환
+- [ ] [PRODUCTION.md](PRODUCTION.md) 전환 조건 및 복원 절차 확인
+- [ ] 인증, 소유권, 만료, 철회와 동시 저장 검증
 
 ## G4 — Production = 기존 Gate C
 
-- [ ] G1·G2 전 항목 + 실기기 매트릭스 재확인 (G3는 학습형 활성화 시)
+- [ ] G1·G2 전 항목 + 실기기 매트릭스 재확인 (G3는 공유 저장소 전환 시)
 - [ ] 실측 calibration 보고: 반복 SD, 민감도, 공정성, 분포 —
       가중치 확정은 소유자 승인
 - [ ] 계정 삭제·데이터 export 범위 확정, 개인정보/보존 정책 문서
@@ -77,8 +61,8 @@
 
 - [ ] 백업 오프사이트 보관 + 정기 복원 리허설 (주기 소유자 확정)
 - [ ] Vision 사용량·비용 알림 수신 확인, 캡 카운터 재시작 초기화 인지
-- [ ] `/readyz` 모니터링과 장애 시 legacy/비활성 fallback 확인
+- [ ] `/readyz` 모니터링과 장애 시 규칙 기반 점수 유지 확인
 - [ ] analytics 도입 시 개인정보 검토 선행
-      ([PRODUCTION.md](PRODUCTION.md) §5 — 현재 analytics 없음)
-- [ ] 모델 재학습/교체 시 G3 재통과, 교체 이력과 checksum 보관
+      ([PRODUCTION.md](PRODUCTION.md) 개인정보 정책)
+- [ ] 모델 교체 시 평가 계약과 비용 한도 재확인
 - [ ] staging 변수·토큰 회수, allowlist 주기 점검

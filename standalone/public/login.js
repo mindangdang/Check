@@ -26,8 +26,8 @@ if (config.authMode === "dev" || config.authMode === "staging") {
 
 document.getElementById("form").addEventListener("submit", function (e) {
   e.preventDefault();
-  if (!config.supabaseUrl || !config.supabaseAnonKey) {
-    statusEl.textContent = "서버에 Supabase 설정(SUPABASE_URL, SUPABASE_ANON_KEY)이 없어요.";
+  if (!config.supabaseUrl || !config.supabasePublishableKey) {
+    statusEl.textContent = "서버에 Supabase 설정(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)이 없어요.";
     return;
   }
   var email = document.getElementById("email").value.trim();
@@ -38,8 +38,7 @@ document.getElementById("form").addEventListener("submit", function (e) {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      apikey: config.supabaseAnonKey,
-      authorization: "Bearer " + config.supabaseAnonKey,
+      apikey: config.supabasePublishableKey,
     },
     body: JSON.stringify({
       email: email,

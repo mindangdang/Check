@@ -17,14 +17,6 @@ import {
   rednessPresentationScore,
   visualFromLegacy,
 } from "../server/src/shared/scoring";
-import {
-  combineVisionScore,
-  initialVisionJobState,
-  rubricCategoryScore,
-  rubricLevelToScore,
-  visionJobReducer,
-  type VisionRubric,
-} from "../server/src/shared/vision";
 import { classifyModelFailure } from "../client/src/face/modelCore";
 
 /** 균일한 피부 격자 + 선택적 국소 붉은 패치 */
@@ -207,135 +199,6 @@ describe("V3 점수 의미", () => {
   });
 });
 
-function rubric(level: 0 | 1 | 2 | 3 | 4 | null): VisionRubric {
-  const cat = (keys: string[]) => ({
-    subCriteria: keys.map((k) => ({
-      key: k,
-      label: k,
-      level,
-      evidence: "관찰 근거",
-    })),
-    confidence: 0.8,
-    limitations: [] as string[],
-  });
-  return {
-    harmony: cat(["feature_balance", "contour_harmony", "center_composition"]),
-    skin: cat(["redness_blemish", "tone_finish", "texture_shine"]),
-    hairFraming: cat(["bangs_part", "side_volume", "hair_balance"]),
-    colorStyling: cat(["makeup_balance", "color_harmony", "outfit_harmony"]),
-    vibe: cat(["sensibility", "style_consistency", "individuality"]),
-  };
-}
-
-describe("Vision rubric·결합", () => {
-  test("rubric 변환은 포화되지 않는다 (2단계≈54, 3단계=75, 4단계=96)", () => {
-    expect(rubricLevelToScore(2)).toBe(54);
-    expect(rubricLevelToScore(3)).toBe(75);
-    expect(rubricLevelToScore(4)).toBe(96);
-    expect(rubricCategoryScore(rubric(2).vibe)).toBe(54);
-  });
-
-  test("정보 부족(null)은 0점이 아니라 unavailable", () => {
-    expect(rubricCategoryScore(rubric(null).vibe)).toBeNull();
-    const partial = rubric(3);
-    partial.vibe.subCriteria = partial.vibe.subCriteria.map((sub, i) =>
-      i === 0 ? sub : { ...sub, level: null },
-    );
-    expect(rubricCategoryScore(partial.vibe)).toBeNull();
-  });
-
-  test("결합 가중치 H 0.7/0.3, S 0.8/0.2, F/C/V는 Vision", () => {
-    const out = combineVisionScore({ harmony: 80, skin: 60 }, rubric(3));
-    expect(out.complete).toBe(true);
-    expect(out.categories.harmony).toBeCloseTo(0.7 * 80 + 0.3 * 75, 5);
-    expect(out.categories.skin).toBeCloseTo(0.8 * 60 + 0.2 * 75, 5);
-    expect(out.categories.vibe).toBe(75);
-    expect(out.enhancedScore).not.toBeNull();
-  });
-
-  test("핵심 항목 unavailable이면 enhanced 점수를 만들지 않는다", () => {
-    const r = rubric(3);
-    r.vibe = {
-      subCriteria: r.vibe.subCriteria.map((sub) => ({ ...sub, level: null })),
-      confidence: 0.2,
-      limitations: ["프레임 부족"],
-    };
-    const out = combineVisionScore({ harmony: 80, skin: 60 }, r);
-    expect(out.complete).toBe(false);
-    expect(out.enhancedScore).toBeNull();
-    expect(out.categories.harmony).not.toBeNull();
-  });
-});
-
-describe("비동기 Vision 상태 머신", () => {
-  test("동의 없으면 SKIPPED, 동의하면 PENDING→RUNNING→READY", () => {
-    let s = visionJobReducer(initialVisionJobState, {
-      type: "local_started",
-      measurementId: "m1",
-    });
-    s = visionJobReducer(s, { type: "local_ready", consent: false });
-    expect(s.phase).toBe("VISION_SKIPPED");
-
-    s = visionJobReducer(initialVisionJobState, {
-      type: "local_started",
-      measurementId: "m2",
-    });
-    s = visionJobReducer(s, { type: "local_ready", consent: true });
-    expect(s.phase).toBe("VISION_PENDING");
-    s = visionJobReducer(s, { type: "vision_dispatched", measurementId: "m2" });
-    expect(s.phase).toBe("VISION_RUNNING");
-    // 중복 dispatch 무시
-    const dup = visionJobReducer(s, {
-      type: "vision_dispatched",
-      measurementId: "m2",
-    });
-    expect(dup.attempts).toBe(s.attempts);
-    s = visionJobReducer(s, {
-      type: "vision_ready",
-      measurementId: "m2",
-      complete: true,
-    });
-    expect(s.phase).toBe("VISION_READY");
-  });
-
-  test("이전 촬영의 늦은 결과는 적용되지 않는다", () => {
-    let s = visionJobReducer(initialVisionJobState, {
-      type: "local_started",
-      measurementId: "new",
-    });
-    s = visionJobReducer(s, { type: "local_ready", consent: true });
-    s = visionJobReducer(s, { type: "vision_dispatched", measurementId: "new" });
-    const stale = visionJobReducer(s, {
-      type: "vision_ready",
-      measurementId: "old",
-      complete: true,
-    });
-    expect(stale.phase).toBe("VISION_RUNNING");
-  });
-
-  test("실패 후 bounded retry, 철회 후 결과 무시", () => {
-    let s = visionJobReducer(initialVisionJobState, {
-      type: "local_started",
-      measurementId: "m3",
-    });
-    s = visionJobReducer(s, { type: "local_ready", consent: true });
-    s = visionJobReducer(s, { type: "vision_dispatched", measurementId: "m3" });
-    s = visionJobReducer(s, { type: "vision_failed", measurementId: "m3" });
-    expect(s.phase).toBe("VISION_FAILED");
-    s = visionJobReducer(s, { type: "vision_retry", measurementId: "m3" });
-    expect(s.phase).toBe("VISION_PENDING");
-    s = visionJobReducer(s, { type: "vision_dispatched", measurementId: "m3" });
-    s = visionJobReducer(s, { type: "vision_cancelled", measurementId: "m3" });
-    expect(s.phase).toBe("VISION_CANCELLED");
-    const late = visionJobReducer(s, {
-      type: "vision_ready",
-      measurementId: "m3",
-      complete: true,
-    });
-    expect(late.phase).toBe("VISION_CANCELLED");
-  });
-});
-
 describe("모델 실패 분류 (policy 단정 금지)", () => {
   const base = {
     stage: "graph" as const,
@@ -367,47 +230,7 @@ describe("모델 실패 분류 (policy 단정 금지)", () => {
   });
 });
 
-describe("release readiness: rubric 결측 상한·검증", () => {
-  test("세부 기준 1개 결측 시 만점 재정규화가 상한에 걸린다", () => {
-    const r = rubric(4);
-    r.vibe.subCriteria = r.vibe.subCriteria.map((sub, i) =>
-      i === 0 ? { ...sub, level: null } : sub,
-    );
-    const score = rubricCategoryScore(r.vibe) ?? 100;
-    expect(score).toBeLessThan(96);
-    expect(score).toBeLessThanOrEqual(rubricLevelToScore(4 * (2 / 3)) + 1e-9);
-  });
-  test("범위 밖·비정수 level과 무효 confidence는 점수를 만들지 않는다", () => {
-    const badLevel = rubric(3);
-    badLevel.vibe.subCriteria = badLevel.vibe.subCriteria.map((sub) => ({
-      ...sub,
-      level: 99 as never,
-    }));
-    expect(rubricCategoryScore(badLevel.vibe)).toBeNull();
-    const nanConf = rubric(3);
-    nanConf.vibe = { ...nanConf.vibe, confidence: NaN };
-    expect(rubricCategoryScore(nanConf.vibe)).toBeNull();
-    const zeroConf = rubric(3);
-    zeroConf.vibe = { ...zeroConf.vibe, confidence: 0 };
-    expect(rubricCategoryScore(zeroConf.vibe)).toBeNull();
-  });
-  test("중복 세부 기준은 한 번만 센다", () => {
-    const r = rubric(4);
-    r.vibe.subCriteria = [r.vibe.subCriteria[0]!, r.vibe.subCriteria[0]!, r.vibe.subCriteria[0]!];
-    expect(rubricCategoryScore(r.vibe)).toBeNull();
-  });
-  test("Vision retry는 최대 시도 횟수를 넘지 않는다", () => {
-    let st = visionJobReducer(initialVisionJobState, {
-      type: "local_started", measurementId: "mr",
-    });
-    st = visionJobReducer(st, { type: "local_ready", consent: true });
-    for (let i = 0; i < 5; i++) {
-      st = visionJobReducer(st, { type: "vision_dispatched", measurementId: "mr" });
-      st = visionJobReducer(st, { type: "vision_failed", measurementId: "mr" });
-      st = visionJobReducer(st, { type: "vision_retry", measurementId: "mr" });
-    }
-    expect(st.attempts).toBeLessThanOrEqual(2);
-  });
+describe("release readiness: 피부 샘플 검증", () => {
   test("NaN 피부 샘플은 제외되고 결과에 전파되지 않는다", () => {
     const samples = skinGrid({});
     samples.push({ x: NaN, y: 0, L: NaN, a: Infinity, b: 0, region: "x" });

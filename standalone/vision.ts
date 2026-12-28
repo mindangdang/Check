@@ -1,12 +1,12 @@
 // 독립 Vision: OpenAI 호환 Chat Completions API 호출.
 // ctx.inference.complete(prompt, {schema, system, images}) 계약을 그대로
-// 구현하므로 analyzeStyleVision 액션 코드는 수정 없이 동작한다.
+// 구현하므로 analyzeContent와 compareLongTerm에서 사용한다.
 //
 // 환경 변수 (서버에만 보관, 클라이언트 노출 금지):
 //   VISION_API_KEY      필수. 없으면 Vision만 비활성화되고 로컬 분석은 정상.
 //   VISION_API_BASE_URL 기본 https://api.openai.com/v1
-//   VISION_MODEL        기본 gpt-4o-mini (이미지 입력 지원 모델이어야 함)
-//   VISION_RATE_PER_MINUTE       사용자 분당 시도 상한 (기본 6, 재시도 포함)
+//   VISION_MODEL        gpt-6-luna
+//   VISION_RATE_PER_MINUTE       사용자 분당 시도 상한 (기본 6)
 //   VISION_DAILY_LIMIT           사용자 일일 시도 상한 (기본 30)
 //   VISION_GLOBAL_DAILY_LIMIT    전역 일일 시도 상한 (기본 500)
 //   VISION_TIMEOUT_MS            총시간 예산 (기본: Vercel 50초, 그 외 90초)
@@ -23,14 +23,13 @@
 // 추가 개인정보를 덧붙이지 않는다. 응답은 액션이 넘긴 zod schema로
 // 검증하고, measurementId 연결·중복 claim은 액션이 담당한다. 제공자 측
 // 보존 정책은 선택한 제공자 계약으로 확인해야 한다 (docs/MIGRATION.md).
-// measurementId 필수화와 동시 중복 claim은 액션이 담당하고, 여기서는
-// 비용 캡(분당/일일/전역, 재시도 포함 카운트)과 총시간 예산을 강제한다
+// 비용 캡(분당/일일/전역)과 총시간 예산을 강제한다
 // (SEC-05/RT-03). 일일/전역 캡은 인메모리 sliding window와 영속 usage
 // store(usage.ts, DATA_DIR/usage.db)를 병행한다: 둘 다 통과해야 시도할
 // 수 있어 재시작 후에도 일일 상한이 유지되고, kill switch
 // (USAGE_KILL_SWITCH=1 또는 usage DB 플래그)가 켜지면 즉시 거부한다.
 // store가 주입되지 않은 환경(테스트 등)은 인메모리 캡만으로 동작한다.
-// Vercel staging의 usage.db는 /tmp라 인스턴스별로 느슨해지는 한계가 있다.
+// Vercel에서는 PostgreSQL에서 실행권과 비용을 예약한 후 호출한다.
 
 import { z } from "zod";
 import { SlidingWindowLimiter } from "./limits";
@@ -39,14 +38,12 @@ import type { InferenceOptions } from "./shims/space-sdk";
 import {
   estimateCostUsd,
   LUNA_MODEL,
-  type ModelPrice,
   type TokenUsage,
 } from "../server/src/shared/vlmEngine";
 import {
   AnalysisError,
   analysisErrorCodeForFinishReason,
   analysisErrorCodeForHttpStatus,
-  validateAnalysisResult,
   type AnalysisErrorCode,
   type AnalysisValidationIssue,
 } from "../server/src/shared/analysisContract";
@@ -62,18 +59,10 @@ export interface VisionConfig {
   perMinuteLimit: number;
   dailyLimit: number;
   globalDailyLimit: number;
-  /** 재시도를 포함한 총시간 예산. Vercel 함수 60초 한도 안에 둔다. */
+  /** 단일 호출의 총시간 예산. Vercel 함수 60초 한도 안에 둔다. */
   totalTimeoutMs: number;
-  /**
-   * 평가 엔진 선택. 기본 legacy(neujoh-4.0.0 rubric 결합).
-   * vlm-lite는 경량 VLM 단일 호출 엔진(neujoh-vlm-1.0.0)으로,
-   * 실측 비교 완료 전까지 명시 설정 시에만 활성화된다.
-   */
-  engine: "legacy" | "vlm-lite";
   /** 월 비용 상한(USD, 추정). 0이면 상한 없음. 초과 시 Vision만 거부. */
   monthlyCostLimitUsd: number;
-  /** 모델 가격 override (가격표 변경 시). null이면 내장 표 사용. */
-  priceOverride: ModelPrice | null;
   /** USAGE_KILL_SWITCH=1. store 주입 여부와 무관하게 Vision을 즉시 막는다. */
   usageKillSwitch?: boolean;
   /**
@@ -180,28 +169,19 @@ export function visionConfigFromEnv(
 ): VisionConfig {
   const onVercel = Boolean(env.VERCEL);
   const timeoutMs = envInt(env, "VISION_TIMEOUT_MS", onVercel ? 50_000 : 90_000);
-  const priceIn = Number(env.VISION_PRICE_INPUT_USD_PER_1M ?? "");
-  const priceOut = Number(env.VISION_PRICE_OUTPUT_USD_PER_1M ?? "");
   const monthlyLimit = Number(env.VISION_MONTHLY_COST_LIMIT_USD ?? "");
   return {
-    apiKey: env.VISION_API_KEY ?? null,
+    apiKey: !env.VISION_MODEL || env.VISION_MODEL === LUNA_MODEL ? env.VISION_API_KEY ?? null : null,
     baseUrl: (env.VISION_API_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, ""),
-    model: env.VISION_MODEL ?? "gpt-4o-mini",
+    model: LUNA_MODEL,
     reasoningEffort: env.VISION_REASONING_EFFORT?.trim(),
     perMinuteLimit: envInt(env, "VISION_RATE_PER_MINUTE", 6),
     dailyLimit: envInt(env, "VISION_DAILY_LIMIT", 30),
     globalDailyLimit: envInt(env, "VISION_GLOBAL_DAILY_LIMIT", 500),
     // Vercel에서는 함수 한도(60초)를 넘지 않게 강제 캡한다 (RT-03).
     totalTimeoutMs: onVercel ? Math.min(timeoutMs, 50_000) : Math.min(timeoutMs, 120_000),
-    engine: env.VISION_ENGINE === "vlm-lite" ? "vlm-lite" : "legacy",
     monthlyCostLimitUsd:
       Number.isFinite(monthlyLimit) && monthlyLimit > 0 ? monthlyLimit : 0,
-    priceOverride:
-      env.VISION_MODEL !== LUNA_MODEL && Number.isFinite(priceIn) && priceIn >= 0 &&
-      Number.isFinite(priceOut) && priceOut >= 0 &&
-      (env.VISION_PRICE_INPUT_USD_PER_1M || env.VISION_PRICE_OUTPUT_USD_PER_1M)
-        ? { inputUsdPer1M: priceIn, outputUsdPer1M: priceOut }
-        : null,
     usageKillSwitch: env.USAGE_KILL_SWITCH === "1",
     provider: normalizeVisionProvider(env.VISION_PROVIDER),
     structuredOutput:
@@ -211,7 +191,7 @@ export function visionConfigFromEnv(
 
 /* 월 비용 추정 누적 (인메모리, 단일 프로세스 기준).
  * 제공자 usage 응답으로 추정하며 실제 청구액과 다를 수 있다.
- * Vercel staging에서는 인스턴스별로 느슨해진다. */
+ * Vercel은 PostgreSQL에서 월 비용을 집계한다. */
 let monthlyCostUsd = 0;
 let monthlyCostMonth = "";
 
@@ -225,7 +205,7 @@ export function recordVisionUsage(
     monthlyCostMonth = month;
     monthlyCostUsd = 0;
   }
-  const cost = estimateCostUsd(config.model, usage, config.priceOverride);
+  const cost = estimateCostUsd(config.model, usage);
   if (cost != null) monthlyCostUsd += cost;
   return cost;
 }
@@ -301,7 +281,7 @@ export function peekVisionAttempt(
 
 /**
  * 제공자 시도 1회를 캡에 기록한다. 분당/일일/전역 중 하나라도
- * 초과하면 false. 재시도도 각각 기록되므로 재시도로 캡을 우회할 수 없다.
+ * 초과하면 false. 호출 시도마다 기록한다.
  */
 export function consumeVisionAttempt(
   config: VisionConfig,
@@ -781,45 +761,6 @@ export function stripOptionalNulls(
   return value;
 }
 
-/**
- * zod 스키마를 통과한 응답의 의미 일관성 검사.
- * canonical AnalysisResult 형태면 analysisContract 검증을,
- * VLM 평가 형태면 assessable/score 일관성을 본다.
- * 문제가 있으면 SEMANTIC_* 이슈 목록을 돌려준다.
- */
-export function validateVisionSemanticOutput(
-  value: unknown,
-): AnalysisValidationIssue[] {
-  if (!isSchemaRecord(value)) return [];
-  if (value.schemaVersion === "analysis-result-1.0.0" || "status" in value && "categoryScores" in value) {
-    const result = validateAnalysisResult(value);
-    return result.ok
-      ? []
-      : result.issues.filter((item) => item.code.startsWith("SEMANTIC_"));
-  }
-  const issues: AnalysisValidationIssue[] = [];
-  if (typeof value.assessable === "boolean" && isSchemaRecord(value.scores)) {
-    const assessed = Object.values(value.scores).filter(
-      (score) => typeof score === "number",
-    ).length;
-    if (value.assessable && assessed === 0) {
-      issues.push({
-        code: "SEMANTIC_VALIDATION_FAILED",
-        path: "$.scores",
-        message: "assessable=true인데 평가된 카테고리가 없습니다",
-      });
-    }
-    if (!value.assessable && assessed > 0) {
-      issues.push({
-        code: "SEMANTIC_VALIDATION_FAILED",
-        path: "$.scores",
-        message: "assessable=false인데 카테고리 점수가 있습니다",
-      });
-    }
-  }
-  return issues;
-}
-
 // 동시 실행 캡: 사용자 2, 전역 8. 초과는 큐잉하지 않고 즉시 거부한다.
 const inFlightByUser = new Map<string, number>();
 let inFlightGlobal = 0;
@@ -863,13 +804,13 @@ export function createInference(
   config: VisionConfig,
   userId: string,
   usageStore?: UsageStore | null,
+  distributed = false,
 ) {
   return {
     // cache key·기록에 실제 provider/model을 반영하기 위한 식별자.
-    luna: config.model === LUNA_MODEL,
     modelIdentity: [
       config.provider ?? inferVisionProvider(config.baseUrl), config.baseUrl, config.model,
-      ...(config.model === LUNA_MODEL ? [lunaEffort(config), resolveVisionProviderCapability(config).structuredOutput] : []),
+      lunaEffort(config), resolveVisionProviderCapability(config).structuredOutput,
     ].join(":"),
     async complete<T>(prompt: string, options: InferenceOptions<T>): Promise<T> {
       if (!config.apiKey) {
@@ -878,6 +819,7 @@ export function createInference(
           "Vision 분석이 이 서버에 설정되지 않았어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
         );
       }
+      if (distributed) return completeWithinBudget(config, userId, prompt, options, null, true);
       const userInFlight = inFlightByUser.get(userId) ?? 0;
       if (userInFlight >= MAX_CONCURRENT_PER_USER || inFlightGlobal >= MAX_CONCURRENT_GLOBAL) {
         throw new AnalysisError(
@@ -899,26 +841,6 @@ export function createInference(
   };
 }
 
-/** 내부 재시도 대상인가. 사용자 재시도 가능(retryable)과 구분한다. */
-function isInternallyRetryable(code: AnalysisErrorCode): boolean {
-  switch (code) {
-    case "PROVIDER_TIMEOUT":
-    case "PROVIDER_NETWORK_ERROR":
-    case "PROVIDER_SERVER_ERROR":
-    case "PROVIDER_EMPTY_RESPONSE":
-    case "PROVIDER_INVALID_RESPONSE":
-    case "OUTPUT_TRUNCATED":
-    case "INVALID_JSON":
-    case "SCHEMA_VALIDATION_FAILED":
-    case "SEMANTIC_VALIDATION_FAILED":
-    case "SEMANTIC_SCORE_MISMATCH":
-      return true;
-    default:
-      // 인증·요청 거부·refusal·content filter·rate limit·비용 상한은
-      // 같은 요청을 즉시 반복해도 결과가 같거나 비용만 늘어난다.
-      return false;
-  }
-}
 
 function providerErrorDetail(bodyText: string): string | null {
   try {
@@ -974,19 +896,16 @@ function sanitizedTokenCount(v: unknown): number | null {
     : null;
 }
 
-/** 서버 Vision 총 시도 횟수 상한 (최초 1회 + 재시도 최대 1회). */
-export const VISION_SERVER_MAX_ATTEMPTS = 2;
-
 async function completeWithinBudget<T>(
   config: VisionConfig,
   userId: string,
   prompt: string,
   options: InferenceOptions<T>,
   usageStore?: UsageStore | null,
+  distributed = false,
 ): Promise<T> {
   // 스키마 변환 실패(SCHEMA_UNSUPPORTED)는 제공자 호출·비용 기록 전에 거부한다.
   const format = buildVisionResponseFormat(config, options.schema as z.ZodType);
-  const luna = config.model === LUNA_MODEL;
   const requestedMs = (options.timeout_secs ?? 60) * 1000;
   const budgetMs = Math.min(requestedMs, config.totalTimeoutMs);
   const deadline = Date.now() + budgetMs;
@@ -1000,7 +919,7 @@ async function completeWithinBudget<T>(
       type: "image_url",
       image_url: {
         url: `data:${img.mimeType};base64,${img.dataBase64}`,
-        ...(luna ? { detail: "auto" } : {}),
+        detail: "auto",
       },
     })),
   ];
@@ -1011,248 +930,223 @@ async function completeWithinBudget<T>(
   if (captions) content.push({ type: "text", text: captions });
 
   let lastError: AnalysisError | null = null;
-  // bounded retry: 분류상 재시도 가치가 있는 실패만 총 2회까지 시도하되
-  // (재시도 최대 1회), 총시간 예산을 넘기지 않고 각 시도를 비용 캡에 기록한다.
-  const maxAttempts = luna ? 1 : Math.max(
-    1,
-    Math.min(options.maxAttempts ?? VISION_SERVER_MAX_ATTEMPTS, VISION_SERVER_MAX_ATTEMPTS),
-  );
-  for (let attempt = 0; attempt < VISION_SERVER_MAX_ATTEMPTS && attempt < maxAttempts; attempt++) {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs < 5_000) {
-      lastError ??= new AnalysisError(
-        "PROVIDER_TIMEOUT",
-        "Vision 분석이 오래 걸려 중단했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-      );
-      break;
-    }
-    if (monthlyCostExceeded(config)) {
-      throw new AnalysisError(
-        "COST_MONTHLY_LIMIT_EXCEEDED",
-        "이번 달 AI 맞춤 분석 사용 한도에 도달했어요. 기본 분석은 그대로예요.",
-      );
-    }
-    const denyReason = consumeVisionAttemptWithUsage(config, userId, usageStore);
-    if (denyReason) {
-      console.info(
-        JSON.stringify({ event: "vision_usage_denied", reason: denyReason }),
-      );
-      throw costErrorForDenyReason(denyReason);
-    }
-    const startedAt = performance.now();
-    let apiMs: number | null = null;
-    let providerStatus: number | undefined;
-    let reported = false;
-    try {
-      const res = await fetch(`${config.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${config.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: config.model,
-          messages: [
-            ...(options.system ? [{ role: "system", content: options.system }] : []),
-            { role: "user", content },
-          ],
-          response_format: format.responseFormat,
-          // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
-          ...(luna
-            ? { max_completion_tokens: 2000, reasoning_effort: lunaEffort(config) }
-            : { max_tokens: 1500 }),
-        }),
-        signal: AbortSignal.timeout(remainingMs),
-      });
-      providerStatus = res.status;
-      if (!res.ok) {
-        // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
-        // 분류에 필요한 code/type/param만 읽고 버린다.
-        const bodyText = await res.text().catch(() => "");
-        apiMs = Math.round(performance.now() - startedAt);
-        const detail = providerErrorDetail(bodyText);
-        const code = analysisErrorCodeForHttpStatus(res.status, detail);
-        throw new AnalysisError(
-          code,
-          code === "PROVIDER_AUTH_FAILED"
-            ? "AI 맞춤 분석 연결에 문제가 있어요."
-            : code === "PROVIDER_RATE_LIMITED"
-              ? "Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요."
-              : code === "COST_PROVIDER_QUOTA_EXCEEDED"
-                ? "AI 맞춤 분석 제공자 사용 한도에 도달했어요. 기본 분석은 그대로예요."
-                : code === "PROVIDER_STRUCTURED_OUTPUT_UNSUPPORTED"
-                  ? "제공자가 native structured output을 지원하지 않아요. VISION_STRUCTURED_OUTPUT=json_object로 설정해주세요."
-                  : "Vision 분석에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { providerStatus: res.status },
-        );
-      }
-      const bodyText = await res.text();
+  const remainingMs = deadline - Date.now();
+  if (remainingMs < 5_000) {
+    lastError ??= new AnalysisError(
+      "PROVIDER_TIMEOUT",
+      "Vision 분석이 오래 걸려 중단했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+    );
+    throw lastError;
+  }
+  if (!distributed && monthlyCostExceeded(config)) {
+    throw new AnalysisError(
+      "COST_MONTHLY_LIMIT_EXCEEDED",
+      "이번 달 AI 맞춤 분석 사용 한도에 도달했어요. 기본 분석은 그대로예요.",
+    );
+  }
+  const denyReason = distributed ? null : consumeVisionAttemptWithUsage(config, userId, usageStore);
+  if (denyReason) {
+    console.info(
+      JSON.stringify({ event: "vision_usage_denied", reason: denyReason }),
+    );
+    throw costErrorForDenyReason(denyReason);
+  }
+  const startedAt = performance.now();
+  let apiMs: number | null = null;
+  let providerStatus: number | undefined;
+  let reported = false;
+  try {
+    const res = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages: [
+          ...(options.system ? [{ role: "system", content: options.system }] : []),
+          { role: "user", content },
+        ],
+        response_format: format.responseFormat,
+        max_completion_tokens: 2000, reasoning_effort: lunaEffort(config),
+        // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
+      }),
+      signal: AbortSignal.timeout(remainingMs),
+    });
+    providerStatus = res.status;
+    if (!res.ok) {
+      // 제공자 응답 본문은 클라이언트에 노출하지 않는다 (SEC-08).
+      // 분류에 필요한 code/type/param만 읽고 버린다.
+      const bodyText = await res.text().catch(() => "");
       apiMs = Math.round(performance.now() - startedAt);
-      let body: {
-        model?: unknown;
-        choices?: { message?: unknown; finish_reason?: unknown }[];
-        usage?: {
-          prompt_tokens?: unknown; completion_tokens?: unknown;
-          prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
-          completion_tokens_details?: { reasoning_tokens?: unknown };
-        };
-      };
-      try {
-        body = JSON.parse(bodyText) as typeof body;
-      } catch (e) {
-        throw new AnalysisError(
-          "PROVIDER_INVALID_RESPONSE",
-          "Vision 분석 응답을 해석할 수 없어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { cause: e },
-        );
-      }
-      // 실제 token usage·추정 비용 기록 (민감정보 없음).
-      // refusal/잘림/스키마 실패여도 발생한 비용은 기록한다.
-      const usage = {
-        inputTokens: sanitizedTokenCount(body.usage?.prompt_tokens),
-        outputTokens: sanitizedTokenCount(body.usage?.completion_tokens),
-        reasoningTokens: sanitizedTokenCount(body.usage?.completion_tokens_details?.reasoning_tokens),
-        cachedTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cached_tokens),
-        cacheWriteTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cache_write_tokens),
-      };
-      const model = typeof body.model === "string" && /^[\w.:-]{1,128}$/.test(body.model)
-        ? body.model : null;
-      const costUsd = recordVisionUsage(config, usage);
-      options.onUsage?.({
-        model, apiMs, providerStatus, ...usage,
-        estimatedCostUsd: model === config.model ? costUsd : null,
-      });
-      reported = true;
-      if (usageStore && costUsd != null && costUsd > 0) {
-        try {
-          usageStore.recordCost({ bucket: "vision", costUsd });
-        } catch {
-          /* 비용 기록 실패가 분석 결과를 버리게 하지 않는다 */
-        }
-      }
-      const choice = Array.isArray(body.choices) ? body.choices[0] : undefined;
-      const finishReason =
-        typeof choice?.finish_reason === "string" ? choice.finish_reason : null;
-      console.info(
-        JSON.stringify({
-          event: "vision_usage",
-          providerStatus,
-          model,
-          apiMs,
-          engine: config.engine,
-          provider: format.capability.provider,
-          structuredOutput: format.capability.structuredOutput,
-          finishReason,
-          inputTokens: usage.inputTokens,
-          outputTokens: usage.outputTokens,
-          reasoningTokens: usage.reasoningTokens,
-          estimatedCostUsd: costUsd,
-        }),
+      const detail = providerErrorDetail(bodyText);
+      const code = analysisErrorCodeForHttpStatus(res.status, detail);
+      throw new AnalysisError(
+        code,
+        code === "PROVIDER_AUTH_FAILED"
+          ? "AI 맞춤 분석 연결에 문제가 있어요."
+          : code === "PROVIDER_RATE_LIMITED"
+            ? "Vision 분석 요청이 많아요. 잠시 후 다시 시도해주세요."
+            : code === "COST_PROVIDER_QUOTA_EXCEEDED"
+              ? "AI 맞춤 분석 제공자 사용 한도에 도달했어요. 기본 분석은 그대로예요."
+              : code === "PROVIDER_STRUCTURED_OUTPUT_UNSUPPORTED"
+                ? "제공자가 native structured output을 지원하지 않아요. VISION_STRUCTURED_OUTPUT=json_object로 설정해주세요."
+                : "Vision 분석에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { providerStatus: res.status },
       );
-      if (!choice) {
-        throw new AnalysisError(
-          "PROVIDER_EMPTY_RESPONSE",
-          "Vision 분석 응답이 비어 있어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-        );
-      }
-      const { content: raw, refusal } = extractMessageContent(choice.message);
-      const finishError = analysisErrorCodeForFinishReason(finishReason, refusal);
-      if (finishError) {
-        throw new AnalysisError(
-          finishError,
-          finishError === "PROVIDER_REFUSAL"
-            ? "AI 맞춤 분석이 이 사진을 분석할 수 없다고 응답했어요. 기본 분석은 그대로예요."
-            : finishError === "OUTPUT_TRUNCATED"
-              ? "Vision 분석 응답이 중간에 잘렸어요. 기본 분석 결과는 그대로 사용할 수 있어요."
-              : finishError === "PROVIDER_CONTENT_FILTERED"
-                ? "AI 맞춤 분석이 콘텐츠 정책으로 중단됐어요. 기본 분석은 그대로예요."
-                : "Vision 분석 응답을 해석할 수 없어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { finishReason },
-        );
-      }
-      if (!raw || !raw.trim()) {
-        throw new AnalysisError(
-          "PROVIDER_EMPTY_RESPONSE",
-          "Vision 분석 응답이 비어 있어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { finishReason },
-        );
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw) as unknown;
-      } catch (e) {
-        throw new AnalysisError(
-          "INVALID_JSON",
-          "Vision 분석 응답이 올바른 JSON이 아니에요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { finishReason, cause: e },
-        );
-      }
-      const stripped = stripOptionalNulls(parsed, format.sourceSchema);
-      const unwrapped = format.wrapped
-        ? isSchemaRecord(stripped)
-          ? stripped.result
-          : undefined
-        : stripped;
-      const validated = options.schema.safeParse(unwrapped);
-      if (!validated.success) {
-        const zodIssues = validated.error.issues;
-        const semanticOnly =
-          zodIssues.length > 0 &&
-          zodIssues.every((item) => item.code === "custom");
-        const issues: AnalysisValidationIssue[] = zodIssues.slice(0, 20).map((item) => ({
-          code: item.code === "custom" ? "SEMANTIC_VALIDATION_FAILED"
-            : item.code === "invalid_type" ? "SCHEMA_INVALID_TYPE"
-            : item.code === "unrecognized_keys" ? "SCHEMA_UNKNOWN_FIELD"
-            : "SCHEMA_INVALID_VALUE",
-          path: `$${item.path.map((part) => `.${String(part)}`).join("")}`,
-          message: item.message,
-        }));
-        throw new AnalysisError(
-          semanticOnly ? "SEMANTIC_VALIDATION_FAILED" : "SCHEMA_VALIDATION_FAILED",
-          "Vision 분석 응답이 요청 스키마와 맞지 않아요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { finishReason, issues },
-        );
-      }
-      const semanticIssues = validateVisionSemanticOutput(validated.data);
-      if (semanticIssues.length > 0) {
-        throw new AnalysisError(
-          semanticIssues[0]!.code === "SEMANTIC_SCORE_MISMATCH"
-            ? "SEMANTIC_SCORE_MISMATCH"
-            : "SEMANTIC_VALIDATION_FAILED",
-          "Vision 분석 응답의 의미 일관성이 맞지 않아요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-          { finishReason, issues: semanticIssues },
-        );
-      }
-      return validated.data;
-    } catch (e) {
-      if (!reported) {
-        options.onUsage?.({
-          providerStatus,
-          model: null, apiMs: apiMs ?? Math.round(performance.now() - startedAt),
-          inputTokens: null, outputTokens: null, reasoningTokens: null,
-          cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: null,
-        });
-      }
-      lastError =
-        e instanceof AnalysisError
-          ? e
-          : e instanceof Error &&
-              (e.name === "TimeoutError" || e.name === "AbortError")
-            ? new AnalysisError(
-                "PROVIDER_TIMEOUT",
-                "Vision 분석이 오래 걸려 중단했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-                { cause: e },
-              )
-            : new AnalysisError(
-                "PROVIDER_NETWORK_ERROR",
-                "Vision 분석 연결에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
-                { cause: e },
-              );
-      if (!isInternallyRetryable(lastError.code) || attempt >= maxAttempts - 1) break;
-      const backoff = 500 * (attempt + 1);
-      if (deadline - Date.now() <= backoff + 5_000) break;
-      await new Promise((r) => setTimeout(r, backoff));
     }
+    const bodyText = await res.text();
+    apiMs = Math.round(performance.now() - startedAt);
+    let body: {
+      model?: unknown;
+      choices?: { message?: unknown; finish_reason?: unknown }[];
+      usage?: {
+        prompt_tokens?: unknown; completion_tokens?: unknown;
+        prompt_tokens_details?: { cached_tokens?: unknown; cache_write_tokens?: unknown };
+        completion_tokens_details?: { reasoning_tokens?: unknown };
+      };
+    };
+    try {
+      body = JSON.parse(bodyText) as typeof body;
+    } catch (e) {
+      throw new AnalysisError(
+        "PROVIDER_INVALID_RESPONSE",
+        "Vision 분석 응답을 해석할 수 없어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { cause: e },
+      );
+    }
+    // 실제 token usage·추정 비용 기록 (민감정보 없음).
+    // refusal/잘림/스키마 실패여도 발생한 비용은 기록한다.
+    const usage = {
+      inputTokens: sanitizedTokenCount(body.usage?.prompt_tokens),
+      outputTokens: sanitizedTokenCount(body.usage?.completion_tokens),
+      reasoningTokens: sanitizedTokenCount(body.usage?.completion_tokens_details?.reasoning_tokens),
+      cachedTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cached_tokens),
+      cacheWriteTokens: sanitizedTokenCount(body.usage?.prompt_tokens_details?.cache_write_tokens),
+    };
+    const model = typeof body.model === "string" && /^[\w.:-]{1,128}$/.test(body.model)
+      ? body.model : null;
+    const costUsd = distributed ? estimateCostUsd(config.model, usage) : recordVisionUsage(config, usage);
+    options.onUsage?.({
+      model, apiMs, providerStatus, ...usage,
+      estimatedCostUsd: model === config.model ? costUsd : null,
+    });
+    reported = true;
+    if (usageStore && costUsd != null && costUsd > 0) {
+      try {
+        usageStore.recordCost({ bucket: "vision", costUsd });
+      } catch {
+        /* 비용 기록 실패가 분석 결과를 버리게 하지 않는다 */
+      }
+    }
+    const choice = Array.isArray(body.choices) ? body.choices[0] : undefined;
+    const finishReason =
+      typeof choice?.finish_reason === "string" ? choice.finish_reason : null;
+    console.info(
+      JSON.stringify({
+        event: "vision_usage",
+        providerStatus,
+        model,
+        apiMs,
+        provider: format.capability.provider,
+        structuredOutput: format.capability.structuredOutput,
+        finishReason,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        reasoningTokens: usage.reasoningTokens,
+        estimatedCostUsd: costUsd,
+      }),
+    );
+    if (!choice) {
+      throw new AnalysisError(
+        "PROVIDER_EMPTY_RESPONSE",
+        "Vision 분석 응답이 비어 있어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+      );
+    }
+    const { content: raw, refusal } = extractMessageContent(choice.message);
+    const finishError = analysisErrorCodeForFinishReason(finishReason, refusal);
+    if (finishError) {
+      throw new AnalysisError(
+        finishError,
+        finishError === "PROVIDER_REFUSAL"
+          ? "AI 맞춤 분석이 이 사진을 분석할 수 없다고 응답했어요. 기본 분석은 그대로예요."
+          : finishError === "OUTPUT_TRUNCATED"
+            ? "Vision 분석 응답이 중간에 잘렸어요. 기본 분석 결과는 그대로 사용할 수 있어요."
+            : finishError === "PROVIDER_CONTENT_FILTERED"
+              ? "AI 맞춤 분석이 콘텐츠 정책으로 중단됐어요. 기본 분석은 그대로예요."
+              : "Vision 분석 응답을 해석할 수 없어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { finishReason },
+      );
+    }
+    if (!raw || !raw.trim()) {
+      throw new AnalysisError(
+        "PROVIDER_EMPTY_RESPONSE",
+        "Vision 분석 응답이 비어 있어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { finishReason },
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch (e) {
+      throw new AnalysisError(
+        "INVALID_JSON",
+        "Vision 분석 응답이 올바른 JSON이 아니에요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { finishReason, cause: e },
+      );
+    }
+    const stripped = stripOptionalNulls(parsed, format.sourceSchema);
+    const unwrapped = format.wrapped
+      ? isSchemaRecord(stripped)
+        ? stripped.result
+        : undefined
+      : stripped;
+    const validated = options.schema.safeParse(unwrapped);
+    if (!validated.success) {
+      const zodIssues = validated.error.issues;
+      const semanticOnly =
+        zodIssues.length > 0 &&
+        zodIssues.every((item) => item.code === "custom");
+      const issues: AnalysisValidationIssue[] = zodIssues.slice(0, 20).map((item) => ({
+        code: item.code === "custom" ? "SEMANTIC_VALIDATION_FAILED"
+          : item.code === "invalid_type" ? "SCHEMA_INVALID_TYPE"
+          : item.code === "unrecognized_keys" ? "SCHEMA_UNKNOWN_FIELD"
+          : "SCHEMA_INVALID_VALUE",
+        path: `$${item.path.map((part) => `.${String(part)}`).join("")}`,
+        message: item.message,
+      }));
+      throw new AnalysisError(
+        semanticOnly ? "SEMANTIC_VALIDATION_FAILED" : "SCHEMA_VALIDATION_FAILED",
+        "Vision 분석 응답이 요청 스키마와 맞지 않아요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+        { finishReason, issues },
+      );
+    }
+    return validated.data;
+  } catch (e) {
+    if (!reported) {
+      options.onUsage?.({
+        providerStatus,
+        model: null, apiMs: apiMs ?? Math.round(performance.now() - startedAt),
+        inputTokens: null, outputTokens: null, reasoningTokens: null,
+        cachedTokens: null, cacheWriteTokens: null, estimatedCostUsd: null,
+      });
+    }
+    lastError =
+      e instanceof AnalysisError
+        ? e
+        : e instanceof Error &&
+            (e.name === "TimeoutError" || e.name === "AbortError")
+          ? new AnalysisError(
+              "PROVIDER_TIMEOUT",
+              "Vision 분석이 오래 걸려 중단했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+              { cause: e },
+            )
+          : new AnalysisError(
+              "PROVIDER_NETWORK_ERROR",
+              "Vision 분석 연결에 실패했어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
+              { cause: e },
+            );
   }
   const failure =
     lastError ??

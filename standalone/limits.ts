@@ -96,8 +96,7 @@ const MB = 1024 * KB;
 
 /**
  * 액션별 본문 상한. 기본 256KB면 파생 feature payload에 충분하고,
- * 실험 batch·Vision 이미지만 더 크게 연다. Vision은 이미지 3장
- * (각 base64 최대 2,000,000자, actions 스키마) + 메타데이터 기준이다.
+ * 실험 batch와 분석·장기 비교 이미지에는 별도 상한을 적용한다.
  */
 export function limitsForAction(
   name: string,
@@ -114,12 +113,11 @@ export function limitsForAction(
   }
   if (
     name === "registerLongTermPhoto" ||
-    name === "replaceLongTermPhoto" ||
-    name === "importCanonicalArtifact"
+    name === "replaceLongTermPhoto"
   ) {
     return { bucket: "write", bodyBytes: 2 * MB, perUserPerMinute: 30, perIpPerMinute: 90 };
   }
-  if (name === "analyzeStyleVision" || name === "analyzeContent") {
+  if (name === "analyzeContent") {
     return {
       bucket: "vision",
       bodyBytes: 7 * MB,

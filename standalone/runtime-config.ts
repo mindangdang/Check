@@ -5,7 +5,7 @@
 //                   Supabase 등 OIDC provider 연결 시 이 경로가 동작한다.
 //   2. staging      STAGING_MODE=1 + STAGING_ACCESS_TOKEN(16자 이상)을
 //                   명시했을 때만. 단일 staging 사용자로 동작하며 기록은
-//                   ephemeral DB(/tmp)에 임시 저장된다. production 환경
+//                   별도 PostgreSQL에 저장된다. production 환경
 //                   (VERCEL_ENV=production, 또는 Vercel 신호 없이
 //                   NODE_ENV=production)에서는 거부한다 (fail-closed).
 //                   모든 액션은 x-staging-token 헤더가 토큰과 일치해야
@@ -17,7 +17,7 @@
 // 토큰을 아는 사람만 같은 staging 기록을 읽고 쓸 수 있으므로 토큰은
 // 실기기 테스터에게만 전달하고, 실사용자 데이터·개인 기록을 넣지
 // 않는다. 원본 사진은 기존 정책대로 서버에 전송·저장되지 않고 파생
-// 측정값만 임시 DB에 남는다.
+// 측정값은 별도 프로젝트에 남는다.
 // 모드는 상호배타다 (SEC-02): jwt/staging/dev 중 둘 이상이 설정되면
 // 우선순위로 조용히 고르지 않고 unconfigured로 닫는다.
 // 자세한 한계와 전환 절차는 docs/VERCEL-STAGING.md 참조.
@@ -138,12 +138,18 @@ export function stagingTokenMatches(
   return diff === 0;
 }
 
-/** 기록이 영속 저장되는지. Vercel에서는 DATA_DIR 명시가 없으면 /tmp라 비영속. */
+/** 기록이 영속 저장되는지. Vercel의 실제 연결은 readiness에서 확인한다. */
 export function recordsArePersistent(
   env: Record<string, string | undefined>,
 ): boolean {
+  if (env.VERCEL || env.VERCEL_ENV) return validPostgresConfig(env);
   if (env.DATA_DIR) return !env.DATA_DIR.startsWith("/tmp");
-  return !env.VERCEL;
+  return true;
+}
+
+export function validPostgresConfig(env: Record<string, string | undefined>): boolean {
+  return /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(env.SUPABASE_URL ?? "") &&
+    /^sb_secret_[a-zA-Z0-9_-]+$/.test(env.SUPABASE_SECRET_KEY ?? "");
 }
 
 /** 실제 production 배포인지. Vercel Preview는 NODE_ENV=production이어도 아니다. */
@@ -160,15 +166,6 @@ export function evaluationEnabled(
 ): boolean {
   if (!isProductionEnv(env)) return true;
   return env.ENABLE_EVALUATION === "1";
-}
-
-/** 관리자 user id 목록 (Training Studio). 비어 있으면 production에서 관리자 액션 차단. */
-export function adminUserIds(
-  env: Record<string, string | undefined>,
-): Set<string> {
-  const raw = (env.ADMIN_USER_IDS ?? "").trim();
-  if (!raw) return new Set();
-  return new Set(raw.split(",").map((s) => s.trim()).filter(Boolean));
 }
 
 /** 가입 allowlist (쉼표 구분 user id/sub). 비어 있으면 제한 없음. */
@@ -207,29 +204,45 @@ export function validateRuntimeEnv(
     return issues;
   }
 
+  const postgres = !!(env.VERCEL || env.VERCEL_ENV);
+  if (postgres && [env.VISION_MONTHLY_COST_LIMIT_USD, env.USAGE_DAILY_COST_LIMIT_USD, env.VISION_RESERVATION_USD]
+      .some(value => value && (!Number.isFinite(Number(value)) || Number(value) < 0))) {
+    issues.push("Vercel의 비용 한도와 예약액은 유효한 USD 금액이어야 합니다.");
+  }
+  if (postgres && (Number(env.VISION_MONTHLY_COST_LIMIT_USD) > 0 || Number(env.USAGE_DAILY_COST_LIMIT_USD) > 0)
+      && !(Number(env.VISION_RESERVATION_USD) > 0)) {
+    issues.push("비용 한도를 사용하려면 VISION_RESERVATION_USD가 필요합니다.");
+  }
+  if (postgres && !validPostgresConfig(env)) {
+    issues.push("Vercel에는 SUPABASE_URL과 신규 SUPABASE_SECRET_KEY가 필요합니다.");
+  }
   if (auth.mode === "jwt") {
+    if (postgres && (env.AUTH_ISSUER !== env.SUPABASE_URL + "/auth/v1" ||
+        env.AUTH_JWKS_URL !== env.AUTH_ISSUER + "/.well-known/jwks.json")) {
+      issues.push("Supabase 프로젝트와 사용자 JWT 발급자 및 JWKS URL이 일치해야 합니다.");
+    }
     if (!isHttpsUrl(env.AUTH_JWKS_URL)) {
       issues.push("AUTH_JWKS_URL은 https URL이어야 합니다.");
     }
     if (!isHttpsUrl(env.AUTH_ISSUER)) {
       issues.push("AUTH_ISSUER는 https URL이어야 합니다.");
     }
-    if (!recordsArePersistent(env)) {
+    if (!postgres && !recordsArePersistent(env)) {
       issues.push(
-        "JWT 모드에서는 영속 DATA_DIR이 필요합니다. /tmp 등 ephemeral 경로나 Vercel 기본 저장소로는 기록을 보관할 수 없습니다 (Railway 볼륨 등 영속 경로를 DATA_DIR로 지정하세요).",
+        "JWT 모드에서는 영속 DATA_DIR이 필요합니다. /tmp 등 ephemeral 경로로는 기록을 보관할 수 없습니다 (Railway 볼륨 등 영속 경로를 DATA_DIR로 지정하세요).",
       );
     }
-    if (production && !env.DATA_DIR) {
+    if (!postgres && production && !env.DATA_DIR) {
       issues.push(
         "production JWT 모드에서는 DATA_DIR을 명시해야 합니다 (기본 경로 fallback 금지).",
       );
     }
-    if (production && env.DATA_DIR && !env.DATA_DIR.startsWith("/")) {
+    if (!postgres && production && env.DATA_DIR && !env.DATA_DIR.startsWith("/")) {
       issues.push("DATA_DIR은 절대 경로여야 합니다.");
     }
-    if (production && (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY)) {
+    if ((production || postgres) && (!env.SUPABASE_URL || !/^sb_publishable_[a-zA-Z0-9_-]+$/.test(env.SUPABASE_PUBLISHABLE_KEY ?? ""))) {
       issues.push(
-        "production에서는 로그인 페이지용 SUPABASE_URL과 SUPABASE_ANON_KEY가 필요합니다.",
+        "production에서는 로그인 페이지용 SUPABASE_URL과 SUPABASE_PUBLISHABLE_KEY가 필요합니다.",
       );
     }
   }
@@ -243,7 +256,7 @@ export function validateRuntimeEnv(
   }
   for (const origin of (env.CORS_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean)) {
     if (production && !isHttpsUrl(origin)) {
-      issues.push(`CORS_ORIGINS 항목은 production에서 https여야 합니다: ${origin}`);
+      issues.push("CORS_ORIGINS 항목은 production에서 https여야 합니다.");
     }
   }
   if (env.ENABLE_EVALUATION !== undefined && env.ENABLE_EVALUATION !== "0" && env.ENABLE_EVALUATION !== "1") {

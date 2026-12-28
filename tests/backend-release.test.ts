@@ -46,7 +46,7 @@ function stagingApp(extraEnv: Record<string, string> = {}) {
     env: {
       STAGING_MODE: "1",
       STAGING_ACCESS_TOKEN: TOKEN,
-      VERCEL_ENV: "preview",
+      NODE_ENV: "test",
       ...extraEnv,
     },
     openDb: (userId) => openUserDb(dataDir, migrationsDir, userId),
@@ -73,7 +73,7 @@ const jwtEnv = {
   AUTH_JWKS_URL: "https://example.supabase.co/auth/v1/.well-known/jwks.json",
   AUTH_ISSUER: "https://example.supabase.co/auth/v1",
   SUPABASE_URL: "https://example.supabase.co",
-  SUPABASE_ANON_KEY: "anon-key",
+  SUPABASE_PUBLISHABLE_KEY: "sb_publishable_example",
 };
 
 describe("SEC-04 body/rate limit", () => {
@@ -103,7 +103,7 @@ describe("SEC-04 body/rate limit", () => {
     const statuses: number[] = [];
     for (let i = 0; i < 8; i++) {
       const res = await app.handle(
-        actionReq("analyzeStyleVision", { args: { consent: true } }),
+        actionReq("analyzeContent", { args: { consent: true } }),
       );
       statuses.push(res!.status);
     }
@@ -183,18 +183,78 @@ describe("production env validation / health·readiness", () => {
   });
 });
 
+import { sha256Hex } from "../server/src/shared/contentHash";
+import {
+  ALGORITHM_VERSION,
+  CALIBRATION_VERSION,
+  CONFIG_VERSION,
+  FEATURE_KEYS,
+  FEATURE_SCHEMA_VERSION,
+  MODEL_VERSION,
+  measuredFromLegacy,
+  visualFromLegacy,
+} from "../server/src/shared/scoring";
+const baseFeatures = {
+  cheekWidthRatio: 0.72, lowerFaceWidth: 1.45, jawSharpness: 0.5,
+  eyeOpenness: 0.3, redness: 2, skinUniformity: -6, glossDeviation: 0,
+  underEyeDiff: 5, eyeContour: 0.3, skinTexture: 0.3,
+  symmetryError: 0.035, rednessAreaRatio: 0.02, rednessIntensity: 3,
+  blemishAreaRatio: 0.015,
+};
+const baseVisual = {
+  skinUniformity: -4, eyeVitality: 0.29, facialBalance: -0.03,
+  contour: 0.6, skinTexture: -0.25, localVariation: -2.5, glossOptimal: -2,
+};
+const conf = Object.fromEntries(FEATURE_KEYS.map((k) => [k, 0.9]));
+const quality = { capture: 0.95, pose: 0.95, lighting: 0.95, retakeReasons: [] };
+
+function todayKeySeoul(now = Date.now()): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Seoul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(now));
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function saveArgs(overrides: Record<string, unknown> = {}): any {
+  const capturedAt = Date.now();
+  return {
+    dateKey: todayKeySeoul(capturedAt),
+    slot: "morning",
+    capturedAt,
+    timezone: "Asia/Seoul",
+    algorithmVersion: ALGORITHM_VERSION,
+    featureSchemaVersion: FEATURE_SCHEMA_VERSION,
+    calibrationVersion: CALIBRATION_VERSION,
+    modelVersion: MODEL_VERSION,
+    configVersion: CONFIG_VERSION,
+    measurementId: "measure-canonical-0001",
+    measured: measuredFromLegacy(baseFeatures, conf),
+    visual: visualFromLegacy(baseVisual),
+    quality,
+    clientScore: null,
+    ...overrides,
+  };
+}
+
+
 describe("SEC-05/RT-03 Vision", () => {
   test("measurementId는 필수다", () => {
-    const parsed = Actions.analyzeStyleVision.request.safeParse({
+    const parsed = Actions.analyzeContent.request.safeParse({
       consent: true,
       image: { dataBase64: "x".repeat(200), mimeType: "image/jpeg" },
     });
     expect(parsed.success).toBe(false);
   });
 
-  test("동시 동일 measurementId 호출은 두 번째가 거부된다", async () => {
+  test("동시 동일 measurementId 호출은 모델 호출을 공유한다", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "oemo-vision-"));
     const { db } = openUserDb(dataDir, migrationsDir, "vision-user");
+    let calls = 0;
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const ctx = {
@@ -202,28 +262,41 @@ describe("SEC-05/RT-03 Vision", () => {
       db: () => db,
       invalidateQueries: () => {},
       inference: {
+        modelIdentity: "gpt-6-luna",
         complete: async () => {
+          calls++;
+          started();
           await gate;
           throw new Error("VISION_FAILED: test");
         },
       },
     };
+    const dataBase64 = "/9j/" + "x".repeat(200);
     const args = {
       consent: true as const,
       measurementId: "measure-12345678",
-      image: { dataBase64: "x".repeat(200), mimeType: "image/jpeg" },
+      image: { dataBase64, mimeType: "image/jpeg" },
     };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const first = Actions.analyzeStyleVision.handler(ctx as any, args).catch(
-      (e: Error) => e.message,
-    );
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const second = await Actions.analyzeStyleVision
-      .handler(ctx as any, args)
-      .catch((e: Error) => e.message);
-    expect(second).toContain("VISION_IN_PROGRESS");
+    await Actions.evaluateCheck.handler(ctx as any, saveArgs({
+      preview: true, measurementId: args.measurementId,
+      imageSha256: sha256Hex(Uint8Array.from(atob(dataBase64), c => c.charCodeAt(0))),
+    }));
+    const requests = Promise.allSettled([
+      Actions.analyzeContent.handler(ctx as any, args),
+      Actions.analyzeContent.handler(ctx as any, args),
+    ]);
+    // 공유 호출이 진행되는 동안 두 요청이 모두 flight에 연결되도록 한다.
+    await entered;
+    await new Promise<void>(resolve => setImmediate(resolve));
     release();
-    expect(await first).toContain("VISION_FAILED");
+    for (const result of await requests) {
+      expect(result.status).toBe("rejected");
+      if (result.status === "rejected") {
+        expect(result.reason).toBeInstanceOf(Error);
+        expect(result.reason.message).toContain("VISION_FAILED");
+      }
+    }
+    expect(calls).toBe(1);
   });
 
   test("일일/전역 캡은 시도 단위로 기록된다", () => {

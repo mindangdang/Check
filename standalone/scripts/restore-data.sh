@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # 백업 복원. manifest checksum과 integrity를 검증한 뒤에만 복사한다.
-# 사용자 DB는 DATA_DIR/users, usage.db는 DATA_DIR, model-artifact/는
-# DATA_DIR/model-artifact로 복원한다. 기존 파일은 덮어쓰기 전에
+# 사용자 DB는 DATA_DIR/users, usage.db는 DATA_DIR로 복원한다. 기존 파일은 덮어쓰기 전에
 # .pre-restore-<timestamp>로 옮겨 둔다.
 # 사용법: DATA_DIR=/data bash standalone/scripts/restore-data.sh <백업디렉터리>
 # 주의: 서버를 멈춘 상태에서 실행한다 (실행 중 교체 금지).
@@ -51,14 +50,5 @@ for db in "$BACKUP_DIR"/*.db; do
   count=$((count + 1))
 done
 
-artifact_count=0
-if [ -d "$BACKUP_DIR/model-artifact" ]; then
-  while IFS= read -r -d '' file; do
-    rel="${file#"$BACKUP_DIR"/}"
-    restore_file "$file" "$DATA_DIR/$rel"
-    artifact_count=$((artifact_count + 1))
-  done < <(find "$BACKUP_DIR/model-artifact" -type f ! -name '*.tmp' -print0 | sort -z)
-fi
-
-echo "restored $count database(s) (usage.db included if present) and $artifact_count model-artifact file(s) to $DATA_DIR"
+echo "restored $count database(s) (usage.db included if present) to $DATA_DIR"
 echo "서버를 다시 시작하면 migration이 자동 적용됩니다."

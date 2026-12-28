@@ -2298,8 +2298,6 @@ svg {
 .ai-box-compact .ai-toggle-text b, .ai-box-compact .ai-toggle-text span { word-break: keep-all; }
 
 /* 학습형 점수 카드 + 장기기록 (무채색, 색은 사진에서만) */
-.inference-card { margin-top: 12px; padding: 16px; }
-.inference-score { font-size: 40px; font-weight: 800; margin: 4px 0; }
 .lt-photo-list {
   list-style: none; padding: 0; margin: 8px 0 16px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -2826,7 +2824,6 @@ body{
 .hr-result-actions .btn{min-height:48px;border-radius:15px;background:var(--hr-btn-bg);border:1px solid var(--hr-line);color:var(--hr-ink-2)}
 .hr-copy-btn{align-self:center;min-height:44px;color:var(--hr-ink-2)}
 .hr-result .before-after{margin-top:0}
-.hr-result .inference-card{margin-top:0}
 @media (prefers-reduced-motion:reduce){
   .hr-ai-toggle,.hr-ai-lbl,.hr-ai-switch,.hr-ai-switch::after,
   .hr-cta,.hr-recheck,.hr-bar i{transition:none}

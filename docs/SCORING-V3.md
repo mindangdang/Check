@@ -1,5 +1,7 @@
 # Neujoh Scoring V3 (neujoh-4.0.0)
 
+이 문서는 과거 채점 계약의 기록이다. 현재 경로는 [PRODUCTION.md](PRODUCTION.md) 참조.
+
 ## 버전 명명
 
 개편 brief의 후보명은 neujoh-3.0.0이었으나, 기존 Hybrid 엔진이 이미
