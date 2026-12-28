@@ -464,6 +464,14 @@ describe("클라이언트 canonical/VLM 계약", () => {
     expect(app).not.toContain("autoVisionConsent");
     // 심화 분석은 토글 동의 시에만 analyzeContent를 호출한다 (Owner 2026-12-27).
     expect(app).toContain("await api.analyzeContent({");
-    expect(app).toContain("켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"); // Owner 2026-12-27
+    expect(app).toContain("const aiOn = visionConfigured && visionConsent && aiEnabled;");
+    expect(app).toContain("aiOn && available && !content && !adviceRequest.current");
+    expect(app).toContain("!aiOn || !available || withdrawing || adviceRequest.current");
+    expect(app).toContain("viewingId == null");
+    const toggle = app.slice(app.indexOf("const handleAiToggle ="), app.indexOf("const withdrawAiConsent ="));
+    expect(toggle).toContain("cancelAdvice();");
+    expect(toggle).not.toContain("cancelVisionAnalysis");
+    expect(app).toContain("await api.cancelVisionAnalysis({ withdrawAll: true })");
+    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27
   });
 });

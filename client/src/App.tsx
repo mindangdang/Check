@@ -1502,7 +1502,11 @@ export function App() {
       const targetId = session.measurementId;
       const snapshotProfile = JSON.stringify(profileRef.current);
       const epoch = withdrawalEpoch.current;
-      const canonical = await saveMutation.mutateAsync(session.pendingSave);
+      // 미저장 분석을 찾지 못한 서버가 규칙 점수만 저장하는 일을 막는다.
+      const canonical = await saveMutation.mutateAsync({
+        ...session.pendingSave,
+        expectedAnalysisKey: session.result.evaluation?.analysisKey,
+      });
       if (epoch !== withdrawalEpoch.current) return;
       setSession((prev) =>
         prev && prev.measurementId === targetId
@@ -1522,7 +1526,10 @@ export function App() {
       );
       toast(canonical.check.score == null ? "평가 범위가 부족해요" : canonical.keptExisting ? "오늘의 기존 기록을 유지했어요" : "기록을 저장했어요");
     } catch (e) {
-      toast(describeSaveFailure(e instanceof Error ? e.message : ""));
+      const code = (e as { code?: string } | null)?.code;
+      toast(code === "SNAPSHOT_CHANGED"
+        ? "AI 분석을 확인할 수 없어 저장하지 못했어요. 다시 저장해주세요."
+        : describeSaveFailure(e instanceof Error ? e.message : ""));
     } finally {
       retryingSaveRef.current = false;
     }

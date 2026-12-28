@@ -33,7 +33,7 @@ describe("홈 목업 구조", () => {
     expect(app.match(/\{aiToggle\}/g)?.length).toBe(1);
     expect(app).toContain('role="switch"');
     expect(app).toContain("aria-checked={aiOn}");
-    expect(app).toContain("켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"); // Owner 2026-12-27
+    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27
     expect(app).toContain("AI 맞춤 없이 점수만 빠르게 확인해요");
     expect(css).toContain('.hr-ai-toggle[aria-checked="true"]{background:var(--hr-ink)');
   });
@@ -147,11 +147,11 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     // 근본 원인(2026-12-27 실측): ViralPanel과 ChallengeCard가 같은
     // Fragment 형제인데 둘 다 key={display.measurementId}라 중복 key
     // 충돌로 ViralPanel이 매 렌더 새로 마운트되고 옛 DOM이 Orphan으로
-    // 누적됐다. key는 측정 단위 리마운트를 유지하되 접두사로 고유해야 한다.
+    // 누적됐다. 측정 ID와 revision이 같으면 key를 유지하고 컴포넌트별 접두사로 구분한다.
     expect(app).not.toContain("<ViralPanel key={display.measurementId}");
     expect(app).not.toContain("<ChallengeCard key={display.measurementId}");
-    expect(app).toContain("<ViralPanel key={`viral-${display.measurementId}`}");
-    expect(app).toContain("<ChallengeCard key={`challenge-${display.measurementId}`}");
+    expect(app).toContain("<ViralPanel key={`viral-${display.measurementId}-${display.revision}`}");
+    expect(app).toContain("<ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`}");
   });
 
   test("점수 상세 텍스트는 박스 1 안에만, 메인엔 점수+팩폭+오늘 상태만", () => {

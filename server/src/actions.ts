@@ -637,6 +637,17 @@ const previews = new Map<string, {
 function previewKey(ctx: Ctx, measurementId: string) {
   return JSON.stringify([ctx.viewer?.museId, measurementId]);
 }
+function rememberPreview(key: string, evaluation: EvaluationSnapshot, payloadHash: string,
+  settled?: { evaluation: EvaluationSnapshot; result: ContentResult }, expiresAt = Date.now() + 15 * 60_000) {
+  const entry = { id: crypto.randomUUID(), evaluation, payloadHash,
+    analyses: new Map<string, ContentResult>(), settled };
+  if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
+  previews.set(key, entry);
+  setTimeout(() => {
+    if (previews.get(key) === entry) previews.delete(key);
+  }, Math.max(0, expiresAt - Date.now()));
+  return entry;
+}
 function clearPreviews(ctx: Ctx) {
   if (ctx.viewer?.museId) ctx.contentSnapshots?.invalidate(ctx.viewer.museId);
   for (const key of previews.keys()) {
@@ -1677,6 +1688,7 @@ const evaluateCheck = defineAction({
         imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         visionImageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         preview: z.boolean().optional(),
+        expectedAnalysisKey: z.string().max(150).optional(),
       })
       .strict(),
     response: z.object({
@@ -1792,7 +1804,14 @@ const evaluateCheck = defineAction({
           evaluation,
           profile,
           revision: record.id === 0 ? null : record.revision,
+          payloadHash: record.id === 0 ? payloadHash : undefined,
         });
+      };
+      // 저장할 분석의 식별자만 대조한다. 점수와 분석 본문은 서버 결과에서만 가져온다.
+      const requireExpectedAnalysis = (evaluation?: EvaluationSnapshot | null) => {
+        if (args.expectedAnalysisKey && args.expectedAnalysisKey !== evaluation?.analysisKey) {
+          fail("SNAPSHOT_CHANGED", "저장할 AI 분석을 확인할 수 없어요. 다시 저장해주세요.");
+        }
       };
       if (args.measurementId) {
         const pending = previews.get(previewKey(ctx, args.measurementId));
@@ -1811,6 +1830,7 @@ const evaluateCheck = defineAction({
             );
           }
           const check = parseRow(prior).record;
+          requireExpectedAnalysis(check.evaluation);
           return {
             check,
             signedSnapshot: sign(check),
@@ -1952,6 +1972,7 @@ const evaluateCheck = defineAction({
       // 명시 저장 시 같은 평가의 미저장 분석만 승계한다. 재채점이나 사진 재전송은 하지 않는다.
       const reuse = pendingResult && JSON.stringify(previewEntry?.evaluation) === JSON.stringify(evaluation)
         ? pendingResult : undefined;
+      requireExpectedAnalysis(reuse?.evaluation);
       if (reuse) {
         evaluation.scoring = reuse.evaluation.scoring;
         evaluation.score = reuse.evaluation.score;
@@ -2073,13 +2094,7 @@ const evaluateCheck = defineAction({
       const preview = () => {
         if (args.measurementId && evaluation.imageSha256 && ctx.viewer?.museId) {
           const key = previewKey(ctx, args.measurementId);
-          const entry = { id: crypto.randomUUID(), evaluation: reuse ? previewEntry!.evaluation : evaluation, payloadHash,
-            analyses: new Map<string, ContentResult>(), settled: reuse };
-          if (!previews.has(key) && previews.size >= 512) previews.delete(previews.keys().next().value!);
-          previews.set(key, entry);
-          setTimeout(() => {
-            if (previews.get(key) === entry) previews.delete(key);
-          }, 15 * 60_000);
+          rememberPreview(key, reuse ? previewEntry!.evaluation : evaluation, payloadHash, reuse);
         }
         return parseRow({ ...values, score: finalScore!, id: 0, revision: 0, createdAt: new Date() }).record;
       };
@@ -2250,6 +2265,7 @@ const evaluateCheck = defineAction({
             .where(eq(schema.checks.measurementId, args.measurementId));
           if (prior && prior.payloadHash === payloadHash) {
             const check = parseRow(prior).record;
+            requireExpectedAnalysis(check.evaluation);
             return {
               check,
               signedSnapshot: sign(check),
@@ -2283,6 +2299,7 @@ const evaluateCheck = defineAction({
             .where(eq(schema.checks.measurementId, args.measurementId));
           if (prior && prior.payloadHash === payloadHash) {
             const check = parseRow(prior).record;
+            requireExpectedAnalysis(check.evaluation);
             return {
               check,
               signedSnapshot: sign(check),
@@ -5226,21 +5243,32 @@ export const Actions = {
       const [check] = db ? await db.select().from(schema.checks)
         .where(eq(schema.checks.measurementId, args.measurementId)) : [];
       const key = previewKey(ctx, args.measurementId);
-      const pending = check ? undefined : previews.get(key);
+      let pending = check ? undefined : previews.get(key);
       if (signed && signed.revision !== null && (!check || check.revision !== signed.revision ||
           JSON.stringify(parseRow(check).record.evaluation) !== JSON.stringify(signed.evaluation))) {
         return fail("SNAPSHOT_CHANGED", "저장된 평가가 변경됐어요. 기록을 새로고침해주세요.");
       }
-      if (!check && !pending) return fail("SNAPSHOT_CHANGED", "미저장 평가를 다시 확인해주세요.");
+      // 서명된 미저장 평가는 인스턴스 간 이동해도 원본 평가를 검증할 수 있다.
+      // 저장된 평가는 위에서 실제 행과 revision을 확인한 경우에만 진행한다.
+      if (!check && !pending && signed?.revision !== null) {
+        return fail("SNAPSHOT_CHANGED", "미저장 평가를 다시 확인해주세요.");
+      }
       const snapshot = pending?.settled?.evaluation ?? signed?.evaluation ??
         (check ? parseRow(check).record.evaluation : pending?.evaluation);
       if (!snapshot || snapshot.measurementId !== args.measurementId ||
           (snapshot.visionImageSha256 ?? snapshot.imageSha256) !== photoHash || (check && snapshot.score !== check.score)) {
         return fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
       }
-      if (pending && signed && JSON.stringify(pending.evaluation) !== JSON.stringify(signed.evaluation) &&
-          JSON.stringify(pending.settled?.evaluation) !== JSON.stringify(signed.evaluation)) {
+      if (pending && signed && (
+          (signed.payloadHash && pending.payloadHash !== signed.payloadHash) ||
+          (JSON.stringify(pending.evaluation) !== JSON.stringify(signed.evaluation) &&
+            JSON.stringify(pending.settled?.evaluation) !== JSON.stringify(signed.evaluation)))) {
         return fail("SNAPSHOT_CHANGED", "미저장 평가가 변경됐어요.");
+      }
+      // 명시 저장에서 재계산한 평가와 비교할 수 있도록 검증된 원본만 임시 보관한다.
+      if (ctx.requestSignal?.aborted) return fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
+      if (!pending && signed?.revision === null && signed.payloadHash && !signed.evaluation.analysisKey) {
+        pending = rememberPreview(key, signed.evaluation, signed.payloadHash, undefined, signed.expiresAt);
       }
       const trusted = adviceContext(snapshot);
       if (luna) trusted.snapshotId = null;
@@ -5253,7 +5281,8 @@ export const Actions = {
         ? { owner, material, profile, rules: snapshot.rules, lunaVersion: LUNA_CONTENT_VERSION }
         : { owner, material, profile, evaluation: snapshot, revision: signed?.revision ?? check?.revision ?? null });
       const cacheKey = args.measurementId + ":" + digest;
-      const flightKey = cacheKey + ":" + (check?.revision ?? pending?.id);
+      // 이전에 발급된 payloadHash 없는 서명도 분석 가능하되 발급 시점별로 분리한다.
+      const flightKey = cacheKey + ":" + (check?.revision ?? pending?.id ?? signed?.issuedAt);
       const assertLive = () => {
         if (ctx.requestSignal?.aborted || (pending && previews.get(key) !== pending)) {
           return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
@@ -5265,7 +5294,7 @@ export const Actions = {
         if (signed?.revision === null) return;
         const [current] = await db!.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
         if ((check ? !current || current.revision !== check.revision || current.snapshot !== check.snapshot
-            : current || previews.get(key) !== pending) ||
+            : current) ||
             (!signed && await payloadHashOf(await loadStylingProfile(ctx)) !== await payloadHashOf(profile))) {
           fail("SNAPSHOT_CHANGED", "평가 기록이나 설정이 변경됐어요.");
         }
