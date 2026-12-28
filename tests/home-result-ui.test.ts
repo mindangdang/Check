@@ -138,8 +138,8 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).toContain(
       ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
     );
-    expect(viral.match(/num=\{2\}/g)?.length).toBe(1); // 카드 1/2/3 구조
-    expect(viral).not.toContain("num={3}");
+    expect(viral).not.toContain("num={2}");
+    expect(viral.match(/num=\{3\}/g)?.length).toBe(1); // 기존 카드 1·3·4 유지
     expect(app.match(/<ViralPanel/g)?.length).toBe(1);
   });
 

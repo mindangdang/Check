@@ -207,9 +207,9 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },
   { file: "App.tsx", source: app, needle: "무료 체험 동의 철회 및 임시 결과 삭제", count: 1, why: "Owner 요청으로 회원 기록과 분리된 체험 동의 철회" },
   { file: "App.tsx", source: app, needle: "더 자세히 알고 싶다면?", count: 1, why: "게스트 회원가입 안내 단일 표시" },
-  { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 2에 이목구비 분석 표시" },
-  { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 2 숨은 느좋력 찾기 — 중복 선언 금지" },
-  { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 3" },
+  { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
+  { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
+  { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "<ChallengeCard", count: 1, why: "친구 대결 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "외모정병러를 위한", count: 1, why: "홈 카피" },
@@ -225,7 +225,7 @@ const FORBIDDEN: { needle: string; why: string }[] = [
   { needle: "밀어서 보기", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "남이 보는 내 얼굴", why: "Owner 무료 AI 체험 개편에서 박스 2 삭제" },
   { needle: "남이 볼땐 어떨까", why: "Owner 삭제 지시 2026-12-26" },
-  { needle: "styleRecommendations.map", why: "Owner 요청으로 박스 2에서 추구미 추천 제거" },
+  { needle: "styleRecommendations.map", why: "Owner 요청으로 박스 3에서 추구미 추천 제거" },
   { needle: "해금하기", why: "숨은 느좋력으로 용어 확정" },
   { needle: "expectedScoreGain", why: "근거 없는 예상 상승량 제거 확정" },
   { needle: "함께 분석하는 데 동의해요", why: "Owner 삭제 지시 2026-12-27 — AI 맞춤 토글 하나로만 제어" },
@@ -300,7 +300,7 @@ describe("하네스: 삭제 확정 요소 부활 방지", () => {
 });
 
 describe("하네스: 결과 화면 순서·간격 계약", () => {
-  test("점수/팩폭 사진 → 박스1 → ViralPanel(2) → AdvisorPanel(3) → ChallengeCard 순서", () => {
+  test("점수/팩폭 사진 → 박스1 → ViralPanel(3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
     const order = [
       "className=\"hr-verdict-photo\"",
       "어디서 점수가 오르고 내렸는지",

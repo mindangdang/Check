@@ -136,14 +136,26 @@ export interface LongTermResult {
 }
 
 // 금지 범주·부정문 판정은 contentPolicy 단일소스를 공유한다.
-function collectText(v: unknown, out: string[] = []): string[] {
-  if (typeof v === "string") out.push(v);
-  else if (Array.isArray(v)) v.forEach((item) => collectText(item, out));
-  else if (isRecord(v)) {
-    for (const [key, item] of Object.entries(v)) {
-      if (key !== "questionId" && key !== "schemaVersion") collectText(item, out);
+// 알려진 사용자 노출 필드만 수집한다. 임의 중첩 extra 필드를 재귀로
+// 따라가면 깊은 구조로 스택을 터뜨릴 수 있고, extra 필드 자체는
+// 아래에서 결과 객체를 새로 만들며 버려진다.
+function collectText(input: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const push = (v: unknown) => { if (typeof v === "string") out.push(v); };
+  const pushAll = (v: unknown) => { if (Array.isArray(v)) v.forEach(push); };
+  push(input.coreAnswer);
+  if (Array.isArray(input.changesTop3)) {
+    for (const c of input.changesTop3) {
+      if (isRecord(c)) { push(c.factor); push(c.observation); push(c.evidence); }
     }
   }
+  if (Array.isArray(input.improvements)) {
+    for (const im of input.improvements) {
+      if (isRecord(im)) { push(im.action); push(im.reason); }
+    }
+  }
+  pushAll(input.captureDifferences);
+  pushAll(input.limitations);
   return out;
 }
 
@@ -188,8 +200,9 @@ export function validateLongTermResult(
         issues.push("change item invalid");
         break;
       }
-      if (factors.has(c.factor)) issues.push("duplicate factor");
-      factors.add(c.factor);
+      const factorKey = (c.factor as string).toLowerCase().replace(/[\s\p{P}]/gu, "");
+      if (factors.has(factorKey)) issues.push("duplicate factor");
+      factors.add(factorKey);
     }
   }
   const improvements = input.improvements;
@@ -200,6 +213,7 @@ export function validateLongTermResult(
       if (!isRecord(im) || !str(im.action, 3, 200) || !str(im.reason, 3, 300) ||
           !(im.estimatedMinutes === null ||
             (typeof im.estimatedMinutes === "number" &&
+              Number.isFinite(im.estimatedMinutes) &&
               im.estimatedMinutes >= 0.25 && im.estimatedMinutes <= 5))) {
         issues.push("improvement item invalid");
         break;
@@ -211,16 +225,30 @@ export function validateLongTermResult(
       !input.captureDifferences.every((s) => str(s, 3, 300))) {
     issues.push("captureDifferences must be 0..6");
   }
-  if (!Array.isArray(input.limitations) ||
+  if (!Array.isArray(input.limitations) || input.limitations.length > 6 ||
       !input.limitations.every((s) => str(s, 3, 300))) {
     issues.push("limitations invalid");
   }
   if (typeof input.confidence !== "number" ||
+      !Number.isFinite(input.confidence) ||
       input.confidence < 0 || input.confidence > 1) {
     issues.push("confidence invalid");
   }
-  for (const text of collectText(input)) {
+  // 비교 불가 판정인데 변화·개선 조언이 붙어 있으면 모순이다.
+  if (input.status === "not_comparable" &&
+      ((Array.isArray(changes) && changes.length > 0) ||
+       (Array.isArray(improvements) && improvements.length > 0))) {
+    issues.push("not_comparable with changes/improvements");
+  }
+  const texts = collectText(input);
+  for (const text of texts) {
     for (const reason of unsafeReasons(text)) {
+      issues.push(`forbidden content: ${reason}`);
+    }
+  }
+  // 필드를 쪼개 이어 읽으면 위반이 되는 경우도 잡는다.
+  for (const reason of unsafeReasons(texts.join(" "))) {
+    if (!issues.includes(`forbidden content: ${reason}`)) {
       issues.push(`forbidden content: ${reason}`);
     }
   }
@@ -234,10 +262,19 @@ export function validateLongTermResult(
         ? { status: input.status as LongTermComparisonStatus }
         : {}),
       coreAnswer: input.coreAnswer as string,
-      changesTop3: changes as LongTermChange[],
-      improvements: improvements as LongTermImprovement[],
-      captureDifferences: input.captureDifferences as string[],
-      limitations: input.limitations as string[],
+      changesTop3: (changes as Record<string, unknown>[]).map((c) => ({
+        factor: c.factor as string,
+        observation: c.observation as string,
+        attribution: c.attribution as LongTermChange["attribution"],
+        evidence: c.evidence as string,
+      })),
+      improvements: (improvements as Record<string, unknown>[]).map((im) => ({
+        action: im.action as string,
+        reason: im.reason as string,
+        estimatedMinutes: im.estimatedMinutes as number | null,
+      })),
+      captureDifferences: [...(input.captureDifferences as string[])],
+      limitations: [...(input.limitations as string[])],
       confidence: input.confidence as number,
     },
   };

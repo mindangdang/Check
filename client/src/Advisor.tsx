@@ -45,6 +45,20 @@ export function feedbackCategory(category: string): string {
   return category === "outfit" ? "fashion" : category;
 }
 
+/** category가 피드백 카테고리에 없으면 region으로 폴백한다. */
+function feedbackCategoryFor(fix: { category?: string; region?: string }): string | null {
+  for (const value of [fix.category, fix.region]) {
+    if (!value) continue;
+    const category = feedbackCategory(value);
+    if (STYLING_CATEGORIES.some((c) => c === category)) return category;
+  }
+  return null;
+}
+
+/** 레거시 저장본의 임의 문자열이 색상 값으로 들어가지 않게 형식 검증. */
+const isColorHex = (v: string | null | undefined): v is string =>
+  typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v);
+
 function timeLabel(sec: number | null | undefined): string {
   if (sec == null || !Number.isFinite(sec)) return "";
   if (sec < 60) return `${Math.round(sec)}초`;
@@ -84,7 +98,10 @@ function RecommendationCard({
   const [sent, setSent] = useState<RecommendationFeedbackKind | null>(null);
   const [sending, setSending] = useState(false);
   const pct = evidencePct(rec);
-  const swatches = Array.isArray(rec.colorSwatches) ? rec.colorSwatches : [];
+  const swatches = (Array.isArray(rec.colorSwatches) ? rec.colorSwatches : [])
+    .filter((s) => isColorHex(s.hex));
+  const instructions = [...new Set((Array.isArray(rec.instructions)
+    ? rec.instructions : []).map((s) => s.trim()).filter(Boolean))];
   const send = async (kind: RecommendationFeedbackKind) => {
     if (!onFeedback || sending || sent) return;
     setSending(true);
@@ -116,9 +133,9 @@ function RecommendationCard({
         <p className="advice-personal">{rec.personalizationReason}</p>
       ) : null}
       {rec.reason ? <p className="advice-reason hr-top3-t2">{rec.reason}</p> : null}
-      {Array.isArray(rec.instructions) && rec.instructions.length > 0 && (
+      {instructions.length > 0 && (
         <ol className="advice-steps">
-          {rec.instructions.map((s) => (
+          {instructions.map((s) => (
             <li key={s}>{s}</li>
           ))}
         </ol>
@@ -135,7 +152,7 @@ function RecommendationCard({
                 style={{ background: s.hex }}
                 aria-hidden="true"
               />
-              {s.name}
+              {s.name?.trim() ? `${s.name} ` : ""}{s.hex}
             </span>
           ))}
         </div>
@@ -192,14 +209,19 @@ export function AdvisorPanel({
 }) {
   const [open, setOpen] = useState(false);
   const aiAnalysis = shared.analysis;
-  // 유효분만: 빈 제목·단계 없는 항목과 의미 중복(같은 제목/단계)은 제외.
+  // 유효분만: 빈 제목·단계 없는 항목 제외. 제목 또는 단계 구성이
+  // 같으면 같은 행동으로 보고 중복 제외한다(서버 중복 계약과 동일).
+  // 단계 내부 중복도 제거해 중복 key·반복 표시를 막는다.
   const seenFix = new Set<string>();
-  const validFixes = (aiAnalysis?.topFixes ?? rules ?? []).filter((f) => {
-    if (!f.title?.trim() || !f.steps?.some((step) => step.trim())) return false;
-    const key = `${f.region ?? ""}:${f.title.replace(/\s/g, "")}:${f.steps.join("|").replace(/\s/g, "")}`;
-    if (seenFix.has(key)) return false;
-    seenFix.add(key);
-    return true;
+  const validFixes = (aiAnalysis?.topFixes ?? rules ?? []).flatMap((f) => {
+    const steps = [...new Set((f.steps ?? []).map((step) => step.trim()).filter(Boolean))];
+    if (!f.title?.trim() || steps.length === 0) return [];
+    const titleKey = `t:${f.title.replace(/\s/g, "")}`;
+    const stepsKey = `s:${steps.join("|").replace(/\s/g, "")}`;
+    if (seenFix.has(titleKey) || seenFix.has(stepsKey)) return [];
+    seenFix.add(titleKey);
+    seenFix.add(stepsKey);
+    return [{ ...f, steps }];
   }).slice(0, 3);
   const fixes = aiAnalysis || rules?.length ? validFixes : null;
   const advice = localAdvice;
@@ -227,7 +249,7 @@ export function AdvisorPanel({
     >
       <button type="button" className="hr-num-head" aria-expanded={open}
         onClick={() => setOpen(!open)}>
-        <span className="hr-num">3</span>
+        <span className="hr-num">4</span>
         <span className="hr-num-txt">
           <b>지금 고칠 것 TOP 3</b>
           <small>바로 바꿔볼 부분</small>
@@ -253,14 +275,14 @@ export function AdvisorPanel({
               <span className="hr-top3-rank">{i + 1}</span>
               <div className="hr-top3-txt">
                 <p className="hr-top3-t1">{f.title}</p>
-                <p className="advice-reason hr-top3-t2">{f.observation}</p>
+                {f.observation?.trim() && <p className="advice-reason hr-top3-t2">{f.observation}</p>}
                 <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
-                <p className="advice-effect">{f.expectedVisualEffect}</p>
-                <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>
-                {f.colorHex && <span aria-label="추천 색상"><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /></span>}
-                {onFeedback && (f.category ?? f.region) && STYLING_CATEGORIES.some(c => c === feedbackCategory((f.category ?? f.region)!)) && <div className="row">
-                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory((f.category ?? f.region)!), "helpful")}>도움이 됐어요</button>
-                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory((f.category ?? f.region)!), "not_helpful")}>별로예요</button>
+                {f.expectedVisualEffect?.trim() && <p className="advice-effect">{f.expectedVisualEffect}</p>}
+                {timeLabel(f.estimatedSeconds) && <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>}
+                {isColorHex(f.colorHex) && <span aria-label="추천 색상"><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /> {f.colorHex}</span>}
+                {onFeedback && feedbackCategoryFor(f) && <div className="row">
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategoryFor(f)!, "helpful")}>도움이 됐어요</button>
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategoryFor(f)!, "not_helpful")}>별로예요</button>
                 </div>}
               </div>
             </article>
@@ -314,9 +336,9 @@ export function AdvisorPanel({
 
       {aiAnalysis && aiAnalysis.cameraAnalysis.recommendations.length > 0 && <div className="advice-context">
         <b>촬영 조건 개선</b>
-        {[...new Set(aiAnalysis.cameraAnalysis.recommendations)].map(t => <p key={t}>{t}</p>)}
+        {[...new Set(aiAnalysis.cameraAnalysis.recommendations.map(t => t.trim()).filter(Boolean))].map(t => <p key={t}>{t}</p>)}
       </div>}
-      {[...new Set(aiAnalysis?.limitations ?? [])].map(t => <p className="evidence" key={t}>{t}</p>)}
+      {[...new Set((aiAnalysis?.limitations ?? []).map(t => t.trim()).filter(Boolean))].map(t => <p className="evidence" key={t}>{t}</p>)}
       {onRecapture && (
         <button className="hr-recheck" type="button" disabled={recaptureBusy} onClick={onRecapture}>
           {recaptureBusy ? "카메라 권한 확인 중…" : "다시 찍어보기"}

@@ -390,9 +390,20 @@ async function savedContent(ctx: Ctx, evaluation: EvaluationSnapshot): Promise<C
   if (!hit) return null;
   const raw = parseJsonField(hit.result, null).value;
   const parsed = contentResultSchema.safeParse(raw);
-  const analysis = validateContentAnalysis(parsed.success ? parsed.data.analysis : raw, adviceContext(evaluation));
-  if (!analysis) return null;
-  return parsed.success ? { ...parsed.data, analysis } : { analysis };
+  const salvaged = validateContentAnalysis(parsed.success ? parsed.data.analysis : raw, adviceContext(evaluation));
+  if (!salvaged) return null;
+  // 저장 시점 프로필이 아니라 현재 제외 설정을 적용한다. 프로필을
+  // 바꾼 뒤 캐시 재조회로 제외 행동이 되살아나면 안 된다.
+  if (ctx.postgres?.guest) salvaged.styleRecommendations = [];
+  const analysis = applyContentExclusions(salvaged, await loadStylingProfile(ctx));
+  if (!parsed.success) return { analysis };
+  return {
+    ...parsed.data,
+    analysis,
+    ...(parsed.data.experimental
+      ? { experimental: sanitizeExperimentalEvidence(parsed.data.experimental) }
+      : {}),
+  };
 }
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
@@ -3577,8 +3588,32 @@ export const Actions = {
       requireOwner(ctx);
       const status = await ctx.postgres?.status(args.key);
       if (!status) return null;
-      const result = args.key.startsWith("content:") ? contentResultSchema : longtermComparisonRecord.shape.result;
-      return { ...status, result: result.nullable().parse(status.result) };
+      if (status.result == null) return { ...status, result: null };
+      if (args.key.startsWith("content:")) {
+        const parsed = contentResultSchema.safeParse(status.result);
+        const salvaged = validateContentAnalysis(
+          parsed.success ? parsed.data.analysis : status.result);
+        if (!salvaged) return { ...status, result: null };
+        if (ctx.postgres?.guest) salvaged.styleRecommendations = [];
+        const analysis = applyContentExclusions(
+          salvaged, await loadStylingProfile(ctx));
+        return { ...status, result: parsed.success ? {
+          ...parsed.data, analysis,
+          ...(parsed.data.experimental
+            ? { experimental: sanitizeExperimentalEvidence(parsed.data.experimental) }
+            : {}),
+        } : { analysis } };
+      }
+      const record = longtermComparisonRecord.shape.result.safeParse(status.result);
+      if (!record.success) return { ...status, result: null };
+      const questionId = record.data.questionId;
+      if (typeof questionId === "string" && longTermQuestion(questionId) &&
+          "coreAnswer" in record.data) {
+        const validated = validateLongTermResult(
+          record.data, questionId as LongTermQuestionId);
+        return { ...status, result: validated.ok ? { ...validated.result } : null };
+      }
+      return { ...status, result: record.data };
     },
   }),
 
@@ -3795,16 +3830,20 @@ export const Actions = {
         let analysis = semantic.analysis;
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental);
-        const removed = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
+        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (analysis.status !== "unassessable") {
           const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
           analysis.topFixes = rankFixes([...snapshot.rules, ...analysis.topFixes], trusted, profile, removed);
-          // region이 아닌 행동 category 기준 제외 필터. 관찰·촬영 조언은 유지.
-          // potentialUnlocks는 레거시 저장본 전용이라 신규 canonical은 비운다.
+          // region이 아닌 행동 category 기준 제외 필터(라벨 위장 포함).
+          // potentialUnlocks 입력은 위에서 []로 고정돼 신규 결과에 없다.
+          const beforeExclusions = analysis.topFixes.length;
           analysis = applyContentExclusions(analysis, profile);
+          for (let i = analysis.topFixes.length; i < beforeExclusions; i++) {
+            removed.push("excluded_category");
+          }
         }
         const issues: { code: string; path: string }[] = [];
         const validated = validateContentAnalysis(analysis, trusted, issues);
