@@ -3087,6 +3087,10 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
+            {viewingRecord && display.evaluation?.shadow && <>
+              <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
+              <EvaluationDetails value={display.evaluation.shadow} />
+            </>}
           </details>
 
           {/* key 접두사 필수: 같은 Fragment 형제인 ChallengeCard와 key가

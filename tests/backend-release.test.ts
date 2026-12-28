@@ -253,6 +253,8 @@ describe("SEC-05/RT-03 Vision", () => {
     const dataDir = mkdtempSync(join(tmpdir(), "oemo-vision-"));
     const { db } = openUserDb(dataDir, migrationsDir, "vision-user");
     let calls = 0;
+    let started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const ctx = {
@@ -263,6 +265,7 @@ describe("SEC-05/RT-03 Vision", () => {
         modelIdentity: "gpt-6-luna",
         complete: async () => {
           calls++;
+          started();
           await gate;
           throw new Error("VISION_FAILED: test");
         },
@@ -278,11 +281,21 @@ describe("SEC-05/RT-03 Vision", () => {
       preview: true, measurementId: args.measurementId,
       imageSha256: sha256Hex(Uint8Array.from(atob(dataBase64), c => c.charCodeAt(0))),
     }));
-    const first = Actions.analyzeContent.handler(ctx as any, args);
-    const second = Actions.analyzeContent.handler(ctx as any, args);
+    const requests = Promise.allSettled([
+      Actions.analyzeContent.handler(ctx as any, args),
+      Actions.analyzeContent.handler(ctx as any, args),
+    ]);
+    // 공유 호출이 진행되는 동안 두 요청이 모두 flight에 연결되도록 한다.
+    await entered;
+    await new Promise<void>(resolve => setImmediate(resolve));
     release();
-    await expect(first).rejects.toThrow("VISION_FAILED");
-    await expect(second).rejects.toThrow("VISION_FAILED");
+    for (const result of await requests) {
+      expect(result.status).toBe("rejected");
+      if (result.status === "rejected") {
+        expect(result.reason).toBeInstanceOf(Error);
+        expect(result.reason.message).toContain("VISION_FAILED");
+      }
+    }
     expect(calls).toBe(1);
   });
 
