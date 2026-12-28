@@ -138,8 +138,8 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).toContain(
       ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
     );
-    expect(viral).not.toContain("num={2}");
-    expect(viral.match(/num=\{3\}/g)?.length).toBe(1);
+    expect(viral.match(/num=\{2\}/g)?.length).toBe(1); // 카드 1/2/3 구조
+    expect(viral).not.toContain("num={3}");
     expect(app.match(/<ViralPanel/g)?.length).toBe(1);
   });
 
@@ -165,8 +165,8 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       "hr-bar-meta",
       "hr-score-delta",
       "hr-verdict-sub",
-      "display.evaluation?.explanation.map",
-      "display.evaluation?.limitations.map",
+      "display.evaluation?.explanation ?? []",
+      "display.evaluation?.limitations ?? []",
       "기기에서 측정한 기본 분석 결과예요",
       "실험 평가 · VNext",
     ]) {
