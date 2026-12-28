@@ -680,14 +680,15 @@ export function salvageContentAnalysis(
     status: unassessable ? "unassessable" : topFixes.length === 3 ? "success" : "partial",
     topFixesStatus: deriveTopFixesStatus(topFixes),
     currentStyle: unassessable ? { styleIds: [], evidence: [] } : {
-      styleIds: salvageEnumArray(currentStyle.styleIds, STYLE_IDS, 3),
+      styleIds: salvageEnumArray(currentStyle.styleIds, STYLE_IDS, 3) as ContentAnalysis["currentStyle"]["styleIds"],
       evidence: salvageTextArray(currentStyle.evidence, 200, 5),
     },
-    tags: unassessable ? [] : salvageEnumArray(raw.tags, TAG_IDS, 4),
+    tags: unassessable ? [] : salvageEnumArray(raw.tags, TAG_IDS, 4) as ContentAnalysis["tags"],
     styleRecommendations: unassessable || !Array.isArray(raw.styleRecommendations) ? []
       : raw.styleRecommendations.flatMap((item) => {
           if (!isRecord(item)) return [];
-          const styleId = salvageEnum(item.styleId, STYLE_IDS);
+          const styleId = salvageEnum(item.styleId, STYLE_IDS) as
+            ContentAnalysis["styleRecommendations"][number]["styleId"] | null;
           const reason = salvageText(item.reason, 300);
           const actions = salvageTextArray(item.actions, 200, 5);
           const confidence = salvageEnum(item.confidence, ["low", "medium", "high"] as const);
