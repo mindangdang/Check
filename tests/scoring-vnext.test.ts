@@ -16,12 +16,12 @@ describe("Scoring VNext registry", () => {
   });
   test("unified VLM schema accepts metricRefs, rejects unknown metric", () => {
     const base = {
-      schemaVersion: CONTENT_SCHEMA_VERSION, status: "success",
+      schemaVersion: CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete", facialInsights: [],
       currentStyle: { styleIds: ["fresh"], evidence: [] }, tags: [],
       styleRecommendations: [], potentialUnlocks: [],
       cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
-      topFixes: Array.from({ length: 3 }, () => ({
-        title: "t", observation: "o", steps: ["a", "b"], expectedVisualEffect: "e",
+      topFixes: Array.from({ length: 3 }, (_, i) => ({
+        title: "t" + i, observation: "o", steps: ["a" + i, "b"], expectedVisualEffect: "e",
         estimatedSeconds: 60, confidence: "medium", region: "hair", featureRefs: ["facialBalance"], actionability: "high", colorHex: null,
         metricRefs: ["hair_face_harmony"], type: "styling",
       })),

@@ -71,6 +71,8 @@ import {
   buildLocalAdvice,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
+import { applyContentExclusions, projectContent } from "../../server/src/shared/viral";
+import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
 import { AdvisorPanel } from "./Advisor";
 import {
   verdictTextFor,
@@ -405,9 +407,11 @@ function ScoreBar({ score }: { score: number }) {
 }
 
 function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
+  // VNext 상세 표시는 기존 계약대로 평가 범위·종합·카테고리 가중치·
+  // 산정 방식·신뢰도를 함께 보여준다. 중복 근거 문구만 제거한다.
   return <div style={{ marginTop: 10 }}>
-    <p className="evidence">평가 범위 {Math.round(value.coverage * 100)}% · {value.partial
-      ? "종합 평가 어려움" : `종합 ${Math.round(value.calibratedScore!)}점`}</p>
+    <p className="evidence">평가 범위 {Math.round(value.coverage * 100)}% · {value.partial || value.calibratedScore == null
+      ? "종합 평가 어려움" : `종합 ${Math.round(value.calibratedScore)}점`}</p>
     {(Object.keys(CATEGORY_WEIGHTS) as (keyof typeof CATEGORY_WEIGHTS)[]).map(cat => {
       const catScore = value.categories[cat].score;
       return <div key={cat} style={{ borderTop: "1px solid var(--line, #ddd)", paddingTop: 8, marginTop: 8 }}>
@@ -415,12 +419,16 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
         <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
         {catScore != null && <ScoreBar score={catScore} />}
         {value.evaluations.filter(e => e.categoryId === cat).map((e, i) => {
-          const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label;
-          const evidence = [...e.observations, ...e.limitations].join(" · ");
-          return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움 · {evidence}</p>
-            : <CauseBar key={e.metricId} name={label ?? e.metricId}
+          const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label ?? e.metricId;
+          const evidence = [...new Set([...e.observations, ...e.limitations]
+            .map(t => t.trim()).filter(Boolean))].join(" · ");
+          return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움{evidence ? ` · ${evidence}` : ""}</p>
+            : <CauseBar key={e.metricId} name={label}
               pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
-              evidence={`${e.provenance === "worker" ? "학습형 추정" : "기기 측정"} · 신뢰도 ${Math.round(e.reliability * 100)}% · ${evidence}`} />;
+              evidence={[e.provenance === "worker" ? "학습형 추정" : "기기 측정",
+                ...(Number.isFinite(e.reliability)
+                  ? [`신뢰도 ${Math.round(e.reliability * 100)}%`] : []),
+                ...(evidence ? [evidence] : [])].join(" · ")} />;
         })}
       </div>;
     })}
@@ -2037,7 +2045,7 @@ export function App() {
     viewingId != null ? (checks.find((c) => c.id === viewingId) ?? null) : null;
 
   const historyAnalysis = useQuery({
-    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision],
+    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision, advicePreferences],
     enabled: !!viewingRecord?.measurementId && !guestSession && !withdrawing,
     queryFn: ({ signal }) => api.getContentAnalysis({
       measurementId: viewingRecord!.measurementId!, revision: viewingRecord!.revision,
@@ -2567,12 +2575,14 @@ export function App() {
     recovered.check.measurementId === display?.measurementId ? recovered : null;
   const categoryEvidence = restored?.categories ?? (viewingRecord ? historyAnalysis.data?.categories
     : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null);
+  const excluded = excludedActionCategories(profile);
+  const visibleAnalysis = restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
+    : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null);
   const sharedAdvice: SharedAdvice = {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
-      : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null),
+    analysis: visibleAnalysis ? applyContentExclusions(visibleAnalysis, profile) : null,
     busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
     error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
@@ -2800,7 +2810,10 @@ export function App() {
     display?.score != null && prevRecord
       ? display.score - prevRecord.score
       : null;
-  const impressionSummary = sharedAdvice.analysis?.topFixes[0]?.title ??
+  // 오늘 상태는 스타일 관찰만. TOP3 첫 항목을 여기서 반복하지 않는다.
+  // 빈 근거 문자열이 폴백을 막지 않게 첫 유효 근거를 쓴다.
+  const impressionSummary = sharedAdvice.analysis?.currentStyle.evidence
+    .map(t => t.trim()).find(Boolean) ??
     (display ? punchlineFor(display) : null);
 
   /* 평소/최고/최근 7일: 같은 산정 방식(scoreKind) 기록만 비교한다.
@@ -3092,14 +3105,18 @@ export function App() {
                 ) : null}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && (
               <p className="evidence">
-                규칙 기반 {display.evaluation.scoring.ruleScore}점 × {display.evaluation.scoring.appliedWeights.rule * 100}%
-                {" + "}AI 평가 {display.evaluation.scoring.vlmScore}점 × {display.evaluation.scoring.appliedWeights.vlm * 100}%
+                규칙 기반 {display.evaluation.scoring.ruleScore}점 × {Math.round(display.evaluation.scoring.appliedWeights.rule * 100)}%
+                {" + "}AI 평가 {display.evaluation.scoring.vlmScore}점 × {Math.round(display.evaluation.scoring.appliedWeights.vlm * 100)}%
                 {" = "}최종 {display.score}점
               </p>
             )}
-            {categoryEvidence && Object.entries(categoryEvidence).map(([key, item]) => (
+            {/* 카테고리별 level·근거는 서로 다른 항목이라 근거 문구가
+                같아도 합치지 않는다. 알 수 없는 카테고리는 표시하지 않는다. */}
+            {categoryEvidence && Object.entries(categoryEvidence)
+              .filter(([key]) => key in VLM_CATEGORY_LABELS)
+              .map(([key, item]) => (
               <p key={key} className="evidence">
-                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"} · {item.evidence}
+                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"}{item.evidence?.trim() && !excludedAdviceText(item.evidence, excluded) ? ` · ${item.evidence}` : ""}
               </p>
             ))}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
@@ -3114,8 +3131,9 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-            {display.evaluation?.explanation.map(t => <p key={t} className="evidence">{t}</p>)}
-            {display.evaluation?.limitations.map(t => <p key={t} className="evidence">{t}</p>)}
+            {[...new Set([...(display.evaluation?.explanation ?? []),
+              ...(display.evaluation?.limitations ?? [])].map(t => t.trim()).filter(Boolean))]
+              .map(t => <p key={t} className="evidence">{t}</p>)}
             {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
             {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
             {display.scoreKind !== "learned" && display.categoryScores && (
@@ -3219,6 +3237,7 @@ export function App() {
             <AdvisorPanel
               localAdvice={viewingRecord ? null : session?.advice ?? null}
               shared={sharedAdvice}
+              profile={profile}
               rules={display.evaluation?.rules ?? null}
               stylingOnly={!viewingRecord && !!session?.stylingOnly}
               onFeedback={guestSession || restored || viewingRecord ? undefined : submitFeedback}
@@ -5002,6 +5021,9 @@ export function App() {
               {(() => {
                 const md = modelDiagnostics;
                 const vlm = content?.measurementId === session?.measurementId ? content?.diagnostics : undefined;
+                const projected = vlm?.analysis ? projectContent({
+                  analysis: vlm.analysis, experimental: vlm.experimental ?? undefined,
+                }, profile) : undefined;
                 const ruleScore = session?.result.evaluation?.scoring?.ruleScore ?? session?.result.score ?? null;
                 const vlmScore = vlm?.experimental?.score ?? null;
                 const difference = ruleScore == null || vlmScore == null
@@ -5044,8 +5066,8 @@ export function App() {
                       ["추천 후보 및 제외 사유", JSON.stringify(vlm?.ranking ?? null)],
                       ["차이 (VLM − 규칙)", difference == null ? "-" : String(difference)],
                       ["오류", vlmFailure ? JSON.stringify(vlmFailure) : "-"],
-                      ["관찰 및 평가 근거", vlm?.experimental ? JSON.stringify(vlm.experimental) : "-"],
-                      ["분석 결과", vlm?.analysis ? JSON.stringify(vlm.analysis) : "-"],
+                      ["관찰 및 평가 근거", projected?.experimental ? JSON.stringify(projected.experimental) : "-"],
+                      ["분석 결과", projected?.analysis ? JSON.stringify(projected.analysis) : "-"],
                     ] : [["기록", !visionConfigured ? "VISION_UNAVAILABLE" : content?.busy ? "분석 중" : "아직 VLM 분석 기록이 없어요"]],
                   ],
                   [

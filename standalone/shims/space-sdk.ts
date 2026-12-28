@@ -44,6 +44,10 @@ export interface InferenceOptions<T> {
   maxAttempts?: 1;
   beforeDispatch?: () => Promise<void>;
   onUsage?: (usage: VisionUsage) => void;
+  /** 스키마 검증 실패 시 원본 JSON을 부분구제한다. null이면 기존 실패.
+   * 반환값은 스키마 재검증을 통과해야 하며, 잘린 JSON·거부·필터
+   * 응답에는 호출되지 않는다. */
+  salvage?: (raw: unknown) => T | null;
 }
 
 export interface Ctx {

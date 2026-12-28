@@ -54,7 +54,7 @@ import {
   type VisualKey,
 } from "./shared/scoring";
 import {
-  LUNA_MODEL, representativeScore, ruleOnlyScore, scoringIdentity,
+  LUNA_MODEL, representativeScore, ruleOnlyScore, scoringIdentity, rubricLevelTo100,
 } from "./shared/vlmEngine";
 import {
   CAPTURE_CONFIG_VERSION,
@@ -87,9 +87,12 @@ import {
 } from "./shared/longTerm";
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
-  contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis, validateContentSemantics,
-  adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, contentResultSchema,
-  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema, type ContentResult, type VisionUsage,
+  contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateContentSemantics,
+  readStoredContent, projectContent, hasContent, deriveTopFixesStatus,
+  adviceContext, rankFixes, ruleFixes, contentResultSchema,
+  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
+  salvageLunaContent, applyContentExclusions, sanitizeExperimentalEvidence,
+  type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
 import { buildEvaluation, SNAPSHOT_VERSION, type EvaluationSnapshot } from "./shared/scoringVNext";
@@ -387,10 +390,8 @@ async function savedContent(ctx: Ctx, evaluation: EvaluationSnapshot): Promise<C
     .orderBy(desc(schema.contentAnalyses.createdAt)).limit(1);
   if (!hit) return null;
   const raw = parseJsonField(hit.result, null).value;
-  const parsed = contentResultSchema.safeParse(raw);
-  const analysis = validateContentAnalysis(parsed.success ? parsed.data.analysis : raw, adviceContext(evaluation));
-  if (!analysis) return null;
-  return parsed.success ? { ...parsed.data, analysis } : { analysis };
+  const stored = readStoredContent(raw, adviceContext(evaluation));
+  return stored ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest) : null;
 }
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
@@ -1348,14 +1349,11 @@ function toLongtermPhotoRecord(r: typeof schema.longtermPhotos.$inferSelect) {
 function toLongtermComparisonRecord(
   r: typeof schema.longtermComparisons.$inferSelect,
 ) {
-  let result: Record<string, unknown> = {};
-  try {
-    const v = JSON.parse(r.result) as unknown;
-    if (v && typeof v === "object" && !Array.isArray(v))
-      result = v as Record<string, unknown>;
-  } catch {
-    /* 손상된 결과는 빈 객체로 — 표시 측이 방어한다 */
-  }
+  if (!longTermQuestion(r.questionId)) return null;
+  const raw = parseJsonField(r.result, null).value;
+  const checked = validateLongTermResult(raw, r.questionId as LongTermQuestionId);
+  if (!checked.ok) return null;
+  const result = { ...checked.result };
   return {
     id: r.id,
     questionId: r.questionId,
@@ -1648,6 +1646,9 @@ const evaluateCheck = defineAction({
         ? pendingResult : undefined;
       requireExpectedAnalysis(reuse?.evaluation);
       if (reuse) {
+        if (!validateContentResult(reuse.result, adviceContext(evaluation))) {
+          return fail("SNAPSHOT_CHANGED", "저장된 분석을 확인해주세요.");
+        }
         evaluation.scoring = reuse.evaluation.scoring;
         evaluation.score = reuse.evaluation.score;
         evaluation.analysisKey = reuse.evaluation.analysisKey;
@@ -2251,6 +2252,7 @@ export const Actions = {
           .select()
           .from(schema.longtermPhotos)
           .orderBy(asc(schema.longtermPhotos.createdAt));
+        const profile = await loadStylingProfile(ctx);
         const longtermComparisonRows = await db
           .select()
           .from(schema.longtermComparisons)
@@ -2264,9 +2266,9 @@ export const Actions = {
               checks: all,
               contentAnalyses: (await db.select().from(schema.contentAnalyses)).map(r => {
                 const raw = parseJsonField(r.result, null).value;
-                const saved = contentResultSchema.safeParse(raw);
+                const saved = readStoredContent(raw);
                 return { cacheKey: r.cacheKey, createdAt: r.createdAt,
-                  ...(saved.success ? saved.data : { analysis: raw }) };
+                  ...(saved ? projectContent(saved, profile) : { analysis: null }) };
               }),
               canonicalInferenceResults: canonicalRows.map((r) => ({
                 measurementId: r.measurementId,
@@ -2295,7 +2297,7 @@ export const Actions = {
                 pastPhotoId: r.pastPhotoId,
                 currentPhotoId: r.currentPhotoId,
                 modelVersion: r.modelVersion,
-                result: parseJsonField(r.result, null).value,
+                result: toLongtermComparisonRecord(r)?.result ?? null,
                 createdAt: r.createdAt,
               })),
               preferencePairs: prefRows.map((r) => ({
@@ -3088,7 +3090,7 @@ export const Actions = {
         .limit(50);
       return {
         photos: photos.map(toLongtermPhotoRecord),
-        comparisons: comparisons.map(toLongtermComparisonRecord),
+        comparisons: comparisons.map(toLongtermComparisonRecord).filter(record => record !== null),
       };
     },
   }),
@@ -3358,7 +3360,9 @@ export const Actions = {
         .from(schema.longtermComparisons)
         .where(eq(schema.longtermComparisons.cacheKey, cacheKey));
       if (hit) {
-        return { comparison: toLongtermComparisonRecord(hit), cached: true };
+        const comparison = toLongtermComparisonRecord(hit);
+        if (!comparison) return fail("VISION_INVALID_OUTPUT", "저장된 비교 결과를 확인해주세요.");
+        return { comparison, cached: true };
       }
       // single-flight: 같은 cacheKey 동시 요청은 VLM을 한 번만 호출한다.
       const flightKey = JSON.stringify([ctx.viewer?.museId, cacheKey]);
@@ -3500,14 +3504,16 @@ export const Actions = {
         if (ctx.postgres && reservation) {
           committing = true;
           await ctx.postgres.finish(reservation, { comparison }, usage);
-          return toLongtermComparisonRecord(comparison);
+          return toLongtermComparisonRecord(comparison)!;
         }
         await db.insert(schema.longtermComparisons).values(comparison).onConflictDoNothing();
         const [row] = await db
           .select()
           .from(schema.longtermComparisons)
           .where(eq(schema.longtermComparisons.cacheKey, cacheKey));
-        return toLongtermComparisonRecord(row!);
+        const saved = toLongtermComparisonRecord(row!);
+        if (!saved) return fail("VISION_INVALID_OUTPUT", "저장된 비교 결과를 확인해주세요.");
+        return saved;
       });
       if (!ctx.postgres) longtermInFlight.set(flightKey, run);
       try {
@@ -3575,8 +3581,22 @@ export const Actions = {
       requireOwner(ctx);
       const status = await ctx.postgres?.status(args.key);
       if (!status) return null;
-      const result = args.key.startsWith("content:") ? contentResultSchema : longtermComparisonRecord.shape.result;
-      return { ...status, result: result.nullable().parse(status.result) };
+      if (status.result == null) return { ...status, result: null };
+      if (args.key.startsWith("content:")) {
+        const stored = readStoredContent(status.result);
+        return { ...status, result: stored
+          ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest) : null };
+      }
+      const record = longtermComparisonRecord.shape.result.safeParse(status.result);
+      if (!record.success) return { ...status, result: null };
+      const questionId = record.data.questionId;
+      if (typeof questionId === "string" && longTermQuestion(questionId) &&
+          "coreAnswer" in record.data) {
+        const validated = validateLongTermResult(
+          record.data, questionId as LongTermQuestionId);
+        return { ...status, result: validated.ok ? { ...validated.result } : null };
+      }
+      return { ...status, result: null };
     },
   }),
 
@@ -3652,7 +3672,9 @@ export const Actions = {
           if (ctx.postgres && snapshot.analysisKey !== cacheKey) {
             return fail("IDEMPOTENCY_CONFLICT", "동일한 측정에 다른 분석 요청이 있어요.");
           }
-          const stored = check ? await savedContent(ctx, snapshot) : pending?.settled?.result;
+          const preview = readStoredContent(pending?.settled?.result, trusted);
+          const stored = check ? await savedContent(ctx, snapshot)
+            : preview && projectContent(preview, profile, !!ctx.postgres?.guest);
           if (!stored) return fail("SNAPSHOT_CHANGED", "저장된 분석을 확인해주세요.");
           return stored;
         }
@@ -3665,8 +3687,7 @@ export const Actions = {
         assertLive();
         let finalized = snapshot;
         let revision = check?.revision ?? null;
-        const experimental = result?.experimental;
-        const { scored, scoring } = result
+        const { scored, scoring } = result && !snapshot.analysisKey
           ? scoreContent(snapshot, result, modelIdentity, check?.configVersion ?? CONFIG_VERSION)
           : { scored: undefined, scoring: undefined };
         if (pending?.settled && !snapshot.analysisKey) {
@@ -3708,10 +3729,12 @@ export const Actions = {
           committing = true;
           await ctx.postgres.finish(reservation, null, usage, !usage?.providerStatus);
         }
+        const visible = result && projectContent(result, profile, !!ctx.postgres?.guest);
+        const experimental = visible?.experimental;
         return {
-          analysis: result?.analysis ?? null, cached, failure: failure ?? null,
+          analysis: visible?.analysis ?? null, cached, failure: failure ?? null,
           evaluation: result ? finalized : null, revision: result ? revision : null,
-          ranking: result?.ranking ?? null,
+          ranking: visible?.ranking ?? null,
           usage: cached ? {
             model: result?.usage?.model ?? null, apiMs: null,
             inputTokens: null, outputTokens: null, reasoningTokens: null,
@@ -3723,6 +3746,12 @@ export const Actions = {
             score: scored.score,
             partialScore: scored.partialScore,
             categoryScores: scored.categoryScores,
+          } : experimental ? {
+            ...experimental,
+            score: snapshot.scoring?.vlmScore ?? null,
+            partialScore: null,
+            categoryScores: Object.fromEntries(Object.entries(experimental.categories).map(([key, value]) =>
+              [key, value.level === null ? null : rubricLevelTo100(value.level)])) as Record<keyof typeof experimental.categories, number | null>,
           } : null,
         };
       };
@@ -3765,7 +3794,10 @@ export const Actions = {
         };
         let raw: z.infer<typeof lunaContentSchema>;
         try {
-          raw = await ctx.inference.complete(prompt, { ...options, schema: lunaContentSchema });
+          // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
+          raw = await ctx.inference.complete(prompt, {
+            ...options, schema: lunaContentSchema, salvage: salvageLunaContent,
+          });
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -3780,39 +3812,48 @@ export const Actions = {
         const generated = candidates.length;
         const semantic = validateContentSemantics({
           ...content, status: status === "unassessable" ? status : "partial",
-          topFixes: candidates, potentialUnlocks: [],
-        }, trusted);
+          topFixes: candidates, topFixesStatus: deriveTopFixesStatus(candidates), potentialUnlocks: [],
+        }, trusted, true);
         if (!semantic.ok) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        const analysis = semantic.analysis;
+        let analysis = semantic.analysis;
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
-        const experimental = raw.experimental;
-        const removed = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
+        const experimental = sanitizeExperimentalEvidence(raw.experimental);
+        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
+        if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
+          stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
+          providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
+        } };
         if (analysis.status !== "unassessable") {
           const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
-          analysis.topFixes = rankFixes([...snapshot.rules, ...analysis.topFixes], trusted, profile, removed);
-          analysis.facialInsights = analysis.facialInsights?.filter(i => !profile?.excludedCategories.includes(i.region));
-          analysis.topFixesStatus = deriveTopFixesStatus(analysis.topFixes);
-          analysis.status = analysis.topFixesStatus === "complete" ? "success" : "partial";
-          analysis.potentialUnlocks = analysis.potentialUnlocks.filter(u => u.region && u.region !== "capture" &&
-            u.limitingFactor && u.hiddenPotential && !profile?.excludedCategories.includes(u.region));
+          const requiredCandidates = hasContent({ ...analysis, topFixes: [] }, experimental)
+            ? undefined : analysis.topFixes;
+          analysis.topFixes = rankFixes(
+            [...snapshot.rules, ...analysis.topFixes], trusted, profile, removed, requiredCandidates,
+          );
+          // region이 아닌 행동 category 기준 제외 필터(라벨 위장 포함).
+          // potentialUnlocks 입력은 위에서 []로 고정돼 신규 결과에 없다.
+          const beforeExclusions = analysis.topFixes.length;
+          analysis = applyContentExclusions(analysis, profile);
+          for (let i = analysis.topFixes.length; i < beforeExclusions; i++) {
+            removed.push("excluded_category");
+          }
         }
         const issues: { code: string; path: string }[] = [];
-        const validated = validateContentAnalysis(analysis, trusted, issues);
-        if (!validated) return { result: null, cached: false, usage, failure: {
+        const result = validateContentResult({
+          experimental, analysis, usage,
+          ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.topFixes.length },
+        }, trusted, issues);
+        if (!result) return { result: null, cached: false, usage, failure: {
           stage: "final_validation", code: "VISION_INVALID_OUTPUT",
           providerStatus: usage?.providerStatus ?? null, issues,
         } };
-        const result = contentResultSchema.parse({
-          experimental, analysis: validated, usage,
-          ranking: { generated, rules: snapshot.rules.length, removed, selected: validated.topFixes.length },
-        });
         return { result, cached: false, usage };
       })().then(respond);
       if (ctx.postgres) return run.catch(async error => {

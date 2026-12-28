@@ -1105,6 +1105,19 @@ async function completeWithinBudget<T>(
         : undefined
       : stripped;
     const validated = options.schema.safeParse(unwrapped);
+    if (!validated.success && options.salvage) {
+      // 부분구제 결과도 스키마를 다시 통과해야만 반환한다.
+      // salvage가 던지거나 스키마 밖 값을 만들면 원래 검증 실패로 둔다.
+      try {
+        const salvaged = options.salvage(unwrapped);
+        if (salvaged !== null && salvaged !== undefined) {
+          const revalidated = options.schema.safeParse(salvaged);
+          if (revalidated.success) return revalidated.data;
+        }
+      } catch {
+        /* salvage 실패는 원래 스키마 실패 경로로 떨어진다 */
+      }
+    }
     if (!validated.success) {
       const zodIssues = validated.error.issues;
       const semanticOnly =

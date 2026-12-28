@@ -64,6 +64,29 @@ export function ViralPanel({ measurementId, advice }: {
   measurementId: string | null; advice: SharedAdvice;
 }) {
   const { analysis } = advice;
+  // 동일한 항목만 한 번 표시하고 같은 부위의 다른 관찰은 유지한다.
+  const seenInsights = new Set<string>();
+  const validInsights = new Set((analysis?.facialInsights ?? []).filter((item) => {
+    const valid = item.region in regionLabels &&
+      [item.observation, item.perceivedImpression, item.recommendedStyle,
+        item.recommendationReason, item.stylingMethod, item.expectedVisualEffect]
+        .every((v) => typeof v === "string" && v.trim().length > 0);
+    const key = JSON.stringify(item);
+    if (!valid || seenInsights.has(key)) return false;
+    seenInsights.add(key);
+    return true;
+  }));
+  // potentialUnlocks는 레거시 저장본 전용 폴백이다. 유효한
+  // facialInsights가 없을 때만, 빈 필드·중복을 제외하고 보여준다.
+  const seenUnlocks = new Set<string>();
+  const validUnlocks = (analysis?.potentialUnlocks ?? []).filter((u) => {
+    const valid = [u.feature, u.observation, u.action, u.expectedVisualEffect]
+      .every((v) => typeof v === "string" && v.trim().length > 0);
+    const key = JSON.stringify(u);
+    if (!valid || seenUnlocks.has(key)) return false;
+    seenUnlocks.add(key);
+    return true;
+  });
   const [open, setOpen] = useState<string | null>(null);
   const toggle = (key: string, event: Parameters<typeof trackAnalytics>[0]) => {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
@@ -76,23 +99,28 @@ export function ViralPanel({ measurementId, advice }: {
       <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
-        {analysis?.facialInsights?.map((item) => (
-          <div key={item.region}>
+        {analysis?.facialInsights?.map((item, i) => validInsights.has(item) && (
+          <div key={item.region + "-" + i}>
             <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
-            <p>{item.observation} {item.perceivedImpression}</p>
+            <p>{item.observation}{item.observation.includes(item.perceivedImpression)
+              ? "" : ` ${item.perceivedImpression}`}</p>
             <p>{item.recommendationReason}</p>
             <p>적용 방법 · {item.stylingMethod}</p>
             <p>{item.expectedVisualEffect}</p>
-            <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]} · {item.limitations}</p>
+            <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]}{item.limitations?.trim() ? ` · ${item.limitations}` : ""}</p>
           </div>
         ))}
-        {analysis && !analysis.facialInsights?.length && (analysis.potentialUnlocks.length === 0
+        {analysis && validInsights.size === 0 && (validUnlocks.length === 0
           ? <p className="evidence">이 사진에선 디테일이 잘 안 보여요. 밝은 곳에서 다시 찍어봐요.</p>
           : <>
             <p>{pickPhrase("potential", measurementId ?? "").text}</p>
-            {analysis.potentialUnlocks.map((u) => (
-              <div key={u.feature}><strong>봉인된 매력: {u.feature}</strong>
-                <p>{u.hiddenPotential}</p><p>{u.observation}</p><p>{u.limitingFactor}</p><p>해금: {u.action} ({u.estimatedSeconds}초)</p><p>{u.expectedVisualEffect}</p></div>))}
+            {validUnlocks.map((u, i) => (
+              <div key={`${u.feature}-${i}`}><strong>봉인된 매력: {u.feature}</strong>
+                {u.hiddenPotential?.trim() && <p>{u.hiddenPotential}</p>}
+                <p>{u.observation}</p>
+                {u.limitingFactor?.trim() && <p>{u.limitingFactor}</p>}
+                <p>해금: {u.action}{Number.isFinite(u.estimatedSeconds) ? ` (${u.estimatedSeconds}초)` : ""}</p>
+                <p>{u.expectedVisualEffect}</p></div>))}
           </>
         )}
       </NumCard>
