@@ -133,7 +133,7 @@ describe("gender-aware 기본 카테고리", () => {
       (r) => r.category === "lip",
     );
     expect(lip?.colorSwatches?.[0]?.hex).toMatch(/^#[0-9A-F]{6}$/);
-    expect(lip?.reason).toContain("퍼스널컬러를 확정한 것은 아니");
+    expect(lip?.reason).toContain("오늘 사진 기준");
   });
 
   test("미설정/unspecified는 중립 기준으로 추천한다", () => {
@@ -144,7 +144,7 @@ describe("gender-aware 기본 카테고리", () => {
       );
       expect(top3.length).toBe(3);
       expect(
-        top3.some((r) => r.personalizationReason.includes("성별 기본값 없이")),
+        top3.some((r) => r.personalizationReason.includes("사진에서 눈에 띈")),
       ).toBe(true);
       for (const r of advice.personalizedRecommendations ?? []) {
         expect(r.observation.length).toBeGreaterThan(0);
@@ -293,7 +293,7 @@ describe("피드백과 랭킹 공식", () => {
       { occasion: "면접", desiredVibe: "깔끔한" },
     );
     expect(recs.map((r) => r.category)).toEqual(["fashion"]);
-    expect(recs[0]?.personalizationReason).toContain("선호 카테고리");
+    expect(recs[0]?.personalizationReason).toContain("취향에 맞춰");
   });
 });
 

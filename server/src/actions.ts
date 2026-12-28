@@ -3634,7 +3634,7 @@ export const Actions = {
       const cacheKey = args.measurementId + ":" + digest;
       const flightKey = cacheKey + ":" + (check?.revision ?? pending?.id);
       const assertLive = () => {
-        if (ctx.requestSignal?.aborted || (!ctx.postgres && pending && previews.get(key) !== pending)) {
+        if ((!ctx.postgres?.guest && ctx.requestSignal?.aborted) || (!ctx.postgres && pending && previews.get(key) !== pending)) {
           return fail("SNAPSHOT_CHANGED", "평가 기록이나 동의가 변경됐어요.");
         }
       };
@@ -3737,25 +3737,30 @@ export const Actions = {
         const cached = await readCached();
         assertLive();
         if (cached) return { result: cached, cached: true };
-        if (ctx.postgres && ticket) {
+        const claim = async () => {
+          if (!ctx.postgres || !ticket) return;
+          if (ctx.requestSignal?.aborted) fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
           reservation = await ctx.postgres.claim("content:" + args.measurementId, digest, {
             measurementId: args.measurementId, ticket: ticket.id, payloadHash: ticket.payloadHash,
             revision: ticket.revision, imageHash: photoHash,
           });
           assertLive();
-        }
+        };
+        // 무료 실행권은 공급자 요청의 준비가 끝난 뒤에만 예약한다.
+        if (!ctx.postgres?.guest) await claim();
         const preferences = {
           preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
           preferredVibes: profile?.preferredVibes, makeupPreference: profile?.makeupPreference,
           availableTimeSeconds: profile?.availableTimeSeconds,
         };
-        const prompt = buildContentPrompt(desiredStyleId, trusted) +
+        const prompt = buildContentPrompt(desiredStyleId, trusted, !!ctx.postgres?.guest) +
           "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences);
         let usage: VisionUsage | undefined;
         const options = {
-          system: "너는 스타일링 관찰자다. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
+          system: "너는 사진 속 스타일을 짚어주는 친구야. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
           images: [{ dataBase64: args.image.dataBase64, mimeType: "image/jpeg" as const }],
           timeout_secs: 50, maxAttempts: 1 as const,
+          beforeDispatch: ctx.postgres?.guest ? claim : undefined,
           onUsage: (value: VisionUsage) => { usage = value; },
         };
         let raw: z.infer<typeof lunaContentSchema>;
@@ -3783,6 +3788,7 @@ export const Actions = {
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
         const analysis = semantic.analysis;
+        if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = raw.experimental;
         const removed = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (analysis.status !== "unassessable") {

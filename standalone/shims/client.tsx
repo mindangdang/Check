@@ -2,7 +2,7 @@
 //
 // - createActionClient: 플랫폼 RPC 대신 POST /api/actions/:name HTTP 호출.
 //   인증 토큰은 로그인 페이지(/login)가 localStorage에 저장한 Supabase
-//   access token을 Authorization: Bearer로 보낸다. 401이면 로그인으로 보낸다.
+//   access token을 Authorization: Bearer로 보낸다. 만료 토큰은 제거하고 홈을 다시 연다.
 // - spaceQueryClient: 플랫폼 공유 QueryClient 대신 일반 QueryClient.
 // - SafeAreaTopScrim: 호스트 chrome이 없으므로 CSS safe-area inset만 적용.
 
@@ -27,6 +27,23 @@ function captureStagingTokenFromFragment(): void {
   }
 }
 captureStagingTokenFromFragment();
+
+// 탭마다 한 계정의 캐시와 요청만 유지한다. 다른 탭의 로그인 및 뒤로 가기 복원도 확인한다.
+function readAccessToken() {
+  try { return localStorage.getItem(ACCESS_TOKEN_KEY); } catch { return null; }
+}
+const sessionToken = readAccessToken();
+function sameSession() {
+  if (readAccessToken() === sessionToken) return true;
+  location.replace("/");
+  return false;
+}
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", event => {
+    if (event.key === ACCESS_TOKEN_KEY || event.key === null) sameSession();
+  });
+  window.addEventListener("pageshow", () => sameSession());
+}
 
 interface RuntimeConfig {
   apiBaseUrl?: string;
@@ -74,7 +91,9 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
         if (typeof prop !== "string") return undefined;
         return async (args: unknown, options?: { signal?: AbortSignal }) => {
           const call = async () => {
-            const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+            if (!sameSession()) throw new SpaceActionError("로그인 상태가 바뀌었어요.", 401, "UNAUTHORIZED");
+            // 로그인 직후의 임시 결과 조회도 게스트 쿠키로만 인가한다.
+            const token = prop === "guestStatus" ? null : sessionToken;
             const stagingToken = localStorage.getItem(STAGING_TOKEN_KEY);
             return fetch(`${apiBaseUrl()}/api/actions/${prop}`, {
               method: "POST",
@@ -108,9 +127,9 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
             const cfg = (
               globalThis as { __OEMO_CONFIG__?: { staging?: boolean } }
             ).__OEMO_CONFIG__;
-            if (!cfg?.staging) {
+            if (!cfg?.staging && sessionToken && sameSession()) {
               localStorage.removeItem(ACCESS_TOKEN_KEY);
-              location.assign("/login");
+              location.replace("/");
             }
             throw new SpaceActionError("로그인이 필요해요.", 401, "UNAUTHORIZED");
           }

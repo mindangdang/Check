@@ -4,7 +4,7 @@
 //   1. analytics 이벤트 sanitize — allowlist 방식. PII(사진·토큰·이메일·
 //      전화·사용자 id·자유 텍스트·랜드마크·embedding)는 어떤 경로로도
 //      통과하지 않는다. 허용 키도 enum/범위 검증 후에만 남긴다.
-//   2. guest(미가입) 제한 — 첫 분석 전 가입 강제를 없애는 로컬 체험
+//   2. guest(미가입) 판정 — 첫 분석 전 가입 강제를 없애는 로컬 체험
 //      경로의 정책. 로컬 분석·공유 카드만 허용하고, 서버 비용/기록이
 //      드는 Vision·저장·기록 조회·개인화는 가입 후로 미룬다.
 //   3. share card spec — 9:16(스토리)·1:1(피드) 규격과 입력 검증.
@@ -33,7 +33,6 @@ export const ANALYTICS_EVENTS = [
   "share_cancelled",
   "self_estimate_submitted", "content_analysis_requested",
   "style_recommendation_opened", "potential_unlock_opened",
-  "camera_analysis_opened", "perspective_simulation_viewed",
   "share_card_generated", "share_action_requested",
   "challenge_created", "challenge_opened", "challenge_completed",
   "wrapped_viewed",
@@ -158,122 +157,8 @@ export function sanitizeAnalyticsEvent(
 }
 
 /* ================================================================
- * 2. Guest 제한
+ * 2. Guest 판정
  * ================================================================ */
-
-export type GuestAction =
-  | "local_analysis"
-  | "vision_analysis"
-  | "save_record"
-  | "view_history"
-  | "share_card"
-  | "personalization";
-
-export interface GuestLimits {
-  /** 하루 로컬 분석 체험 횟수 (재촬영 필요 판정은 세지 않는다) */
-  maxLocalAnalysesPerDay: number;
-}
-
-export const DEFAULT_GUEST_LIMITS: GuestLimits = {
-  maxLocalAnalysesPerDay: 3,
-};
-
-/** 기기 localStorage에 두는 게스트 사용량 키 (서버 전송 없음). */
-export const GUEST_USAGE_STORAGE_KEY = "oemo-guest-usage";
-
-export interface GuestUsageState {
-  /** YYYY-MM-DD (기기 로컬 날짜) */
-  dateKey: string;
-  localAnalyses: number;
-}
-
-export function emptyGuestUsage(dateKey: string): GuestUsageState {
-  return { dateKey, localAnalyses: 0 };
-}
-
-/** localStorage 등 신뢰할 수 없는 입력을 안전한 상태로 정규화한다. */
-export function parseGuestUsageState(
-  raw: unknown,
-  todayKey: string,
-): GuestUsageState {
-  let value: unknown = raw;
-  if (typeof raw === "string") {
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      return emptyGuestUsage(todayKey);
-    }
-  }
-  if (!isRecord(value)) return emptyGuestUsage(todayKey);
-  const dateKey =
-    typeof value.dateKey === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.dateKey)
-      ? value.dateKey
-      : todayKey;
-  const n = value.localAnalyses;
-  const localAnalyses =
-    typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= 10_000
-      ? n
-      : 0;
-  // 날짜가 바뀌었으면 어제 횟수는 버린다.
-  return dateKey === todayKey
-    ? { dateKey, localAnalyses }
-    : emptyGuestUsage(todayKey);
-}
-
-/** 로컬 분석 1회 성공을 기록한 새 상태 (날짜 변경 시 리셋). */
-export function recordGuestAnalysis(
-  state: GuestUsageState,
-  todayKey: string,
-): GuestUsageState {
-  const base = state.dateKey === todayKey ? state : emptyGuestUsage(todayKey);
-  return { dateKey: todayKey, localAnalyses: base.localAnalyses + 1 };
-}
-
-export interface GuestAccess {
-  allowed: boolean;
-  /** 거부 사유. 허용이면 null. */
-  reason: "daily_limit" | "signup_required" | null;
-  /** 오늘 남은 로컬 분석 횟수 (local_analysis 기준) */
-  remainingToday: number;
-  requiresSignup: boolean;
-}
-
-/**
- * 게스트 정책 판정.
- * - local_analysis: 하루 상한까지 허용 (첫 분석 전 가입 강제 없음)
- * - share_card: 허용 (바이럴 경로, 서버 비용 없음)
- * - vision/save/history/personalization: 가입 필요
- *   (서버 비용·기록 영속·개인 데이터가 걸려 있어 게스트에게 열지 않는다)
- */
-export function evaluateGuestAccess(
-  state: GuestUsageState,
-  action: GuestAction,
-  todayKey: string,
-  limits: GuestLimits = DEFAULT_GUEST_LIMITS,
-): GuestAccess {
-  const used = state.dateKey === todayKey ? state.localAnalyses : 0;
-  const max = Math.max(0, Math.floor(limits.maxLocalAnalysesPerDay));
-  const remainingToday = Math.max(0, max - used);
-  if (action === "local_analysis") {
-    return remainingToday > 0
-      ? { allowed: true, reason: null, remainingToday, requiresSignup: false }
-      : {
-          allowed: false,
-          reason: "daily_limit",
-          remainingToday: 0,
-          requiresSignup: true,
-        };
-  }
-  if (action === "share_card") {
-    return { allowed: true, reason: null, remainingToday, requiresSignup: false };
-  }
-  return {
-    allowed: false,
-    reason: "signup_required",
-    remainingToday,
-    requiresSignup: true,
-  };
-}
 
 /**
  * 현재 세션이 게스트인지 판정한다.

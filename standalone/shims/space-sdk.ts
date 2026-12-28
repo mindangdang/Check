@@ -42,6 +42,7 @@ export interface InferenceOptions<T> {
   images?: InferenceImage[];
   timeout_secs?: number;
   maxAttempts?: 1;
+  beforeDispatch?: () => Promise<void>;
   onUsage?: (usage: VisionUsage) => void;
 }
 

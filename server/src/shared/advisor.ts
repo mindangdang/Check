@@ -1,5 +1,5 @@
 /* ================================================================
- * 스타일링 어드바이저 (advisor-2.1.0, 개인화 프로필·랭킹 포함)
+ * 스타일링 어드바이저 (advisor-2.2.0, 개인화 프로필·랭킹 포함)
  *
  * 로컬 조언과 개인화 문맥을 제공한다.
  * 로컬 어드바이저 (이 파일): 기기 안에서 측정한 정량 feature
@@ -19,7 +19,7 @@
  *   기대 효과가 아니다.
  * ================================================================ */
 
-export const ADVISOR_VERSION = "advisor-2.1.0";
+export const ADVISOR_VERSION = "advisor-2.2.0";
 
 /** 개인화 카테고리 키 (프론트와 공유하는 계약). */
 export const STYLING_CATEGORY_KEYS = [
@@ -630,32 +630,30 @@ export function personalizationReasonFor(
   const feedback = profile?.categoryFeedback?.[category];
   let reason: string;
   if (explicitlyPreferred(category, profile, context)) {
-    reason = `선호 카테고리로 선택한 ${label} 영역이라 우선했어요.`;
+    reason = `취향에 맞춰 ${label}부터!`;
   } else if (isFiniteNum(feedback) && feedback > 0) {
-    reason = `이전에 ${label} 추천이 도움이 됐다고 알려줘서 순위를 올렸어요.`;
+    reason = `지난번에 잘 맞았던 ${label} 팁, 이번에도 챙겨봤어.`;
   } else if (contextMatchForCategory(category, context) >= 0.95) {
     const occasion = context?.occasion?.trim();
     const vibe = context?.desiredVibe?.trim();
     reason = occasion
-      ? `${occasion} 상황에서는 ${label} 정리가 인상에 크게 작용해요.`
+      ? `${occasion}엔 ${label} 쪽이 포인트야.`
       : vibe
-        ? `원하는 ${vibe} 분위기와 ${label} 영역이 잘 맞아요.`
-        : `${label} 영역이 지금 상황과 잘 맞아요.`;
+        ? `${vibe} 무드엔 ${label} 쪽이 딱이야.`
+        : `오늘은 ${label} 쪽부터!`;
   } else if (
     MAKEUP_CATEGORIES.includes(category) &&
     (context?.makeupPreference ?? profile?.makeupPreference) === "regular"
   ) {
-    reason = `메이크업을 즐기는 편이라고 알려줘서 ${label} 수정을 포함했어요.`;
+    reason = `메이크업 즐긴다길래 ${label} 팁도 챙겼어.`;
   } else if (
     (profile?.genderPreference === "male" ||
       profile?.genderPreference === "female") &&
     DEFAULT_STYLING_CATEGORIES[profile.genderPreference].includes(category)
   ) {
-    reason = `${label} 영역이 선택한 스타일링 기본 영역에 포함돼요.`;
-  } else if (!profile || profile.genderPreference === "unspecified") {
-    reason = `성별 기본값 없이 관찰 근거 중심으로 ${label} 영역을 골랐어요.`;
+    reason = `평소 스타일에 맞춰 ${label}도 챙겼어.`;
   } else {
-    reason = `관찰 근거가 뚜렷해 ${label} 영역을 포함했어요.`;
+    reason = `사진에서 눈에 띈 ${label}부터!`;
   }
   const available = context?.availableTimeSeconds ?? profile?.availableTimeSeconds;
   if (
@@ -663,7 +661,7 @@ export function personalizationReasonFor(
     isFiniteNum(estimatedTimeSeconds) &&
     estimatedTimeSeconds <= available
   ) {
-    reason += ` 가용 시간 안에 끝낼 수 있어요.`;
+    reason += ` 시간도 충분해!`;
   }
   return reason;
 }
@@ -869,7 +867,7 @@ export function lipPaletteFor(
         { name: "딥 로즈", hex: "#9E4A56" },
       ],
       reason:
-        "어두운 쿨톤 상의에는 밝은 오렌지보다 채도를 낮춘 로즈 계열이 얼굴과 상의 사이의 색 대비를 부드럽게 이어줘요.",
+        "어두운 쿨톤 상의엔 차분한 로즈가 딱이야.",
     };
   }
   if (warmOutfit || warmSkin) {
@@ -881,7 +879,7 @@ export function lipPaletteFor(
         { name: "코랄 베이지", hex: "#CE8B6D" },
       ],
       reason:
-        "사진상 피부·상의가 따뜻한 색 방향이라 코랄·테라코타 계열이 얼굴 중앙의 생기를 자연스럽게 살려줘요.",
+        "따뜻한 피부 톤과 상의엔 코랄이나 테라코타가 잘 맞아.",
     };
   }
   return {
@@ -892,7 +890,7 @@ export function lipPaletteFor(
       { name: "핑크 베이지", hex: "#C48B84" },
     ],
     reason:
-      "과하지 않은 로즈 핑크 계열은 대부분의 착장과 무난하게 어울리고 얼굴 중앙에 생기를 더해줘요.",
+      "로즈 핑크는 착장에 자연스럽게 녹아들면서 생기도 챙겨줘.",
   };
 }
 
@@ -948,21 +946,21 @@ export function buildLocalAdvice(
   const observations: AdviceObservation[] = [];
   const candidates: Candidate[] = [];
   const limitations: string[] = [
-    "측정값·색상 샘플 기준이라 세부 맥락은 확정하지 않아요.",
-    "근거 표시는 정확도 확률이 아니에요.",
+    "오늘 사진에서 보이는 색과 모양 기준이야.",
+    "근거 표시는 사진에서 얼마나 잘 보였는지 알려줘.",
   ];
   if (!hasBaseline) {
     limitations.push(
-      `기준선 ${baselineDays}일분이라 평소 대비 설명은 제한적이에요.`,
+      `기준선이 ${baselineDays}일치라 평소랑 비교하긴 아직 일러.`,
     );
   }
   if (lightingQuality < 0.55) {
     limitations.push(
-      "조명이 고르지 않아 색상 차이는 조명 영향일 수 있어요.",
+      "빛이 고르지 않아 색이 달라 보일 수도 있어.",
     );
   }
   if (!outfitVisible) {
-    limitations.push("착장이 안 보여 옷 색상은 분석하지 않았어요.");
+    limitations.push("착장이 안 보여서 옷 색은 패스!");
   }
 
   const makeupKnown = user.makeup;
@@ -996,16 +994,16 @@ export function buildLocalAdvice(
     return true;
   };
   if (!profile) {
-    limitations.push("개인화 프로필이 없어 성별 기본값 없이 중립 기준으로 추천했어요.");
+    limitations.push("오늘 사진만 보고 골랐어.");
   }
   if (makeupPreference === "none" || makeupKnown === false) {
-    limitations.push("메이크업 관심 없음으로 설정돼 립·메이크업 추천은 제외했어요.");
+    limitations.push("취향에 맞춰 메이크업 팁은 뺐어.");
   }
   const excludedLabels = (profile?.excludedCategories ?? [])
     .filter(isStylingCategoryKey)
     .map((c) => STYLING_CATEGORY_LABELS[c]);
   if (excludedLabels.length) {
-    limitations.push(`제외한 영역(${excludedLabels.join("·")})은 추천에서 뺐어요.`);
+    limitations.push(`제외한 영역(${excludedLabels.join("·")})은 추천에서 뺐어.`);
   }
 
   // --- 눈 밑 명암 (underEyeDiff: z 음수 = 평소보다 어두움) ---
@@ -1013,25 +1011,25 @@ export function buildLocalAdvice(
   if (underEyeZ != null && underEyeZ < -0.6) {
     observations.push({
       region: REGION_LABEL.underEye ?? "눈 밑",
-      observation: "눈 밑 명암 대비가 평소보다 강하게 나타나요.",
-      baselineDifference: `눈밑 명도 차이 지표가 평소보다 눈에 띄게 달라요.`,
-      visualEffect: "얼굴 중앙의 생기가 약해 보이고 피곤한 인상이 먼저 읽혀요.",
+      observation: "오늘은 눈 밑 그림자가 평소보다 진해.",
+      baselineDifference: `눈밑 명도 차이 쪽이 평소와 꽤 달라.`,
+      visualEffect: "눈 밑 그림자가 먼저 보여서 살짝 피곤해 보여.",
       evidence: ["underEyeDiff z-score", "볼-눈밑 CIELAB L* 차이"],
       confidence: clamp01(0.45 + 0.4 * rel("underEyeDiff")),
     });
     if (makeupCategoryAllowed("makeup")) {
       candidates.push({
         category: "makeup",
-        observation: "눈 밑 명암 대비가 평소보다 강하게 나타나요.",
-        title: "눈 밑 삼각존만 얇게 정리하기",
+        observation: "오늘은 눈 밑 그림자가 평소보다 진해.",
+        title: "컨실러는 눈 밑 경계에만 톡",
         targetRegion: "눈 밑",
-        reason: "눈 밑 명암이 오늘 인상 하락의 핵심 요인 중 하나예요.",
+        reason: "눈 밑 그림자가 눈매를 가리고 있어.",
         instructions: [
-          "컨실러를 눈 밑 전체가 아닌 어두운 경계선에만 소량 찍어요.",
-          "손가락 열로 경계만 풀어 두껍게 쌓이지 않게 해요.",
-          "파우더는 아주 얇게, 주름에 끼지 않게 눌러요.",
+          "어두운 경계에만 컨실러를 톡 찍어봐.",
+          "손끝으로 경계만 살살 펴줘.",
+          "파우더는 주름에 끼지 않게 얇게!",
         ],
-        expectedVisualEffect: "눈가 명암 대비가 줄고 얼굴 중앙이 밝아 보여요.",
+        expectedVisualEffect: "눈가가 한결 환해질 듯.",
         estimatedTimeSeconds: 60,
         confidence: clamp01(0.45 + 0.4 * rel("underEyeDiff")),
         priority: 0,
@@ -1043,15 +1041,15 @@ export function buildLocalAdvice(
     } else {
       candidates.push({
         category: "skin",
-        observation: "눈 밑 명암 대비가 평소보다 강하게 나타나요.",
-        title: "눈 밑을 차갑게 눌러 명암 완화하기",
+        observation: "오늘은 눈 밑 그림자가 평소보다 진해.",
+        title: "눈 밑에 시원한 물수건 30초",
         targetRegion: "눈 밑",
-        reason: "메이크업 없이도 눈 밑 명암 대비를 줄이는 쪽이 인상에 작용해요.",
+        reason: "눈 밑만 살짝 정리해도 눈매가 살아날 듯.",
         instructions: [
-          "차가운 물수건이나 손가락으로 눈 밑을 30초 가볍게 눌러요.",
-          "눈을 비비지 말고, 보습제를 얇게 발라 건조한 경계를 풀어요.",
+          "시원한 물수건을 눈 밑에 30초만 대봐.",
+          "비비지 말고 보습제만 얇게 발라줘.",
         ],
-        expectedVisualEffect: "눈가 명암 대비가 줄고 피곤한 인상이 완화돼 보여요.",
+        expectedVisualEffect: "눈가가 한결 편안해 보일 듯.",
         estimatedTimeSeconds: 45,
         confidence: clamp01(0.45 + 0.4 * rel("underEyeDiff")),
         priority: 0,
@@ -1068,24 +1066,24 @@ export function buildLocalAdvice(
   if (rednessZ != null && rednessZ < -0.6) {
     observations.push({
       region: REGION_LABEL.cheek ?? "볼",
-      observation: "볼 붉은기가 평소보다 강하게 측정돼요.",
-      baselineDifference: `붉은기 지표가 평소보다 눈에 띄게 달라요.`,
-      visualEffect: "피부 표현이 얼룩져 보이고 블러셔를 더하면 과해 보일 수 있어요.",
+      observation: "오늘 볼에 평소보다 컬러가 많이 올라왔네.",
+      baselineDifference: `붉은기 쪽이 평소와 꽤 달라.`,
+      visualEffect: "블러셔까지 더하면 볼만 보일 수도!",
       evidence: ["redness z-score", "볼-이마 CIELAB a* 차이"],
       confidence: clamp01(0.4 + 0.4 * rel("redness")),
     });
     if (makeupCategoryAllowed("makeup")) {
       candidates.push({
         category: "makeup",
-        observation: "볼 붉은기가 평소보다 강하게 측정돼요.",
-        title: "블러셔는 줄이고 붉은기만 눌러주기",
+        observation: "오늘 볼에 평소보다 컬러가 많이 올라왔네.",
+        title: "블러셔는 평소의 반만!",
         targetRegion: "볼",
-        reason: "오늘은 볼 붉은기가 이미 강해서 색을 더하면 인상이 무거워져요.",
+        reason: "볼에 이미 색이 꽤 올라왔어.",
         instructions: [
-          "블러셔는 평소의 절반 이하로, 광대 바깥쪽에만 옅게 올려요.",
-          "붉은 경계가 도드라지는 부분만 베이스를 얇게 덧발라 균일하게 맞춰요.",
+          "광대 바깥쪽에만 옅게 올려봐.",
+          "붉은 경계에만 베이스를 살짝 덧발라줘.",
         ],
-        expectedVisualEffect: "피부 표현이 균일해지고 얼굴이 차분해 보여요.",
+        expectedVisualEffect: "볼 톤이 한결 차분해질 듯.",
         estimatedTimeSeconds: 60,
         confidence: clamp01(0.4 + 0.4 * rel("redness")),
         priority: 0,
@@ -1097,15 +1095,15 @@ export function buildLocalAdvice(
     } else {
       candidates.push({
         category: "skin",
-        observation: "볼 붉은기가 평소보다 강하게 측정돼요.",
-        title: "볼을 차갑게 눌러 붉은기 가라앉히기",
+        observation: "오늘 볼에 평소보다 컬러가 많이 올라왔네.",
+        title: "볼에 시원한 물수건 30초",
         targetRegion: "볼",
-        reason: "색을 더하지 않고 붉은 경계만 가라앉히는 편이 차분해 보여요.",
+        reason: "볼 톤만 살짝 정리해보자.",
         instructions: [
-          "차가운 물수건을 볼에 30초 대고 가볍게 눌러요.",
-          "문지르지 말고, 보습제를 얇게 발라 건조함을 줄여요.",
+          "시원한 물수건으로 볼을 30초만 눌러봐.",
+          "문지르지 말고 보습제만 얇게!",
         ],
-        expectedVisualEffect: "피부 표현이 균일해지고 얼굴이 차분해 보여요.",
+        expectedVisualEffect: "볼 톤이 한결 차분해질 듯.",
         estimatedTimeSeconds: 45,
         confidence: clamp01(0.4 + 0.4 * rel("redness")),
         priority: 0,
@@ -1137,10 +1135,10 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.skin ?? "피부",
       observation:
-        `피부 영역 중 붉은 영역이 약 ${redPct}%, 잡티처럼 보이는 국소 색상 차이가 약 ${blemishPct}%로 측정돼요. ` +
-        "전역 톤이 균일해도 국소 영역은 따로 눈에 띌 수 있어요.",
+        `사진 속 붉은 영역은 약 ${redPct}%, 색이 튀는 부분은 약 ${blemishPct}%야. ` +
+        "전체 톤은 고른데 일부만 튈 수도 있어.",
       baselineDifference: null,
-      visualEffect: "피부 표현이 부분적으로 얼룩져 보여 전체 인상이 덜 정돈돼 보일 수 있어요.",
+      visualEffect: "볼 쪽 색 차이가 먼저 눈에 들어와.",
       evidence: ["국소 a* 잔차 면적 비율", "국소 색상 잔차 면적 비율"],
       confidence: clamp01(
         0.35 + 0.4 * Math.max(rel("rednessAreaRatio"), rel("blemishAreaRatio")),
@@ -1149,16 +1147,16 @@ export function buildLocalAdvice(
     if (makeupCategoryAllowed("makeup")) {
       candidates.push({
         category: "makeup",
-        observation: `피부 영역 중 붉은 영역이 약 ${redPct}%, 잡티처럼 보이는 국소 색상 차이가 약 ${blemishPct}%로 측정돼요.`,
-        title: "붉은 부분만 얇게 눌러 균일하게 맞추기",
+        observation: `사진 속 붉은 영역은 약 ${redPct}%, 색이 튀는 부분은 약 ${blemishPct}%야.`,
+        title: "붉은 경계에만 컨실러 톡",
         targetRegion: "볼·코 주변",
-        reason: "전체 베이스를 두껍게 올리는 것보다 붉은 경계만 정리하는 편이 자연스러워요.",
+        reason: "붉은 경계만 살짝 잡으면 자연스러워.",
         instructions: [
-          "붉은 영역 경계에만 베이스나 컨실러를 소량 찍어 얇게 펴요.",
-          "블러셔는 붉은기와 겹치지 않게 광대 바깥쪽에 옅게만 올려요.",
-          "잡티처럼 보이는 부분은 점 단위로만 커버하고 주변은 건드리지 않아요.",
+          "붉은 경계에 베이스나 컨실러를 톡 찍어 펴봐.",
+          "블러셔는 광대 바깥쪽에만 살짝!",
+          "색이 튀는 곳만 콕 집어 가려줘.",
         ],
-        expectedVisualEffect: "피부 표현이 균일해지고 얼굴이 차분하게 정돈돼 보여요.",
+        expectedVisualEffect: "볼 톤이 한결 고르게 보일 듯.",
         estimatedTimeSeconds: 60,
         confidence: clamp01(
           0.35 + 0.4 * Math.max(rel("rednessAreaRatio"), rel("blemishAreaRatio")),
@@ -1172,16 +1170,16 @@ export function buildLocalAdvice(
     } else {
       candidates.push({
         category: "skin",
-        observation: `피부 영역 중 붉은 영역이 약 ${redPct}%, 잡티처럼 보이는 국소 색상 차이가 약 ${blemishPct}%로 측정돼요.`,
-        title: "붉은 부분만 차갑게 눌러 균일하게 맞추기",
+        observation: `사진 속 붉은 영역은 약 ${redPct}%, 색이 튀는 부분은 약 ${blemishPct}%야.`,
+        title: "붉은 부분에만 시원한 물수건",
         targetRegion: "볼·코 주변",
-        reason: "전체를 덮지 않고 붉은 경계만 가라앉히는 편이 자연스러워요.",
+        reason: "붉은 경계만 살짝 잡으면 자연스러워.",
         instructions: [
-          "붉은 영역에 차가운 물수건을 30초 가볍게 대요.",
-          "보습제를 얇게 발라 건조한 부분의 경계를 풀어요.",
-          "잡티처럼 보이는 부분은 문지르거나 짜지 않아요.",
+          "붉은 부분에 시원한 물수건을 30초만 대봐.",
+          "건조한 곳엔 보습제를 얇게 발라줘.",
+          "문지르거나 짜는 건 금지!",
         ],
-        expectedVisualEffect: "피부 표현이 균일해지고 얼굴이 차분하게 정돈돼 보여요.",
+        expectedVisualEffect: "볼 톤이 한결 고르게 보일 듯.",
         estimatedTimeSeconds: 45,
         confidence: clamp01(
           0.35 + 0.4 * Math.max(rel("rednessAreaRatio"), rel("blemishAreaRatio")),
@@ -1194,7 +1192,7 @@ export function buildLocalAdvice(
       });
     }
     limitations.push(
-      "붉은 영역 측정은 블러셔·자연스러운 혈색·조명 색상과 완전히 구분되지 않아요.",
+      "볼 색은 블러셔나 혈색, 조명 때문일 수도 있어.",
     );
   }
 
@@ -1203,29 +1201,29 @@ export function buildLocalAdvice(
   if (glossZ != null && glossZ < -0.8) {
     observations.push({
       region: REGION_LABEL.skin ?? "피부",
-      observation: "특정 부위의 광택이 적정 구간을 벗어나 강하게 반사돼요.",
-      baselineDifference: `광택 편차 지표가 평소보다 눈에 띄게 달라요.`,
-      visualEffect: "사진에서 번들거림이 먼저 보여 피부 표현이 무너져 보일 수 있어요.",
+      observation: "빛이 한쪽에 몰려서 반짝임이 꽤 세네.",
+      baselineDifference: `광택 편차 쪽이 평소와 꽤 달라.`,
+      visualEffect: "사진에선 반짝임이 먼저 눈에 들어와.",
       evidence: ["glossDeviation z-score"],
       confidence: clamp01(0.35 + 0.4 * rel("glossDeviation")),
     });
     const glossMakeup = makeupCategoryAllowed("makeup");
     candidates.push({
       category: glossMakeup ? "makeup" : "skin",
-      observation: "특정 부위의 광택이 적정 구간을 벗어나 강하게 반사돼요.",
+      observation: "빛이 한쪽에 몰려서 반짝임이 꽤 세네.",
       title: "T존·코 옆 광택만 눌러주기",
       targetRegion: "이마·코",
-      reason: "광택이 강한 부위만 정리하면 전체를 다시 손보지 않아도 돼요.",
+      reason: "빛이 튀는 곳만 잡아도 충분해.",
       instructions: glossMakeup
         ? [
-            "기름종이 또는 티슈로 이마·코 옆을 가볍게 눌러요.",
-            "파우더는 광택 부위에만 얇게, 볼 광택은 남겨둬요.",
+            "기름종이나 티슈로 이마랑 코 옆만 톡톡.",
+            "파우더는 반짝이는 곳에만 얇게. 볼 광은 살려줘.",
           ]
         : [
-            "기름종이 또는 티슈로 이마·코 옆을 가볍게 눌러요.",
-            "볼의 자연스러운 광택은 남겨둬요.",
+            "기름종이나 티슈로 이마랑 코 옆만 톡톡.",
+            "볼 광은 살려줘.",
           ],
-      expectedVisualEffect: "피부 표현이 정돈되고 윤곽이 또렷해 보여요.",
+      expectedVisualEffect: "윤곽이 한결 또렷해질 듯.",
       estimatedTimeSeconds: 30,
       confidence: clamp01(0.35 + 0.4 * rel("glossDeviation")),
       priority: 0,
@@ -1241,9 +1239,9 @@ export function buildLocalAdvice(
   if (eyeZ != null && eyeZ < -0.7) {
     observations.push({
       region: REGION_LABEL.eye ?? "눈매",
-      observation: "눈 뜨임 비율이 평소보다 작게 측정돼요.",
-      baselineDifference: `눈 뜨임 지표가 평소보다 눈에 띄게 달라요.`,
-      visualEffect: "눈매가 처져 보여 졸려 보이거나 부어 보이는 인상이 강해져요.",
+      observation: "오늘은 눈이 평소보다 살짝 덜 떠졌네.",
+      baselineDifference: `눈 뜨임 쪽이 평소와 꽤 달라.`,
+      visualEffect: "눈매가 평소보다 나른해 보여.",
       evidence: ["eyeOpenness (EAR) z-score"],
       confidence: clamp01(0.4 + 0.4 * rel("eyeOpenness")),
     });
@@ -1252,20 +1250,20 @@ export function buildLocalAdvice(
       (makeupPreference === "regular" && makeupCategoryAllowed("makeup"));
     candidates.push({
       category: eyeMakeup ? "makeup" : "grooming",
-      observation: "눈 뜨임 비율이 평소보다 작게 측정돼요.",
+      observation: "오늘은 눈이 평소보다 살짝 덜 떠졌네.",
       title: eyeMakeup ? "속눈썹 뿌리만 올려 눈매 열기" : "눈가를 차갑게 눌러 눈매 열기",
       targetRegion: "눈매",
-      reason: "눈 뜨임이 줄어든 날은 눈매를 여는 작은 수정이 인상에 크게 작용해요.",
+      reason: "눈매만 살짝 열어도 분위기가 달라질 듯.",
       instructions: eyeMakeup
         ? [
-            "뷰러로 속눈썹 뿌리만 가볍게 집어 올려요.",
-            "아이라인은 점막 빈틈만 채우고 꼬리는 짧게 유지해요.",
+            "뷰러로 속눈썹 뿌리만 살짝 올려봐.",
+            "라인은 빈틈만 채우고 꼬리는 짧게!",
           ]
         : [
-            "차가운 물수건이나 손가락 지압으로 눈가를 30초 눌러줘요.",
-            "고개를 살짝 들고 시선을 위로 두면 눈매가 열려 보여요.",
+            "시원한 물수건을 눈가에 30초만 대봐.",
+            "고개를 살짝 들고 시선은 위로!",
           ],
-      expectedVisualEffect: "눈이 또렷해 보이고 피곤한 인상이 줄어요.",
+      expectedVisualEffect: "눈매가 한결 또렷해질 듯.",
       estimatedTimeSeconds: 45,
       confidence: clamp01(0.4 + 0.4 * rel("eyeOpenness")),
       priority: 0,
@@ -1282,28 +1280,28 @@ export function buildLocalAdvice(
   if ((cheekZ != null && cheekZ < -0.7) || (jawZ != null && jawZ < -0.7)) {
     observations.push({
       region: REGION_LABEL.jaw ?? "턱·하관",
-      observation: "볼 너비·턱선 지표가 평소보다 넓고 흐릿하게 측정돼요.",
+      observation: "사진에선 볼이 평소보다 넓고 턱선이 흐릿해 보여.",
       baselineDifference:
         cheekZ != null
-          ? `볼 너비 비율이 평소보다 눈에 띄게 달라요.`
-          : `턱선 선명도가 평소보다 눈에 띄게 달라요.`,
-      visualEffect: "하관이 무겁게 읽혀 얼굴이 커 보이거나 둔해 보일 수 있어요.",
+          ? `볼 너비가 평소보다 넓어 보여.`
+          : `턱선 쪽이 평소와 꽤 달라.`,
+      visualEffect: "턱선이 살짝 묻혔네.",
       evidence: ["cheekWidthRatio / jawSharpness z-score"],
       confidence: clamp01(0.4 + 0.35 * Math.max(rel("cheekWidthRatio"), rel("jawSharpness"))),
     });
     if (colors.hairVisible) {
       candidates.push({
         category: "hair",
-        observation: "볼 너비·턱선 지표가 평소보다 넓고 흐릿하게 측정돼요.",
-        title: "한쪽 옆머리만 귀 뒤로 넘겨 턱선 드러내기",
+        observation: "사진에선 볼이 평소보다 넓고 턱선이 흐릿해 보여.",
+        title: "옆머리 한쪽만 귀 뒤로!",
         targetRegion: "옆머리·턱선",
-        reason: "양쪽 옆머리가 볼 옆에 붙으면 하관이 더 넓어 보여요.",
+        reason: "옆머리가 양 볼에 붙으면 턱선이 묻혀.",
         instructions: [
-          "한쪽 옆머리만 귀 뒤로 넘겨 턱선 한쪽을 드러내요.",
-          "반대쪽은 자연스럽게 두어 비대칭으로 시선을 분산해요.",
-          "정수리 볼륨을 손가락으로 살짝 띄우면 얼굴 비율이 길어 보여요.",
+          "한쪽 귀 뒤로 머리를 넘겨 턱선을 보여줘.",
+          "반대쪽은 자연스럽게 내려둬.",
+          "정수리도 손끝으로 살짝 띄워봐.",
         ],
-        expectedVisualEffect: "턱선이 드러나 하관이 가볍고 정돈돼 보여요.",
+        expectedVisualEffect: "턱선이 살아나서 훨씬 가벼워 보여.",
         estimatedTimeSeconds: 30,
         confidence: 0.55,
         priority: 0,
@@ -1323,16 +1321,16 @@ export function buildLocalAdvice(
     observations.push({
       region: REGION_LABEL.lip ?? "입술",
       observation: pale
-        ? "입술 색이 옅게 표현돼 얼굴 중앙의 색 대비가 약해요."
+        ? "오늘은 입술색이 살짝 묻혔네."
         : strong
-          ? "입술 색 채도가 강해 시선이 입술에 먼저 모여요."
-          : "입술 색 채도는 중간 정도로 표현돼 있어요.",
+          ? "립 컬러가 진해서 입술이 먼저 보여."
+          : "립 컬러는 적당해.",
       baselineDifference: null,
       visualEffect: pale
-        ? "생기가 약해 보이고 눈 밑 명암이 상대적으로 더 도드라져 보여요."
+        ? "입술색이 옅어서 눈 밑 그림자가 더 보여."
         : strong
-          ? "아이 메이크업·상의와 균형이 맞으면 포인트가 되지만, 과하면 인상이 무거워져요."
-          : "얼굴 전체 색 균형을 크게 해치지 않는 수준이에요.",
+          ? "눈이나 상의에도 힘을 주면 포인트가 겹칠 수 있어."
+          : "다른 색들과 잘 어울려.",
       evidence: [
         `입술 샘플 HSL h${Math.round(lipSample.h)} s${lipSample.s.toFixed(2)} l${lipSample.l.toFixed(2)}`,
         ...(outfitSample
@@ -1345,25 +1343,25 @@ export function buildLocalAdvice(
       candidates.push({
         category: "lip",
         observation: pale
-          ? "입술 색이 옅게 표현돼 얼굴 중앙의 색 대비가 약해요."
-          : "입술 색 채도가 강해 시선이 입술에 먼저 모여요.",
+          ? "오늘은 입술색이 살짝 묻혔네."
+          : "립 컬러가 진해서 입술이 먼저 보여.",
         title: pale
-          ? `${palette.family} 계열로 입술 중앙에 색 더하기`
-          : "립 채도를 한 단계 낮춰 균형 맞추기",
+          ? `${palette.family} 계열로 입술 중앙에 톡`
+          : "립 컬러 한 톤만 낮춰봐",
         targetRegion: "입술",
-        reason: `${palette.reason} 단일 사진으로 퍼스널컬러를 확정한 것은 아니에요.`,
+        reason: `${palette.reason} 오늘 사진 기준이야.`,
         instructions: pale
           ? [
-              "입술 전체를 진하게 채우지 말고 중앙에 색을 찍어 바깥쪽으로 펴 발라요.",
-              "한 번 바르고 티슈로 눌러 경계를 부드럽게 해요.",
+              "입술 중앙에만 톡 찍고 바깥으로 펴봐.",
+              "티슈로 한 번 눌러 경계를 풀어줘.",
             ]
           : [
-              "티슈로 한 번 눌러 채도를 낮추고, 베이지 계열을 중앙에 얹어 톤을 눌러요.",
-              "입술 경계는 또렷하게 유지해 인상이 흐려지지 않게 해요.",
+              "티슈로 한 번 누르고 중앙에 베이지를 살짝 얹어봐.",
+              "입술 선은 또렷하게 살려줘.",
             ],
         expectedVisualEffect: pale
-          ? "얼굴 중앙에 생기가 돌아 눈 밑 명암이 상대적으로 덜 도드라져 보여요."
-          : "시선이 얼굴 전체로 분산돼 인상이 차분해져요.",
+          ? "립 하나면 오늘 분위기 살아날 듯."
+          : "립과 눈매가 같이 살아날 듯.",
         estimatedTimeSeconds: 45,
         confidence: 0.6,
         priority: 0,
@@ -1385,23 +1383,23 @@ export function buildLocalAdvice(
   ) {
     observations.push({
       region: REGION_LABEL.hair ?? "헤어스타일",
-      observation: "양쪽 옆머리가 얼굴 옆에 붙어 볼륨이 얼굴 주변에 집중돼 있어요.",
+      observation: "옆머리가 양쪽 볼에 붙었네.",
       baselineDifference: null,
-      visualEffect: "얼굴 폭이 넓어 보이고 목선이 가려져 답답해 보일 수 있어요.",
+      visualEffect: "목선이 가려져서 살짝 답답해 보여.",
       evidence: [`얼굴 양옆 머리카락 추정 비율 ${Math.round(hairSideCoverage * 100)}%`],
       confidence: 0.5,
     });
     candidates.push({
       category: "hair",
-      observation: "양쪽 옆머리가 얼굴 옆에 붙어 볼륨이 얼굴 주변에 집중돼 있어요.",
+      observation: "옆머리가 양쪽 볼에 붙었네.",
       title: "옆머리 한쪽만 귀 뒤로 넘기기",
       targetRegion: "옆머리",
-      reason: "한쪽만 넘겨도 목선과 턱선이 드러나 인상이 정돈돼요.",
+      reason: "한쪽만 넘겨도 목선이랑 턱선이 살아나.",
       instructions: [
-        "더 무겁게 보이는 쪽 옆머리를 귀 뒤로 넘겨요.",
-        "잔머리는 손가락에 물을 묻혀 가볍게 정리해요.",
+        "더 무거워 보이는 쪽만 귀 뒤로 넘겨봐.",
+        "잔머리는 물 묻힌 손끝으로 슥.",
       ],
-      expectedVisualEffect: "얼굴 주변 볼륨이 줄고 목선이 드러나 가벼워 보여요.",
+      expectedVisualEffect: "목선이 보이니 분위기도 가벼워질 듯.",
       estimatedTimeSeconds: 20,
       confidence: 0.5,
       priority: 0,
@@ -1425,13 +1423,13 @@ export function buildLocalAdvice(
       region: REGION_LABEL.outfit ?? "착장",
       observation:
         contrast > 0.45
-          ? "상의와 얼굴 사이의 명도 대비가 강한 편이에요."
-          : "상의와 얼굴 사이의 명도 대비는 부드러운 편이에요.",
+          ? "상의랑 얼굴 밝기 차이가 확 나네."
+          : "상의랑 얼굴 밝기가 비슷해.",
       baselineDifference: null,
       visualEffect:
         contrast > 0.45
-          ? "얼굴이 또렷해 보이는 대신 메이크업이 옅으면 얼굴이 비어 보일 수 있어요."
-          : "전체 인상이 부드럽지만 립·눈매 포인트가 없으면 흐릿해 보일 수 있어요.",
+          ? "얼굴은 또렷한데 립이 옅으면 옷이 먼저 보일 수도!"
+          : "부드러운 무드라 포인트 하나만 더해도 좋겠어.",
       evidence: [`상의-피부 명도 차이 ${contrast.toFixed(2)}`],
       confidence: 0.55,
     });
@@ -1439,31 +1437,31 @@ export function buildLocalAdvice(
       category: "fashion",
       observation:
         contrast > 0.45
-          ? "상의와 얼굴 사이의 명도 대비가 강한 편이에요."
-          : "상의와 얼굴 사이의 명도 대비는 부드러운 편이에요.",
+          ? "상의랑 얼굴 밝기 차이가 확 나네."
+          : "상의랑 얼굴 밝기가 비슷해.",
       title:
         contrast > 0.45
-          ? "목선 근처 중간톤으로 명도 대비 완화하기"
+          ? "목선에 중간 톤 하나 더하기"
           : "얼굴 근처에 포인트 색 하나 더하기",
       targetRegion: "착장·목선",
       reason:
         contrast > 0.45
-          ? "얼굴과 상의 사이의 명도 차이를 중간톤이 이어주면 인상이 덜 비어 보여요."
-          : "명도 대비가 부드러울 때는 얼굴 근처 포인트가 인상을 또렷하게 해요.",
+          ? "중간 톤 하나면 옷이랑 얼굴이 자연스럽게 이어져."
+          : "얼굴 근처에 포인트 하나면 인상이 확 살아나.",
       instructions:
         contrast > 0.45
           ? [
-              "가지고 있는 중간톤 레이어나 액세서리가 있다면 목선 근처에 더해요.",
-              "없다면 상의 목선을 살짝 정리해 목선이 드러나게 해요.",
+              "중간 톤 옷이나 액세서리를 목선에 더해봐.",
+              "없으면 옷깃만 살짝 정리해도 돼.",
             ]
           : [
-              "가지고 있는 액세서리나 레이어 중 얼굴 근처에 포인트가 되는 것을 하나만 더해요.",
-              "포인트는 하나만 유지해 시선이 분산되지 않게 해요.",
+              "목선에 컬러 있는 액세서리나 옷을 더해봐.",
+              "포인트는 딱 하나만!",
             ],
       expectedVisualEffect:
         contrast > 0.45
-          ? "얼굴과 착장이 자연스럽게 이어져 전체 인상이 정돈돼 보여요."
-          : "얼굴 근처에 시선이 모여 인상이 또렷해 보여요.",
+          ? "얼굴이랑 착장이 자연스럽게 이어질 듯."
+          : "시선이 얼굴로 딱 모일 듯.",
       estimatedTimeSeconds: 60,
       confidence: 0.5,
       priority: 0,
@@ -1493,16 +1491,16 @@ export function buildLocalAdvice(
   ) {
     candidates.push({
       category: "brow",
-      observation: "눈썹 결·방향은 정량 측정으로 확인하지 않았어요.",
+      observation: "눈썹 결은 거울로 한번 체크해봐.",
       title: "눈썹 결만 빗어 방향 정리하기",
       targetRegion: "눈썹",
-      reason: "눈썹 결이 흐트러져 보일 때만 정리해도 눈매 인상이 정돈돼요.",
+      reason: "흐트러진 결만 잡아도 눈매가 살아나.",
       instructions: [
-        "거울에서 눈썹 결이 흐트러진 부분이 보이는지 먼저 확인해요.",
-        "보이는 부분만 브러시나 손가락으로 결 방향대로 빗어 정리해요.",
-        "깎거나 뽑는 수정은 하지 않아요.",
+        "거울로 삐친 눈썹이 있는지 봐줘.",
+        "삐친 부분만 브러시나 손끝으로 결 따라 쓱.",
+        "깎거나 뽑을 필요 없어.",
       ],
-      expectedVisualEffect: "눈매 주변 인상이 깔끔하게 정돈돼 보여요.",
+      expectedVisualEffect: "눈매가 한결 깔끔해질 듯.",
       estimatedTimeSeconds: 30,
       confidence: 0.35,
       priority: 0,
@@ -1517,10 +1515,10 @@ export function buildLocalAdvice(
   const personalizedRecommendations = recommendations.map(toPersonalized);
   const top = recommendations[0];
   const summary = top
-    ? `오늘은 ${top.targetRegion} 쪽 수정이 가장 효과가 커 보여요. ${top.title}부터 해보세요.`
+    ? `오늘은 ${top.targetRegion}부터! ${top.title}`
     : observations.length > 0
-      ? "측정값상 크게 손볼 부분은 없어요. 지금 스타일을 유지해도 좋아요."
-      : "기준선과 색상 정보가 아직 부족해 구체적인 수정안은 제한적이에요. 기록이 쌓이면 평소 대비 분석이 정밀해져요.";
+      ? "오늘은 지금 스타일 그대로 가도 좋겠어."
+      : "기준선이랑 색 정보가 아직 부족해. 사진이 더 쌓이면 평소랑 비교해볼게.";
 
   return {
     summary,

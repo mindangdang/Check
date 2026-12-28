@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CONTENT_SCHEMA_VERSION, PHRASE_REGISTRY, STYLE_REGISTRY, TAG_REGISTRY,
-  adviceMetricContextHash, buildContentPrompt, cameraVerdict,
+  adviceMetricContextHash, buildContentPrompt,
   canonicalAdviceMetricContext, challengeComparable, contentCacheKeyMaterial,
   deriveTopFixesStatus, monthlyWrapped, pickPhrase, selfGap,
   validateContentAnalysis, validateContentSemantics,
@@ -25,14 +25,6 @@ describe("viral registries", () => {
 describe("자기인식 갭", () => {
   test("입력 없으면 null (AI 생성 금지)", () => expect(selfGap(null, 78, "m")).toBeNull());
   test("갭 계산", () => expect(selfGap(62, 78, "m")?.gap).toBe(16));
-});
-
-describe("카메라 억까", () => {
-  test("근거 부족", () => expect(cameraVerdict({}).verdict).toBe("insufficient_evidence"));
-  test("복합 문제 camera_likely", () =>
-    expect(cameraVerdict({ faceRatio: 0.7, lighting: 0.2 }).verdict).toBe("camera_likely"));
-  test("정상 no_major_issue", () =>
-    expect(cameraVerdict({ faceRatio: 0.3, lighting: 0.8, sharpness: 0.9 }).verdict).toBe("no_major_issue"));
 });
 
 describe("content analysis strict (content-1.3.0)", () => {

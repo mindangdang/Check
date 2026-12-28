@@ -15,6 +15,8 @@
 // production env 검증(validateRuntimeEnv)에 실패하면 액션은 503으로
 // 닫히고 /readyz가 실패한다 (fail-closed).
 
+import { createHmac } from "node:crypto";
+import { guestActions, guestIdentity } from "./guest";
 import { Actions } from "../server/src/actions";
 import { AnalysisError } from "../server/src/shared/analysisContract";
 import { evaluationStore, postgresReady } from "./postgres/store";
@@ -84,6 +86,7 @@ export const EVALUATION_ACTIONS = new Set([
 ]);
 
 const ERROR_STATUS: Record<string, number> = {
+  TRIAL_USED: 409,
   FORBIDDEN: 403,
   STORAGE_UNAVAILABLE: 503,
   ANALYSIS_PENDING: 409,
@@ -241,7 +244,8 @@ export function createApp(deps: AppDeps): App {
     requestId: string,
   ): Promise<Response> {
     const startedAt = Date.now();
-    const action = (Actions as Record<string, ActionDef<z.ZodType, z.ZodType>>)[
+    const guest = Object.hasOwn(guestActions, name);
+    const action = ((guest ? guestActions : Actions) as Record<string, ActionDef<z.ZodType, z.ZodType>>)[
       name
     ];
     if (!action) {
@@ -281,7 +285,11 @@ export function createApp(deps: AppDeps): App {
       }
     }
 
-    const limits = limitsForAction(name, env);
+    if (guest && (!distributed || auth.mode !== "jwt" || allowlist || req.headers.has("authorization") ||
+        origin !== new URL(req.url).origin || !origin.startsWith("https://"))) {
+      return errorJson(req, requestId, 403, "FORBIDDEN", "무료 체험 세션을 확인해주세요.");
+    }
+    const limits = limitsForAction(name === "guestAnalyze" ? "analyzeContent" : name, env);
     const ip = clientIp(req, env);
     // 인증 전 IP 상한: 무인증 폭주와 DB 파일 생성 시도(SEC-04)를 먼저 막는다.
     const ipResult = limiter(ipLimiters, limits.bucket, limits.perIpPerMinute).check(ip);
@@ -291,8 +299,12 @@ export function createApp(deps: AppDeps): App {
       });
     }
 
-    const userId = await resolveUserId(req);
-    if (!userId) {
+    const identity = guest ? guestIdentity(req, env.SUPABASE_SECRET_KEY!, name === "guestStatus") : null;
+    if (guest && !identity) {
+      return errorJson(req, requestId, 403, "FORBIDDEN", "쿠키를 허용하고 다시 확인해주세요.");
+    }
+    const userId = identity?.principal ?? await resolveUserId(req);
+    if (!userId || (!guest && userId.startsWith("guest:"))) {
       return errorJson(req, requestId, 401, "UNAUTHORIZED", "로그인이 필요해요.");
     }
     if (allowlist && !allowlist.has(userId)) {
@@ -338,8 +350,12 @@ export function createApp(deps: AppDeps): App {
     let postgres: ReturnType<typeof evaluationStore> | undefined;
     try {
       if (distributed) {
-        postgres = evaluationStore({ museId: userId }, env, visionConfig);
-        await postgres.open();
+        postgres = evaluationStore({ museId: userId }, env, visionConfig, identity ? {
+          binding: identity.binding,
+          ipHash: createHmac("sha256", env.SUPABASE_SECRET_KEY!).update("guest-ip:" + ip).digest("hex"),
+          ipLimit: limits.perIpPerMinute,
+        } : undefined);
+        if (name !== "guestStatus") await postgres.open();
         db = postgres.db;
       } else db = deps.openDb!(userId).db;
     } catch (e) {
@@ -400,7 +416,8 @@ export function createApp(deps: AppDeps): App {
         requestId,
         durationMs: Date.now() - startedAt,
       });
-      return json({ result: parsedResult.data }, 200, req, requestId);
+      return json({ result: parsedResult.data }, 200, req, requestId,
+        identity?.cookie ? { "Set-Cookie": identity.cookie } : {});
     } catch (e) {
       if (name === "analyzeContent" && e instanceof AnalysisError) {
         const status = ERROR_STATUS[e.legacyCode] ?? 502;
