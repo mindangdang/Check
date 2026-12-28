@@ -1099,7 +1099,10 @@ const regionCategories: Partial<Record<ContentRegion, string[]>> = {
 // region 매핑이 아니라 명시 category 또는 행동 문구 분류로 판정한다.
 // 예: eye 부위라도 메이크업 행동이 아니면 makeup 제외로 지우지 않는다.
 
-export function rankFixes(candidates: Fix[], context: AdviceMetricContext, profile: StylingProfile | null, removed: string[] = []): Fix[] {
+export function rankFixes(
+  candidates: Fix[], context: AdviceMetricContext, profile: StylingProfile | null,
+  removed: string[] = [], requiredCandidates?: readonly Fix[],
+): Fix[] {
   const ranked: { fix: Fix; priority: number }[] = [];
   for (const fix of candidates) {
     if (!fix.region || fix.region === "capture" || fix.type === "capture" ||
@@ -1141,6 +1144,9 @@ export function rankFixes(candidates: Fix[], context: AdviceMetricContext, profi
       (1 + fix.estimatedSeconds / 300);
     if (priority > 0) ranked.push({ fix, priority });
   }
+  // 모델 후보만 근거인 응답은 Rule 후보만으로 성공 처리하지 않는다.
+  // 순위 밖으로 밀린 유효 후보도 근거로 인정한다.
+  if (requiredCandidates && !ranked.some(({ fix }) => requiredCandidates.includes(fix))) return [];
   const seen = new Set<string>();
   const result: Fix[] = [];
   for (const { fix } of ranked.sort((a, b) => b.priority - a.priority)) {

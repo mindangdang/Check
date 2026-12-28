@@ -3832,7 +3832,11 @@ export const Actions = {
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
-          analysis.topFixes = rankFixes([...snapshot.rules, ...analysis.topFixes], trusted, profile, removed);
+          const requiredCandidates = hasContent({ ...analysis, topFixes: [] }, experimental)
+            ? undefined : analysis.topFixes;
+          analysis.topFixes = rankFixes(
+            [...snapshot.rules, ...analysis.topFixes], trusted, profile, removed, requiredCandidates,
+          );
           // region이 아닌 행동 category 기준 제외 필터(라벨 위장 포함).
           // potentialUnlocks 입력은 위에서 []로 고정돼 신규 결과에 없다.
           const beforeExclusions = analysis.topFixes.length;
