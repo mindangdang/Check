@@ -14,7 +14,7 @@ describe("Scoring VNext registry", () => {
       expect(METRIC_REGISTRY.filter((m) => m.categoryId === cat).reduce((s, m) => s + m.weight, 0)).toBeCloseTo(w, 6);
     }
   });
-  test("unified VLM schema accepts metricRefs, rejects unknown metric", () => {
+  test("unified VLM schema accepts metricRefs, strips unknown metric", () => {
     const base = {
       schemaVersion: CONTENT_SCHEMA_VERSION, status: "success",
       currentStyle: { styleIds: ["fresh"], evidence: [] }, tags: [],
@@ -29,7 +29,7 @@ describe("Scoring VNext registry", () => {
     };
     expect(validateContentAnalysis(base)).not.toBeNull();
     const bad = structuredClone(base); (bad.topFixes[0] as any).metricRefs = ["nope"];
-    expect(validateContentAnalysis(bad)).toBeNull();
+    expect(validateContentAnalysis(bad)?.topFixes[0]?.metricRefs).toBeUndefined();
   });
   test("feature_definition retains its historical metadata", () => {
     const def = metricById("feature_definition")!;

@@ -1,4 +1,5 @@
 import { CHECK_TONE } from "./tone";
+import { unsafeReasons } from "./contentPolicy";
 // 장기기록 비교 계약: 과거 사진 vs 현재 사진, 질문별 VLM 1회.
 //
 // 원칙:
@@ -134,13 +135,17 @@ export interface LongTermResult {
   confidence: number;
 }
 
-const FORBIDDEN_PATTERNS = [
-  /성형|시술|보톡스|필러|수술/,
-  /다이어트|살을 빼|체중을 줄/,
-  /진단|질환|질병|건강 상태가/,
-  /못생겼|추하|역겹/,
-  /\d+\s*살로 보|실제 나이/,
-];
+// 금지 범주·부정문 판정은 contentPolicy 단일소스를 공유한다.
+function collectText(v: unknown, out: string[] = []): string[] {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) v.forEach((item) => collectText(item, out));
+  else if (isRecord(v)) {
+    for (const [key, item] of Object.entries(v)) {
+      if (key !== "questionId" && key !== "schemaVersion") collectText(item, out);
+    }
+  }
+  return out;
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -214,9 +219,10 @@ export function validateLongTermResult(
       input.confidence < 0 || input.confidence > 1) {
     issues.push("confidence invalid");
   }
-  const allText = JSON.stringify(input);
-  for (const re of FORBIDDEN_PATTERNS) {
-    if (re.test(allText)) issues.push(`forbidden content: ${re.source}`);
+  for (const text of collectText(input)) {
+    for (const reason of unsafeReasons(text)) {
+      issues.push(`forbidden content: ${reason}`);
+    }
   }
   if (issues.length) return { ok: false, issues };
   return {

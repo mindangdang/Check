@@ -135,7 +135,7 @@ function RecommendationCard({
                 style={{ background: s.hex }}
                 aria-hidden="true"
               />
-              {s.name} {s.hex}
+              {s.name}
             </span>
           ))}
         </div>
@@ -192,7 +192,16 @@ export function AdvisorPanel({
 }) {
   const [open, setOpen] = useState(false);
   const aiAnalysis = shared.analysis;
-  const fixes = aiAnalysis?.topFixes ?? (rules?.length ? rules : null);
+  // 유효분만: 빈 제목·단계 없는 항목과 의미 중복(같은 제목/단계)은 제외.
+  const seenFix = new Set<string>();
+  const validFixes = (aiAnalysis?.topFixes ?? rules ?? []).filter((f) => {
+    if (!f.title?.trim() || !f.steps?.some((step) => step.trim())) return false;
+    const key = `${f.region ?? ""}:${f.title.replace(/\s/g, "")}:${f.steps.join("|").replace(/\s/g, "")}`;
+    if (seenFix.has(key)) return false;
+    seenFix.add(key);
+    return true;
+  }).slice(0, 3);
+  const fixes = aiAnalysis || rules?.length ? validFixes : null;
   const advice = localAdvice;
   const recommendations = ((advice?.recommendations ??
     []) as PersonalizedRecommendation[]).map((r) => ({
@@ -218,7 +227,7 @@ export function AdvisorPanel({
     >
       <button type="button" className="hr-num-head" aria-expanded={open}
         onClick={() => setOpen(!open)}>
-        <span className="hr-num">4</span>
+        <span className="hr-num">3</span>
         <span className="hr-num-txt">
           <b>지금 고칠 것 TOP 3</b>
           <small>바로 바꿔볼 부분</small>
@@ -248,10 +257,10 @@ export function AdvisorPanel({
                 <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
                 <p className="advice-effect">{f.expectedVisualEffect}</p>
                 <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>
-                {f.colorHex && <span><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /> {f.colorHex}</span>}
-                {onFeedback && f.region && STYLING_CATEGORIES.some(c => c === feedbackCategory(f.region!)) && <div className="row">
-                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory(f.region!), "helpful")}>도움이 됐어요</button>
-                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory(f.region!), "not_helpful")}>별로예요</button>
+                {f.colorHex && <span aria-label="추천 색상"><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /></span>}
+                {onFeedback && (f.category ?? f.region) && STYLING_CATEGORIES.some(c => c === feedbackCategory((f.category ?? f.region)!)) && <div className="row">
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory((f.category ?? f.region)!), "helpful")}>도움이 됐어요</button>
+                  <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategory((f.category ?? f.region)!), "not_helpful")}>별로예요</button>
                 </div>}
               </div>
             </article>
@@ -305,9 +314,9 @@ export function AdvisorPanel({
 
       {aiAnalysis && aiAnalysis.cameraAnalysis.recommendations.length > 0 && <div className="advice-context">
         <b>촬영 조건 개선</b>
-        {aiAnalysis.cameraAnalysis.recommendations.map(t => <p key={t}>{t}</p>)}
+        {[...new Set(aiAnalysis.cameraAnalysis.recommendations)].map(t => <p key={t}>{t}</p>)}
       </div>}
-      {aiAnalysis?.limitations.map(t => <p className="evidence" key={t}>{t}</p>)}
+      {[...new Set(aiAnalysis?.limitations ?? [])].map(t => <p className="evidence" key={t}>{t}</p>)}
       {onRecapture && (
         <button className="hr-recheck" type="button" disabled={recaptureBusy} onClick={onRecapture}>
           {recaptureBusy ? "카메라 권한 확인 중…" : "다시 찍어보기"}

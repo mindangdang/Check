@@ -88,8 +88,10 @@ import {
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentAnalysis, validateContentSemantics,
-  adviceContext, rankFixes, ruleFixes, deriveTopFixesStatus, contentResultSchema,
-  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema, type ContentResult, type VisionUsage,
+  adviceContext, rankFixes, ruleFixes, contentResultSchema,
+  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
+  salvageLunaContent, applyContentExclusions, sanitizeExperimentalEvidence,
+  type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
 import { buildEvaluation, SNAPSHOT_VERSION, type EvaluationSnapshot } from "./shared/scoringVNext";
@@ -3765,7 +3767,10 @@ export const Actions = {
         };
         let raw: z.infer<typeof lunaContentSchema>;
         try {
-          raw = await ctx.inference.complete(prompt, { ...options, schema: lunaContentSchema });
+          // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
+          raw = await ctx.inference.complete(prompt, {
+            ...options, schema: lunaContentSchema, salvage: salvageLunaContent,
+          });
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -3787,9 +3792,9 @@ export const Actions = {
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        const analysis = semantic.analysis;
+        let analysis = semantic.analysis;
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
-        const experimental = raw.experimental;
+        const experimental = sanitizeExperimentalEvidence(raw.experimental);
         const removed = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (analysis.status !== "unassessable") {
           const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
@@ -3797,11 +3802,9 @@ export const Actions = {
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
           analysis.topFixes = rankFixes([...snapshot.rules, ...analysis.topFixes], trusted, profile, removed);
-          analysis.facialInsights = analysis.facialInsights?.filter(i => !profile?.excludedCategories.includes(i.region));
-          analysis.topFixesStatus = deriveTopFixesStatus(analysis.topFixes);
-          analysis.status = analysis.topFixesStatus === "complete" ? "success" : "partial";
-          analysis.potentialUnlocks = analysis.potentialUnlocks.filter(u => u.region && u.region !== "capture" &&
-            u.limitingFactor && u.hiddenPotential && !profile?.excludedCategories.includes(u.region));
+          // region이 아닌 행동 category 기준 제외 필터. 관찰·촬영 조언은 유지.
+          // potentialUnlocks는 레거시 저장본 전용이라 신규 canonical은 비운다.
+          analysis = applyContentExclusions(analysis, profile);
         }
         const issues: { code: string; path: string }[] = [];
         const validated = validateContentAnalysis(analysis, trusted, issues);

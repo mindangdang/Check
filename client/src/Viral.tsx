@@ -64,6 +64,16 @@ export function ViralPanel({ measurementId, advice }: {
   measurementId: string | null; advice: SharedAdvice;
 }) {
   const { analysis } = advice;
+  // 유효분만: 빈 필드·중복 region 항목은 렌더링하지 않는다.
+  const seenRegions = new Set<string>();
+  const validRegions = new Set((analysis?.facialInsights ?? []).filter((item) => {
+    const valid = [item.observation, item.perceivedImpression, item.recommendedStyle,
+      item.recommendationReason, item.stylingMethod, item.expectedVisualEffect]
+      .every((v) => typeof v === "string" && v.trim().length > 0);
+    if (!valid || seenRegions.has(item.region)) return false;
+    seenRegions.add(item.region);
+    return true;
+  }).map((item) => item.region));
   const [open, setOpen] = useState<string | null>(null);
   const toggle = (key: string, event: Parameters<typeof trackAnalytics>[0]) => {
     setOpen(open === key ? null : key); if (open !== key) trackAnalytics(event);
@@ -73,20 +83,21 @@ export function ViralPanel({ measurementId, advice }: {
   // 실제 flex 컨테이너(.hr-viral-panel)를 유지한다. docs/RETROSPECTIVE-2026-12-27.md
   return (
     <section aria-label="바이럴 콘텐츠" className="hr-viral-panel">
-      <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
+      <NumCard num={2} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
-        {analysis?.facialInsights?.map((item) => (
+        {analysis?.facialInsights?.map((item) => validRegions.has(item.region) && (
           <div key={item.region}>
             <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
-            <p>{item.observation} {item.perceivedImpression}</p>
+            <p>{item.observation}{item.observation.includes(item.perceivedImpression)
+              ? "" : ` ${item.perceivedImpression}`}</p>
             <p>{item.recommendationReason}</p>
             <p>적용 방법 · {item.stylingMethod}</p>
             <p>{item.expectedVisualEffect}</p>
             <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]} · {item.limitations}</p>
           </div>
         ))}
-        {analysis && !analysis.facialInsights?.length && (analysis.potentialUnlocks.length === 0
+        {analysis && validRegions.size === 0 && (analysis.potentialUnlocks.length === 0
           ? <p className="evidence">이 사진에선 디테일이 잘 안 보여요. 밝은 곳에서 다시 찍어봐요.</p>
           : <>
             <p>{pickPhrase("potential", measurementId ?? "").text}</p>

@@ -27,7 +27,7 @@ describe("자기인식 갭", () => {
   test("갭 계산", () => expect(selfGap(62, 78, "m")?.gap).toBe(16));
 });
 
-describe("content analysis strict (content-1.3.0)", () => {
+describe("content analysis salvage (content-1.4.0)", () => {
   const fix = (i: number) => ({
     title: `고칠 것 ${i}`, observation: "관찰", steps: [`단계${i}-1`, `단계${i}-2`],
     expectedVisualEffect: "또렷해짐", estimatedSeconds: 60, confidence: "medium",
@@ -52,15 +52,15 @@ describe("content analysis strict (content-1.3.0)", () => {
     expect(deriveTopFixesStatus([1])).toBe("partial");
     expect(deriveTopFixesStatus([])).toBe("unassessable");
   });
-  test("partial 1~2개 허용, success+2개 거부, 상태-길이 불일치 거부", () => {
+  test("partial 1~2개 허용, 상태는 길이로 재파생, 초과분은 잘라냄", () => {
     const p = clone(); p.status = "partial"; p.topFixesStatus = "partial"; p.topFixes = p.topFixes.slice(0, 2);
     expect(validateContentAnalysis(p)).not.toBeNull();
     const s = clone(); s.topFixes = s.topFixes.slice(0, 2); s.topFixesStatus = "partial";
-    expect(validateContentAnalysis(s)).toBeNull(); // success인데 2개
+    expect(validateContentAnalysis(s)?.status).toBe("partial"); // success 표기는 강등
     const m = clone(); m.topFixesStatus = "partial";
-    expect(validateContentAnalysis(m)).toBeNull(); // complete 길이에 partial 표기
+    expect(validateContentAnalysis(m)?.topFixesStatus).toBe("complete"); // 길이 기준 재파생
     const over = clone(); over.topFixes = [...over.topFixes, fix(4)];
-    expect(validateContentAnalysis(over)).toBeNull(); // 4개 초과
+    expect(validateContentAnalysis(over)?.topFixes.length).toBe(3); // 초과 항목만 제거
   });
   test("unassessable 0개 + 콘텐츠 배열 비움 강제", () => {
     const u = clone();
@@ -70,47 +70,47 @@ describe("content analysis strict (content-1.3.0)", () => {
     u.limitations = ["얼굴이 프레임 밖"];
     expect(validateContentAnalysis(u)).not.toBeNull();
     const bad = structuredClone(u); bad.topFixes = [fix(1)]; bad.topFixesStatus = "partial";
-    expect(validateContentAnalysis(bad)).toBeNull();
+    expect(validateContentAnalysis(bad)?.topFixes.length).toBe(0); // 콘텐츠 단위만 비움
     const bad2 = structuredClone(u); bad2.tags = ["neujoh"];
-    expect(validateContentAnalysis(bad2)).toBeNull();
+    expect(validateContentAnalysis(bad2)?.tags.length).toBe(0);
   });
-  test("expectedScoreGain/totalExpectedScoreGain 필드 거부 (신규 계약)", () => {
+  test("expectedScoreGain/totalExpectedScoreGain 필드는 버려짐 (신규 계약)", () => {
     const a = clone(); a.topFixes[0].expectedScoreGain = { min: 1, max: 3 };
-    expect(validateContentAnalysis(a)).toBeNull();
+    expect(validateContentAnalysis(a)?.topFixes[0]).not.toHaveProperty("expectedScoreGain");
     const b = clone(); b.totalExpectedScoreGain = { min: 2, max: 6 };
-    expect(validateContentAnalysis(b)).toBeNull();
+    expect(validateContentAnalysis(b)).not.toHaveProperty("totalExpectedScoreGain");
   });
-  test("허용 외 style/tag/region/metricRef/featureRef 거부", () => {
-    expect(validateContentAnalysis({ ...valid, tags: ["unknown-tag"] })).toBeNull();
-    expect(validateContentAnalysis({ ...valid, extra: 1 })).toBeNull();
+  test("허용 외 style/tag/region/metricRef/featureRef는 단위만 제거", () => {
+    expect(validateContentAnalysis({ ...valid, tags: ["unknown-tag"] })?.tags).toEqual([]);
+    expect(validateContentAnalysis({ ...valid, extra: 1 })).not.toHaveProperty("extra");
     const r = clone(); r.topFixes[0].region = "이마";
-    expect(validateContentAnalysis(r)).toBeNull();
+    expect(validateContentAnalysis(r)?.topFixes[0]?.region).toBeUndefined();
     const m = clone(); m.topFixes[0].metricRefs = ["nope"];
-    expect(validateContentAnalysis(m)).toBeNull();
+    expect(validateContentAnalysis(m)?.topFixes[0]?.metricRefs).toBeUndefined();
     const f = clone(); f.topFixes[0].featureRefs = ["nope"];
-    expect(validateContentAnalysis(f)).toBeNull();
+    expect(validateContentAnalysis(f)?.topFixes[0]?.featureRefs).toBeUndefined();
     const dup = clone(); dup.topFixes[0].metricRefs = ["hair_face_harmony", "hair_face_harmony"];
-    expect(validateContentAnalysis(dup)).toBeNull();
+    expect(validateContentAnalysis(dup)?.topFixes[0]?.metricRefs).toEqual(["hair_face_harmony"]);
   });
-  test("steps 1~4, estimatedSeconds 15~300, colorHex HEX, 중첩 additional 거부", () => {
+  test("steps/estimatedSeconds/colorHex 오류는 항목·필드 단위 격리", () => {
     const one = clone(); one.topFixes[0].steps = ["하나만"];
     expect(validateContentAnalysis(one)).not.toBeNull();
     const zero = clone(); zero.topFixes[0].steps = [];
-    expect(validateContentAnalysis(zero)).toBeNull();
+    expect(validateContentAnalysis(zero)?.topFixes.length).toBe(2); // 깨진 항목만 제거
     const five = clone(); five.topFixes[0].steps = ["1", "2", "3", "4", "5"];
-    expect(validateContentAnalysis(five)).toBeNull();
+    expect(validateContentAnalysis(five)?.topFixes[0]?.steps.length).toBe(4);
     for (const sec of [14, 301, 60.5]) {
       const v = clone(); v.topFixes[0].estimatedSeconds = sec;
-      expect(validateContentAnalysis(v)).toBeNull();
+      expect(validateContentAnalysis(v)?.topFixes.length).toBe(2);
     }
-    const hex = clone(); hex.topFixes[0].colorHex = "#B4656F";
-    expect(validateContentAnalysis(hex)).not.toBeNull();
+    const hex = clone(); hex.topFixes[0].region = "outfit"; hex.topFixes[0].colorHex = "#B4656F";
+    expect(validateContentAnalysis(hex)?.topFixes[0]?.colorHex).toBe("#B4656F");
     const badHex = clone(); badHex.topFixes[0].colorHex = "red";
-    expect(validateContentAnalysis(badHex)).toBeNull();
+    expect(validateContentAnalysis(badHex)?.topFixes[0]?.colorHex).toBeUndefined();
     const nested = clone(); nested.topFixes[0].extra = 1;
-    expect(validateContentAnalysis(nested)).toBeNull();
+    expect(validateContentAnalysis(nested)?.topFixes[0]).not.toHaveProperty("extra");
     const blank = clone(); blank.topFixes[0].title = "   ";
-    expect(validateContentAnalysis(blank)).toBeNull();
+    expect(validateContentAnalysis(blank)?.topFixes.length).toBe(2);
   });
   test("cache key에 추구미·metricContextHash 반영", () => {
     expect(contentCacheKeyMaterial({ photoHash: "h", modelIdentity: "m", desiredStyleId: "nerd" }))
@@ -148,13 +148,13 @@ describe("content semantic validation + trusted context", () => {
   };
   const clone = () => structuredClone(valid) as any;
 
-  test("snapshot에 있는 ref만 통과, 없는 ref 거부", () => {
+  test("snapshot에 없는 ref는 ref만 제거", () => {
     expect(validateContentAnalysis(valid, context)).not.toBeNull();
     const badMetric = clone(); badMetric.topFixes[0].metricRefs = ["skin_finish"]; // 레지스트리엔 있으나 snapshot엔 없음
-    expect(validateContentAnalysis(badMetric, context)).toBeNull();
+    expect(validateContentAnalysis(badMetric, context)?.topFixes[0]?.metricRefs).toBeUndefined();
     expect(validateContentAnalysis(badMetric)).not.toBeNull(); // context 없으면 레지스트리만
     const badFeature = clone(); badFeature.topFixes[0].featureRefs = ["redness"];
-    expect(validateContentAnalysis(badFeature, context)).toBeNull();
+    expect(validateContentAnalysis(badFeature, context)?.topFixes[0]?.featureRefs).toBeUndefined();
   });
   test("중복 행동 제거 + 상태 강등 (warning)", () => {
     const dup = clone(); dup.topFixes[2] = { ...fix(1) };
@@ -166,10 +166,10 @@ describe("content semantic validation + trusted context", () => {
     expect(result.issues.some((i) => i.code === "DUPLICATE_ACTION_REMOVED")).toBe(true);
     expect(validateContentAnalysis(dup, context)?.topFixes.length).toBe(2);
   });
-  test("근거 없는 점수 상승 문구 거부", () => {
+  test("근거 없는 점수 상승 문구는 해당 항목만 제거", () => {
     for (const phrase of ["고치면 +3점 예상", "점수가 5점 상승해요", "2~4점 올라갑니다", "점수 상승 보장"]) {
       const v = clone(); v.topFixes[0].expectedVisualEffect = phrase;
-      expect(validateContentAnalysis(v, context)).toBeNull();
+      expect(validateContentAnalysis(v, context)?.topFixes.length).toBe(2);
     }
     const ok = clone(); ok.topFixes[0].expectedVisualEffect = "윤곽이 또렷해 보이고 분위기가 정돈돼요";
     expect(validateContentAnalysis(ok, context)).not.toBeNull();

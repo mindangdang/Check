@@ -405,22 +405,23 @@ function ScoreBar({ score }: { score: number }) {
 }
 
 function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
+  // 점수 상세는 카테고리·항목 점수와 근거만 보여준다. 가중치·신뢰도·
+  // 평가 범위 같은 원시값과 중복 문구는 표시하지 않는다.
   return <div style={{ marginTop: 10 }}>
-    <p className="evidence">평가 범위 {Math.round(value.coverage * 100)}% · {value.partial
-      ? "종합 평가 어려움" : `종합 ${Math.round(value.calibratedScore!)}점`}</p>
+    {value.partial && <p className="evidence">일부 항목은 평가하기 어려워요.</p>}
     {(Object.keys(CATEGORY_WEIGHTS) as (keyof typeof CATEGORY_WEIGHTS)[]).map(cat => {
       const catScore = value.categories[cat].score;
       return <div key={cat} style={{ borderTop: "1px solid var(--line, #ddd)", paddingTop: 8, marginTop: 8 }}>
-        <b>{CATEGORY_LABELS[cat]} · {Math.round(CATEGORY_WEIGHTS[cat] * 100)}%</b>
+        <b>{CATEGORY_LABELS[cat]}</b>
         <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
         {catScore != null && <ScoreBar score={catScore} />}
         {value.evaluations.filter(e => e.categoryId === cat).map((e, i) => {
           const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label;
-          const evidence = [...e.observations, ...e.limitations].join(" · ");
-          return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움 · {evidence}</p>
+          const evidence = [...new Set([...e.observations, ...e.limitations])].join(" · ");
+          return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움{evidence ? ` · ${evidence}` : ""}</p>
             : <CauseBar key={e.metricId} name={label ?? e.metricId}
               pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
-              evidence={`${e.provenance === "worker" ? "학습형 추정" : "기기 측정"} · 신뢰도 ${Math.round(e.reliability * 100)}% · ${evidence}`} />;
+              evidence={evidence} />;
         })}
       </div>;
     })}
@@ -2800,7 +2801,8 @@ export function App() {
     display?.score != null && prevRecord
       ? display.score - prevRecord.score
       : null;
-  const impressionSummary = sharedAdvice.analysis?.topFixes[0]?.title ??
+  // 오늘 상태는 스타일 관찰만. TOP3 첫 항목을 여기서 반복하지 않는다.
+  const impressionSummary = sharedAdvice.analysis?.currentStyle.evidence[0] ??
     (display ? punchlineFor(display) : null);
 
   /* 평소/최고/최근 7일: 같은 산정 방식(scoreKind) 기록만 비교한다.
@@ -3091,15 +3093,13 @@ export function App() {
                   </p>
                 ) : null}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && (
-              <p className="evidence">
-                규칙 기반 {display.evaluation.scoring.ruleScore}점 × {display.evaluation.scoring.appliedWeights.rule * 100}%
-                {" + "}AI 평가 {display.evaluation.scoring.vlmScore}점 × {display.evaluation.scoring.appliedWeights.vlm * 100}%
-                {" = "}최종 {display.score}점
-              </p>
+              <p className="evidence">규칙 기반 점수와 AI 평가를 함께 반영했어요.</p>
             )}
-            {categoryEvidence && Object.entries(categoryEvidence).map(([key, item]) => (
+            {categoryEvidence && [...new Map(Object.entries(categoryEvidence)
+              .map(([key, item]) => [item.evidence, [key, item]] as const)).values()]
+              .map(([key, item]) => (
               <p key={key} className="evidence">
-                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"} · {item.evidence}
+                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.evidence}
               </p>
             ))}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
@@ -3114,11 +3114,12 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-            {display.evaluation?.explanation.map(t => <p key={t} className="evidence">{t}</p>)}
-            {display.evaluation?.limitations.map(t => <p key={t} className="evidence">{t}</p>)}
+            {[...new Set([...(display.evaluation?.explanation ?? []),
+              ...(display.evaluation?.limitations ?? [])])]
+              .map(t => <p key={t} className="evidence">{t}</p>)}
             {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
             {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
-            {display.scoreKind !== "learned" && display.categoryScores && (
+            {display.scoreKind !== "learned" && !display.evaluation?.canonical && display.categoryScores && (
               <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
                 {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
                   (k, i) => {
@@ -3160,7 +3161,7 @@ export function App() {
                 )}
               </div>
             )}
-            {display.scoreKind !== "learned" && display.skinSubScores && (
+            {display.scoreKind !== "learned" && !display.evaluation?.canonical && display.skinSubScores && (
               <div style={{ marginTop: 6 }}>
                 {(
                   [
@@ -3200,7 +3201,7 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
-            {viewingRecord && display.evaluation?.shadow && <>
+            {viewingRecord && !display.evaluation?.canonical && display.evaluation?.shadow && <>
               <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
               <EvaluationDetails value={display.evaluation.shadow} />
             </>}

@@ -1105,6 +1105,10 @@ async function completeWithinBudget<T>(
         : undefined
       : stripped;
     const validated = options.schema.safeParse(unwrapped);
+    if (!validated.success && options.salvage) {
+      const salvaged = options.salvage(unwrapped);
+      if (salvaged !== null && salvaged !== undefined) return salvaged;
+    }
     if (!validated.success) {
       const zodIssues = validated.error.issues;
       const semanticOnly =
