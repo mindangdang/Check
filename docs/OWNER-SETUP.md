@@ -24,23 +24,23 @@ bun run build:vercel             # Vercel Build Output (.vercel/output)
 
 값은 절대 레포에 커밋하지 않는다. 위치는 셋 중 하나다:
 로컬 `.env`(gitignore됨, `.env.example` 복사), Railway 서비스
-Variables, Vercel 프로젝트 Environment Variables(Preview 전용).
+Variables, Vercel 프로젝트 Environment Variables.
 인증 모드는 상호배타다 — JWT / staging / dev 중 하나만 설정한다.
 
 | 구분 | 변수와 동작 |
 |---|---|
-| JWT | AUTH_JWKS_URL, AUTH_ISSUER, AUTH_AUDIENCE, SUPABASE_URL, SUPABASE_ANON_KEY. ALLOWED_USER_IDS 권장 |
+| JWT | AUTH_JWKS_URL, AUTH_ISSUER, AUTH_AUDIENCE, SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY. ALLOWED_USER_IDS 권장 |
 | 로컬 | AUTH_MODE=dev, DEV_USER_ID. 개발용 데이터만 사용 |
-| Preview | STAGING_MODE=1, STAGING_ACCESS_TOKEN, STAGING_USER_ID. 실사용자 데이터 금지 |
+| Preview | STAGING_MODE=1, STAGING_ACCESS_TOKEN, STAGING_USER_ID. 별도 Supabase 프로젝트 필요. 실사용자 데이터 금지 |
 | 기록 | DATA_DIR=/data, MAX_USER_DBS. Railway에서 볼륨 연결 필수 |
-| AI | VISION_API_KEY, VLM_SNAPSHOT_SECRET(64자리 hex). 둘 다 서버 전용. VISION_MODEL은 gpt-6-luna로 고정 |
+| AI | VISION_API_KEY. 서버 전용. VISION_MODEL은 gpt-6-luna로 고정 |
 | 요청 | VISION_API_BASE_URL, VISION_PROVIDER, VISION_STRUCTURED_OUTPUT, VISION_REASONING_EFFORT, VISION_TIMEOUT_MS |
 | 제한 | VISION_RATE_PER_MINUTE, VISION_IP_RATE_PER_MINUTE, VISION_DAILY_LIMIT, VISION_GLOBAL_DAILY_LIMIT, VISION_MONTHLY_COST_LIMIT_USD |
 | 일일 사용량 | USAGE_SUBJECT_DAILY_LIMIT, USAGE_GLOBAL_DAILY_LIMIT, USAGE_DAILY_COST_LIMIT_USD, USAGE_RETENTION_DAYS, USAGE_KILL_SWITCH |
 | 운영 | RATE_LIMIT_PER_MINUTE, RATE_LIMIT_IP_PER_MINUTE, CORS_ORIGINS, TRUST_PROXY, ANALYTICS_ENABLED, ENABLE_EVALUATION |
 
-서명 키 변경 시 기존 서명은 만료된다. 공급자 계정의 지출 상한을 별도로 설정한다.
-Supabase DB 권한과 인증은 별개다. PostgreSQL 전환 전에는 서비스 키를 배포하지 않는다.
+공급자 계정의 지출 상한을 별도로 설정한다.
+Supabase DB 권한과 인증은 별개다. Vercel은 서버 전용 SUPABASE_SECRET_KEY가 필요하다.
 
 ## 3. Supabase / Railway / Vercel 절차
 
@@ -59,15 +59,10 @@ Supabase DB 권한과 인증은 별개다. PostgreSQL 전환 전에는 서비스
 3. §2 production 변수 입력 (JWT 모드 + `DATA_DIR=/data`).
 4. 배포 후 §9 URL 확인 → 로그인 → 기록 저장 → 재배포 후 기록 유지 확인.
 
-### Vercel (Preview staging 전용)
+### Vercel
 
-1. 프로젝트 설정은 [VERCEL-STAGING.md](VERCEL-STAGING.md) 표 그대로
-   (Framework Other, Node 24.x, Root는 레포 루트).
-2. Preview 환경에만 `STAGING_MODE=1` + `STAGING_ACCESS_TOKEN` 설정.
-   Production 환경에는 넣지 않는다 (넣어도 API가 닫힌다).
-3. 실기기 링크: `https://<preview-domain>/#staging_token=<token>`.
-   기록은 /tmp 비영속이며 개인 데이터를 넣지 않는다.
-4. 테스트 종료 시 staging 변수 제거.
+[Production 및 Preview 설정](VERCEL-STAGING.md)과 [SQL 적용 및 전환 순서](PRODUCTION.md)를 따른다.
+Vercel의 기록과 분석 상태는 PostgreSQL에 저장한다.
 
 ## 4. URL 확인
 

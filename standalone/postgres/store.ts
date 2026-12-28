@@ -1,134 +1,106 @@
-// 전환 준비용 서버 어댑터. SQLite와 이중 쓰기하지 않는다.
 import type { EvaluationSnapshot } from "../../server/src/shared/scoringVNext";
-import { contentResultSchema, scoreContent, type ContentResult } from "../../server/src/shared/viral";
-import { canonicalJsonStringify } from "../../server/src/shared/contentHash";
-import type { ContentSnapshots } from "../content-snapshot";
+import type { ContentResult, VisionUsage } from "../../server/src/shared/viral";
 import type { VisionConfig } from "../vision";
-import type { UsageConfig } from "../usage";
+import { usageConfigForVision } from "../usage";
+import { validPostgresConfig } from "../runtime-config";
+import { records } from "./records";
 
-interface Owner {
-  consent: boolean;
-  epoch: number;
-  baseline_revision: number;
-  settings: Record<string, unknown>;
-}
-interface Snapshot {
-  evaluation: EvaluationSnapshot;
-  scoringSnapshot: { finalScore: number };
-}
-interface Row {
-  measurement_id: string;
-  payload_hash: string;
-  revision: number;
-  saved: boolean;
-  snapshot: Snapshot;
-  analysis: ContentResult | null;
-  analysis_key: string | null;
-}
-interface Guard {
-  measurementId: string;
+type Env = Record<string, string | undefined>;
+type State = { version: number; epoch: number };
+type Preview = {
+  id: string;
+  revision: number | null;
   payloadHash: string;
-  revision: number;
-  epoch: number;
+  evaluation: EvaluationSnapshot;
+  settled?: { evaluation: EvaluationSnapshot; result: ContentResult };
+};
+type Reservation = { key: string; claim: string };
+type Status = "running" | "completed" | "failed" | "cancelled" | "uncertain";
+
+const errors: Record<string, string> = {
+  STALE: "SNAPSHOT_CHANGED: 평가 기록이나 동의가 변경됐어요. 새로고침해주세요.",
+  CONFLICT: "IDEMPOTENCY_CONFLICT: 동일한 식별자에 다른 요청이 있어요.",
+  RATE_LIMIT: "VISION_RATE_LIMITED: AI 분석 사용 한도에 도달했어요.",
+  RUNNING: "ANALYSIS_PENDING: 분석이 진행 중이에요. 잠시 후 결과를 확인해주세요.",
+  UNCERTAIN: "ANALYSIS_UNCERTAIN: 분석 결과를 확인할 수 없어요. 기록을 확인해주세요.",
+  FAILED: "VISION_FAILED: 이 요청의 분석이 종료됐어요. 기본 점수를 확인해주세요.",
+  EXPIRED: "SNAPSHOT_EXPIRED: 평가 확인 시간이 지났어요. 다시 평가해주세요.",
+};
+
+async function transition<T>(env: Env, principal: string, op: string, payload: object): Promise<T> {
+  const unavailable = "STORAGE_UNAVAILABLE: 기록 저장소를 확인해주세요.";
+  if (!validPostgresConfig(env) || (!principal && op !== "ready")) throw new Error(unavailable);
+  const response = await fetch(env.SUPABASE_URL + "/rest/v1/rpc/check_transition", {
+    method: "POST",
+    redirect: "error",
+    headers: { apikey: env.SUPABASE_SECRET_KEY!, "Content-Type": "application/json" },
+    body: JSON.stringify({ p_principal: principal, p_op: op, p: payload }),
+    signal: AbortSignal.timeout(4000),
+  }).catch(() => { throw new Error(unavailable); });
+  const data = await response.json().catch(() => { throw new Error(unavailable); });
+  if (!response.ok) {
+    const code = data?.code === "23505" ? "CONFLICT" : data?.message;
+    throw new Error(Object.hasOwn(errors, code) ? errors[code] : unavailable);
+  }
+  return data as T;
 }
-type Reservation =
-  | { state: "claimed"; claim: string; row: Row }
-  | { state: "completed"; row: Row | null }
-  | { state: "running" | "failed" | "cancelled" | "uncertain" };
 
-export function evaluationStore(
-  viewer: { museId: string },
-  env: Record<string, string | undefined>,
-  snapshots: ContentSnapshots,
-  vision: VisionConfig,
-  usage: UsageConfig,
-) {
-  // viewer는 JWT 검증을 끝낸 서버 컨텍스트에서만 받는다.
-  const principal = viewer.museId;
-  const url = new URL(env.SUPABASE_URL ?? "");
-  const key = env.SUPABASE_SERVICE_ROLE_KEY ?? "";
-  if (!principal || !key || url.protocol !== "https:" || !url.hostname.endsWith(".supabase.co") ||
-      url.username || url.password || url.port || url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("STORAGE_CONFIG_INVALID");
-  }
-  async function transition<T>(op: string, payload: object): Promise<T> {
-    const response = await fetch(new URL("/rest/v1/rpc/check_transition", url), {
-      method: "POST",
-      redirect: "error",
-      headers: { apikey: key, Authorization: "Bearer " + key, "Content-Type": "application/json" },
-      body: JSON.stringify({ p_principal: principal, p_op: op, p: payload }),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!response.ok) {
-      const error = await response.json().catch(() => null) as { message?: string; code?: string } | null;
-      if (error?.code === "23505") throw new Error("CONFLICT");
-      const code = error?.message ?? "";
-      throw new Error(["CONFLICT", "MISSING", "STALE", "RATE_LIMIT", "ALREADY_CLAIMED", "CONSENT_REQUIRED"]
-        .includes(code) ? code : "STORAGE_UNAVAILABLE");
-    }
-    return response.json() as Promise<T>;
-  }
+export async function postgresReady(env: Env) {
+  return transition<number>(env, "", "ready", {}).then(version => version === 1).catch(() => false);
+}
 
+// 요청마다 검증된 viewer로만 생성한다. 사용자 입력에서 principal을 읽지 않는다.
+export function evaluationStore(viewer: { museId: string }, env: Env, vision: VisionConfig) {
+  const rpc = <T>(op: string, body: object) => transition<T>(env, viewer.museId, op, body);
+  const usage = usageConfigForVision(env, vision);
+  let state: State;
+  async function write<T>(op: string, payload: object) {
+    const result = await rpc<State & { value: T }>(op, { ...payload, ...state });
+    state = { version: result.version, epoch: result.epoch };
+    return result.value;
+  }
+  const db = records(operations => write("records", { operations }));
   return {
-    context: () => transition<Owner>("context", {}),
-    list: () => transition<Row[]>("list", {}),
-    read: (measurementId: string) => transition<Row>("read", { measurementId }),
-    status: (requestKey: string) => transition<{ state: string; revision: number } | null>("status", { requestKey }),
-    settings: (epoch: number, settings: Owner["settings"]) => transition<Owner>("settings", { epoch, settings }),
-    grant: (epoch: number) => transition<Owner>("consent", { epoch }),
-    withdraw: (epoch: number) => transition<Owner>("withdraw", { epoch }),
-    create: (input: Omit<Guard, "revision"> & {
-      baselineRevision: number; dateKey: string; snapshot: Snapshot; save: boolean;
-    }) => transition<Row>("create", input),
-    save: (guard: Guard, analysisKey: string | null) => transition<Row>("save", { ...guard, analysisKey }),
-    cancel: (guard: Guard) => transition<Row>("cancel", guard),
-    remove: (guard: Guard) => transition<{ deleted: true; revision: number }>("delete", guard),
-
-    async analyze(
-      input: Guard & { requestKey: string; digest: string; signedSnapshot: string; imageHash: string },
-      model: string,
-      signal: AbortSignal,
-      // 기존 서버의 단일 Luna 호출 + 의미 검증 + ranking을 사용한다.
-      run: (snapshot: EvaluationSnapshot) => Promise<ContentResult>,
-    ): Promise<Reservation> {
+    db,
+    async open() { state = await rpc<State>("context", {}); },
+    preview: (measurementId: string, ticket?: string) =>
+      rpc<Preview | null>("preview", { measurementId, ticket, ...state }),
+    issue: (measurementId: string, payloadHash: string, evaluation: EvaluationSnapshot, revision: number | null) =>
+      write<string>("issue", { measurementId, payloadHash, evaluation, revision }),
+    withdraw: (measurementId: string | undefined, rule: object) => write("withdraw", { measurementId, rule }),
+    status: (key: string) => rpc<{ state: Status; revision: number | null; result: unknown } | null>("status", { key }),
+    async claim(key: string, digest: string, guard: {
+      measurementId: string; ticket: string; payloadHash: string; revision: number | null; imageHash: string;
+    } | { photos: { id: string; revision: number; sha256: string }[] }): Promise<Reservation> {
+      const reserve = Number(env.VISION_RESERVATION_USD ?? 0);
       if (!vision.apiKey || vision.usageKillSwitch || usage.envKillSwitch ||
-          usage.globalDailyCostLimitUsd || vision.monthlyCostLimitUsd) {
-        // 금액 예산 이관 전에는 호출을 차단한다.
-        throw new Error("VISION_UNAVAILABLE");
+          ((usage.globalDailyCostLimitUsd || vision.monthlyCostLimitUsd) &&
+            (!Number.isFinite(reserve) || reserve <= 0))) {
+        throw new Error("VISION_UNAVAILABLE: AI 분석 설정과 비용 예약 한도를 확인해주세요.");
       }
-      const { measurementId, payloadHash, revision, epoch, requestKey, digest } = input;
-      const signed = snapshots.verify(input.signedSnapshot, principal, measurementId, input.imageHash);
-      if (signed.epoch !== epoch) throw new Error("STALE");
-      const request = { measurementId, payloadHash, revision, epoch, requestKey, digest };
-      signal.throwIfAborted();
-      const reservation = await transition<Reservation>("claim", {
-        ...request, minuteLimit: vision.perMinuteLimit,
-        dailyLimit: usage.subjectDailyLimit, globalLimit: usage.globalDailyLimit,
+      const claim = await write<string>("claim", {
+        key, digest, guard, reserve: reserve || 0,
+        minuteLimit: vision.perMinuteLimit,
+        dailyLimit: Math.min(usage.subjectDailyLimit, vision.dailyLimit),
+        globalLimit: Math.min(usage.globalDailyLimit, vision.globalDailyLimit),
+        dailyCost: usage.globalDailyCostLimitUsd, monthlyCost: vision.monthlyCostLimitUsd,
+        retentionDays: Math.max(usage.retentionDays, 32),
       });
-      if (reservation.state !== "claimed") return reservation;
-      const { row, claim } = reservation;
-      const token = { ...request, claim };
-      const evaluation = row.snapshot.evaluation;
-      let analysis: ContentResult;
+      return { key, claim };
+    },
+    async finish(reservation: Reservation, result: object | null, usage?: VisionUsage, uncertain = false) {
+      // 커밋 응답이 유실돼도 새 실행권을 요청하지 않는다. 상태/결과는 별도 조회한다.
       try {
-        if (signed.revision !== (row.saved ? row.revision : null) ||
-            (!row.saved && signed.payloadHash !== payloadHash) ||
-            canonicalJsonStringify(signed.evaluation) !== canonicalJsonStringify(evaluation)) {
-          throw new Error("STALE");
-        }
-        snapshots.assertCurrent(signed);
-        signal.throwIfAborted();
-        analysis = contentResultSchema.parse(await run(evaluation));
-        signal.throwIfAborted();
-        snapshots.assertCurrent(signed);
+        return await rpc<number | null>("finish", {
+          ...reservation, result, cost: usage?.estimatedCostUsd ?? null, uncertain,
+        });
       } catch (error) {
-        await transition("failed", token);
+        if (error instanceof Error && error.message.startsWith("STORAGE_UNAVAILABLE:")) {
+          throw new Error(errors.UNCERTAIN);
+        }
         throw error;
       }
-      const scoring = scoreContent(evaluation, analysis, model, evaluation.scoring!.configVersion).scoring;
-      // 응답이 유실된 경우 status/read로 확인한다. 재호출하거나 새 claim을 만들지 않는다.
-      const updated = await transition<Row>("finish", { ...token, analysis, scoring });
-      return { state: "completed", row: updated };
     },
   };
 }
+export type PostgresStore = ReturnType<typeof evaluationStore>;

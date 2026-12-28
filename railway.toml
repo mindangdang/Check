@@ -4,7 +4,7 @@
 #      DATA_DIR=/data가 이미지 기본값이라 볼륨 없이는 readiness는
 #      통과해도 영속성이 없으므로 반드시 연결한다)
 #   2. 환경 변수 설정: AUTH_JWKS_URL, AUTH_ISSUER, SUPABASE_URL,
-#      SUPABASE_ANON_KEY, (선택) VISION_API_KEY, ALLOWED_USER_IDS
+#      SUPABASE_PUBLISHABLE_KEY, (선택) VISION_API_KEY, ALLOWED_USER_IDS
 #   3. replica는 1로 유지 (사용자별 SQLite 파일 전제)
 [build]
 builder = "DOCKERFILE"

@@ -13,7 +13,7 @@
 |---|---|---|
 | G1 Staging 실기기 | **미통과** | 실기기 전 항목 NOT_VERIFIED |
 | G2 Closed Beta | **미통과** | 코드·테스트 일부 완료, 실배포 NOT_VERIFIED |
-| G3 공유 저장소 | **미통과** | PostgreSQL 전환 준비 |
+| G3 공유 저장소 | **미통과** | PostgreSQL 연결 코드 반영. SQL 적용과 운영 검증 대기 |
 | G4 Production | **미통과** | G1~G3 선행 |
 | G5 운영 지속 | **미시작** | 배포 전 |
 

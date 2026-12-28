@@ -1,4 +1,4 @@
-// SQLite migration 러너 공용 로직 (Bun db.ts / Node db-node.ts 공유).
+// SQLite migration 러너 공용 로직 (Bun db.ts).
 //
 // RT-01: 추적 테이블 없이 복사해 온 기존 app.db는 스키마가 이미
 // 최신이라 0002부터 "table checks already exists"로 실패했다.

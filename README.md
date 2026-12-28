@@ -10,7 +10,7 @@
 React/TypeScript 클라이언트와 서버 액션을 공유하고,
 플랫폼 종속 부분만 `standalone/` 런타임으로 대체한다. 자세한 종속성
 감사·배포·데이터 이전 절차는 [docs/MIGRATION.md](docs/MIGRATION.md),
-Vercel staging(Preview 실기기 테스트) 구성은
+Vercel Production 및 Preview 구성은
 [docs/VERCEL-STAGING.md](docs/VERCEL-STAGING.md) 참조.
 
 ```bash
@@ -39,7 +39,7 @@ AUTH_MODE=dev bun run dev
 MediaPipe 특징과 촬영 품질을 기기에서 계산하고 서버가 규칙 점수를 확정한다.
 AI 맞춤에 동의하면 Luna를 한 번 호출해 TOP3와 얼굴별 조언을 만든다. 완전한 평가만
 규칙 30%와 Luna 70%로 합산한다. OFF는 기존 기록을 보존하고 철회는 AI 결과를
-삭제해 규칙 점수로 복원한다. [운영 구조와 PostgreSQL 전환 준비](docs/PRODUCTION.md)
+삭제해 규칙 점수로 복원한다. [운영 구조와 PostgreSQL 전환](docs/PRODUCTION.md)
 
 ## 배포
 
@@ -48,9 +48,8 @@ AI 맞춤에 동의하면 Luna를 한 번 호출해 TOP3와 얼굴별 조언을 
   필수 env, 백업/복원은 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 참조.
   HTTPS는 플랫폼 TLS가 제공하며, 카메라(`getUserMedia`)와 MediaPipe
   모델 자산은 same-origin에서 동작한다.
-- Vercel은 Preview staging(실기기 테스트) 전용이다. DB가 /tmp라
-  기록이 비영속이며, JWT production 모드는 ephemeral 저장소를
-  거부한다 ([docs/VERCEL-STAGING.md](docs/VERCEL-STAGING.md)).
+- Vercel은 PostgreSQL을 사용한다. [환경 설정](docs/VERCEL-STAGING.md)과 [SQL 적용 순서](docs/PRODUCTION.md)를 확인한다.
+
 - 상태 확인: `/healthz`(liveness), `/readyz`(env·DB·migration
   readiness). production env 검증 실패 시 서버는 기동을 거부한다.
 
@@ -68,7 +67,7 @@ docs/          알고리즘·카메라·마이그레이션 문서
 
 ## 데이터
 
-사용자별 SQLite 파일(`DATA_DIR/users/<sha256(userId)>.db`)에 기록·기준선·
+로컬 및 Railway의 사용자별 SQLite 파일(`DATA_DIR/users/<sha256(userId)>.db`)에 기록·기준선·
 실험 데이터가 분리 저장된다. 백업은 `bun run backup`, 복원은
 `bash standalone/scripts/restore-data.sh <백업디렉터리>`, 소스
 내보내기는 `bun run export-source` (DB·secret 제외).

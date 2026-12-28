@@ -10,7 +10,6 @@
 import { z } from "zod";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { BatchItem } from "drizzle-orm/batch";
-import type { ContentSnapshots } from "../content-snapshot";
 import type { VisionUsage } from "../../server/src/shared/viral";
 
 /** 플랫폼 ctx.db 계약: Drizzle DB + 원자적 batch (standalone/db.ts가 구현). */
@@ -49,7 +48,7 @@ export interface InferenceOptions<T> {
 export interface Ctx {
   requestSignal?: AbortSignal;
   viewer: Viewer | null | undefined;
-  contentSnapshots?: ContentSnapshots;
+  postgres?: import("../postgres/store").PostgresStore;
   db<TSchema extends Record<string, unknown> = Record<string, never>>(): SpaceDb<TSchema>;
   invalidateQueries(): void;
   inference: {

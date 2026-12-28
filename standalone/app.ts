@@ -5,7 +5,7 @@
 //   POST /api/analytics       sanitize된 이벤트만 구조화 로그 (PII 금지)
 //   GET  /healthz             liveness (프로세스 생존만)
 //   GET  /readyz              readiness (인증·env·DB/migration 상태)
-//   GET  /config.js           공개 런타임 설정 (Supabase URL/anon key,
+//   GET  /config.js           공개 런타임 설정 (Supabase URL/publishable key,
 //                             staging 여부 등. secret 아님)
 // 그 외 경로는 null을 반환해 호출자(정적 파일 서빙/플랫폼 라우팅)가
 // 처리한다.
@@ -17,7 +17,8 @@
 
 import { Actions } from "../server/src/actions";
 import { AnalysisError } from "../server/src/shared/analysisContract";
-import { createContentSnapshots } from "./content-snapshot";
+import { evaluationStore, postgresReady } from "./postgres/store";
+import { validPostgresConfig } from "./runtime-config";
 import { verifyBearerToken } from "./auth";
 import { securityHeaders } from "./headers";
 
@@ -45,15 +46,15 @@ import type { z } from "zod";
 
 export interface AppDeps {
   env: Record<string, string | undefined>;
-  requireSignedContent?: boolean;
-  /** 검증된 identity의 DB를 연다 (Bun: db.ts, Node: db-node.ts) */
+  postgres?: boolean;
+  /** 로컬 Bun 전용 */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  openDb: (userId: string) => { db: any };
+  openDb?: (userId: string) => { db: any };
   /** readiness용 DB/migration probe. 없으면 env 검증까지만 본다. */
   checkDbReady?: () => boolean;
   /**
    * 영속 usage store (Vision 일일 상한·kill switch). 진입점이 런타임별
-   * SQLite(Bun/Node)로 열어 주입한다. 없으면 인메모리 캡만 동작한다.
+   * SQLite(Bun)로 열어 주입한다. 없으면 인메모리 캡만 동작한다.
    */
   usageStore?: UsageStore | null;
 }
@@ -84,6 +85,9 @@ export const EVALUATION_ACTIONS = new Set([
 
 const ERROR_STATUS: Record<string, number> = {
   FORBIDDEN: 403,
+  STORAGE_UNAVAILABLE: 503,
+  ANALYSIS_PENDING: 409,
+  ANALYSIS_UNCERTAIN: 409,
   VISION_RATE_LIMITED: 429,
   RATE_LIMITED: 429,
   VISION_IN_PROGRESS: 409,
@@ -137,15 +141,12 @@ function logEvent(event: Record<string, unknown>): void {
 }
 
 export function createApp(deps: AppDeps): App {
-  const { env } = deps;
+  const env = deps.postgres ? { ...deps.env, VERCEL: "1" } : deps.env;
+  const distributed = !!(env.VERCEL || env.VERCEL_ENV);
   const auth = resolveRuntimeAuth(env);
   const envIssues = validateRuntimeEnv(env, auth);
   const visionConfig = visionConfigFromEnv(env);
-  const requireSignedContent = deps.requireSignedContent || !!env.VERCEL || !!env.VERCEL_ENV;
-  const contentSnapshots = requireSignedContent
-    ? createContentSnapshots(env.VLM_SNAPSHOT_SECRET) : undefined;
-  const visionConfigured = visionConfig.apiKey !== null && !visionConfig.usageKillSwitch &&
-    (!requireSignedContent || !!contentSnapshots);
+  const visionConfigured = visionConfig.apiKey !== null && !visionConfig.usageKillSwitch;
   const usageStore = deps.usageStore ?? null;
   const analyticsEnabled = env.ANALYTICS_ENABLED !== "0";
   const corsOrigins = (env.CORS_ORIGINS ?? "")
@@ -333,14 +334,14 @@ export function createApp(deps: AppDeps): App {
       );
     }
 
-    const signedAnalysis = name === "analyzeContent" && requireSignedContent;
-    if (signedAnalysis && !contentSnapshots) {
-      return errorJson(req, requestId, 503, "VISION_UNAVAILABLE", "분석 서명 설정을 확인해주세요.");
-    }
     let db: unknown;
+    let postgres: ReturnType<typeof evaluationStore> | undefined;
     try {
-      // 서명 검증 후 저장된 측정은 DB의 현재 revision을 확인한다. 미저장 평가는 메모리만 사용한다.
-      if (!signedAnalysis) db = deps.openDb(userId).db;
+      if (distributed) {
+        postgres = evaluationStore({ museId: userId }, env, visionConfig);
+        await postgres.open();
+        db = postgres.db;
+      } else db = deps.openDb!(userId).db;
     } catch (e) {
       const code = e instanceof Error ? e.message.split(":")[0]! : "";
       logEvent({
@@ -360,10 +361,10 @@ export function createApp(deps: AppDeps): App {
       // 기존 액션의 fail-closed 계약과 동등하다. staging 모드에서는
       // 단일 staging 사용자의 임시 데이터만 열린다.
       viewer: { isOwner: true, museId: userId },
-      db: () => (db ??= deps.openDb(userId).db) as never,
-      contentSnapshots: contentSnapshots ?? undefined,
+      postgres,
+      db: () => db as never,
       invalidateQueries: () => {},
-      inference: createInference(visionConfig, userId, usageStore),
+      inference: createInference(visionConfig, userId, usageStore, distributed),
     };
     try {
       const result = await action.handler(ctx, parsedArgs.data);
@@ -528,14 +529,16 @@ export function createApp(deps: AppDeps): App {
       return json({ ok: true }, 200, req, requestId);
     }
     if (url.pathname === "/readyz") {
-      const dbReady = deps.checkDbReady ? deps.checkDbReady() : true;
+      const dbReady = distributed
+        ? validPostgresConfig(env) && await postgresReady(env)
+        : deps.checkDbReady ? deps.checkDbReady() : true;
       const ready = envIssues.length === 0 && dbReady;
       return json(
         {
           ok: ready,
           authMode: auth.mode,
           staging: auth.mode === "staging",
-          persistentRecords: persistent,
+          persistentRecords: persistent && dbReady,
           visionConfigured,
           usageKillSwitch: visionConfig.usageKillSwitch,
           analyticsEnabled,
@@ -550,8 +553,8 @@ export function createApp(deps: AppDeps): App {
     }
     if (url.pathname === "/config.js") {
       const config = {
-        supabaseUrl: env.SUPABASE_URL ?? null,
-        supabaseAnonKey: env.SUPABASE_ANON_KEY ?? null,
+        supabaseUrl: auth.mode === "jwt" && envIssues.length === 0 && /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(env.SUPABASE_URL ?? "") ? env.SUPABASE_URL : null,
+        supabasePublishableKey: auth.mode === "jwt" && envIssues.length === 0 && /^sb_publishable_[a-zA-Z0-9_-]+$/.test(env.SUPABASE_PUBLISHABLE_KEY ?? "") ? env.SUPABASE_PUBLISHABLE_KEY : null,
         authMode: auth.mode,
         staging: auth.mode === "staging",
         persistentRecords: persistent,

@@ -37,7 +37,7 @@ function stagingApp(
     env: {
       STAGING_MODE: "1",
       STAGING_ACCESS_TOKEN: TOKEN,
-      VERCEL_ENV: "preview",
+      NODE_ENV: "test",
       ...extraEnv,
     },
     openDb: (userId) => openUserDb(dataDir, migrationsDir, userId),

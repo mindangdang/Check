@@ -1,7 +1,7 @@
 // Vercel staging 적응 회귀 테스트: 인증 모드 결정(fail-closed 포함)과
 // 기록 영속성 판정. 실제 Vercel 배포·실기기·Supabase 왕복은
 // NOT_VERIFIED이며 docs/VERCEL-STAGING.md에 절차를 남긴다.
-// Node DB(db-node.ts)는 bun 테스트 런타임이 아닌 Node에서 검증한다
+// Vercel의 DB 설정 검증은 원격 연결 없이 수행한다.
 // (빌드 산출물 스모크).
 
 import { describe, expect, test } from "bun:test";
@@ -77,11 +77,14 @@ describe("runtime auth resolution", () => {
 });
 
 describe("records persistence", () => {
-  test("Vercel 기본(/tmp)은 비영속, DATA_DIR 명시 시 영속으로 본다", () => {
+  test("Vercel은 유효한 Supabase 설정이 필요하고 로컬은 DATA_DIR을 사용한다", () => {
     expect(recordsArePersistent({ VERCEL: "1" })).toBe(false);
     expect(recordsArePersistent({ VERCEL: "1", DATA_DIR: "/tmp/x" })).toBe(
       false,
     );
+    expect(recordsArePersistent({ VERCEL: "1", DATA_DIR: "/data" })).toBe(false);
+    expect(recordsArePersistent({ VERCEL: "1", SUPABASE_URL: "https://example.supabase.co",
+      SUPABASE_SECRET_KEY: "sb_secret_example" })).toBe(true);
     expect(recordsArePersistent({ DATA_DIR: "/data" })).toBe(true);
     expect(recordsArePersistent({})).toBe(true);
   });

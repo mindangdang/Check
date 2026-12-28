@@ -29,7 +29,7 @@
 // 수 있어 재시작 후에도 일일 상한이 유지되고, kill switch
 // (USAGE_KILL_SWITCH=1 또는 usage DB 플래그)가 켜지면 즉시 거부한다.
 // store가 주입되지 않은 환경(테스트 등)은 인메모리 캡만으로 동작한다.
-// Vercel staging의 usage.db는 /tmp라 인스턴스별로 느슨해지는 한계가 있다.
+// Vercel에서는 PostgreSQL에서 실행권과 비용을 예약한 후 호출한다.
 
 import { z } from "zod";
 import { SlidingWindowLimiter } from "./limits";
@@ -191,7 +191,7 @@ export function visionConfigFromEnv(
 
 /* 월 비용 추정 누적 (인메모리, 단일 프로세스 기준).
  * 제공자 usage 응답으로 추정하며 실제 청구액과 다를 수 있다.
- * Vercel staging에서는 인스턴스별로 느슨해진다. */
+ * Vercel은 PostgreSQL에서 월 비용을 집계한다. */
 let monthlyCostUsd = 0;
 let monthlyCostMonth = "";
 
@@ -804,6 +804,7 @@ export function createInference(
   config: VisionConfig,
   userId: string,
   usageStore?: UsageStore | null,
+  distributed = false,
 ) {
   return {
     // cache key·기록에 실제 provider/model을 반영하기 위한 식별자.
@@ -818,6 +819,7 @@ export function createInference(
           "Vision 분석이 이 서버에 설정되지 않았어요. 기본 분석 결과는 그대로 사용할 수 있어요.",
         );
       }
+      if (distributed) return completeWithinBudget(config, userId, prompt, options, null, true);
       const userInFlight = inFlightByUser.get(userId) ?? 0;
       if (userInFlight >= MAX_CONCURRENT_PER_USER || inFlightGlobal >= MAX_CONCURRENT_GLOBAL) {
         throw new AnalysisError(
@@ -900,6 +902,7 @@ async function completeWithinBudget<T>(
   prompt: string,
   options: InferenceOptions<T>,
   usageStore?: UsageStore | null,
+  distributed = false,
 ): Promise<T> {
   // 스키마 변환 실패(SCHEMA_UNSUPPORTED)는 제공자 호출·비용 기록 전에 거부한다.
   const format = buildVisionResponseFormat(config, options.schema as z.ZodType);
@@ -935,13 +938,13 @@ async function completeWithinBudget<T>(
     );
     throw lastError;
   }
-  if (monthlyCostExceeded(config)) {
+  if (!distributed && monthlyCostExceeded(config)) {
     throw new AnalysisError(
       "COST_MONTHLY_LIMIT_EXCEEDED",
       "이번 달 AI 맞춤 분석 사용 한도에 도달했어요. 기본 분석은 그대로예요.",
     );
   }
-  const denyReason = consumeVisionAttemptWithUsage(config, userId, usageStore);
+  const denyReason = distributed ? null : consumeVisionAttemptWithUsage(config, userId, usageStore);
   if (denyReason) {
     console.info(
       JSON.stringify({ event: "vision_usage_denied", reason: denyReason }),
@@ -1024,7 +1027,7 @@ async function completeWithinBudget<T>(
     };
     const model = typeof body.model === "string" && /^[\w.:-]{1,128}$/.test(body.model)
       ? body.model : null;
-    const costUsd = recordVisionUsage(config, usage);
+    const costUsd = distributed ? estimateCostUsd(config.model, usage) : recordVisionUsage(config, usage);
     options.onUsage?.({
       model, apiMs, providerStatus, ...usage,
       estimatedCostUsd: model === config.model ? costUsd : null,

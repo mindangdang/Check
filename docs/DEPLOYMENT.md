@@ -1,8 +1,6 @@
 # Deployment — Railway primary
 
-근거: [REPOSITORY-AUDIT.md](REPOSITORY-AUDIT.md) OD-1 추천(Railway 단일),
-[PRODUCTION.md](PRODUCTION.md). Vercel은 Preview
-staging 전용이다 ([VERCEL-STAGING.md](VERCEL-STAGING.md), RT-02).
+이 문서는 SQLite 배포용이다. Vercel은 [PostgreSQL 설정](VERCEL-STAGING.md)을 따른다.
 
 ## 구성
 
@@ -21,16 +19,16 @@ staging 전용이다 ([VERCEL-STAGING.md](VERCEL-STAGING.md), RT-02).
 |---|---|
 | `AUTH_JWKS_URL` | Supabase JWKS URL (https) |
 | `AUTH_ISSUER` | Supabase issuer (https) |
-| `SUPABASE_URL` / `SUPABASE_ANON_KEY` | 로그인 페이지용 공개 설정 |
+| `SUPABASE_URL` / `SUPABASE_PUBLISHABLE_KEY` | 로그인 페이지용 공개 설정 |
 | `DATA_DIR` | `/data` (이미지 기본값, 명시 권장) |
 | `ALLOWED_USER_IDS` | closed beta allowlist (쉼표 구분 user id, 권장) |
-| `VISION_API_KEY`, `VLM_SNAPSHOT_SECRET` | AI 분석에 필요한 서버 전용 키. Luna 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조 |
+| `VISION_API_KEY` | AI 분석에 필요한 서버 전용 키. Luna 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조 |
 
 선택: `VISION_DAILY_LIMIT`(기본 30), `VISION_GLOBAL_DAILY_LIMIT`(500),
 `MAX_USER_DBS`(1000), `ENABLE_EVALUATION`(production 기본 차단).
 
 env 검증에 실패하면 서버는 기동을 거부한다(fail-closed). 특히 JWT
-모드에서 ephemeral `DATA_DIR`(/tmp 등)이나 Vercel 기본 저장소는
+모드에서 ephemeral `DATA_DIR`(/tmp 등)은
 거부된다. 로그의 `startup_refused_env` 이벤트에 사유가 남는다.
 
 ## 배포 절차

@@ -41,7 +41,7 @@ function stagingApp(extraEnv: Record<string, string> = {}) {
     env: {
       STAGING_MODE: "1",
       STAGING_ACCESS_TOKEN: TOKEN,
-      VERCEL_ENV: "preview",
+      NODE_ENV: "test",
       DATA_DIR: dataDir,
       ...extraEnv,
     },

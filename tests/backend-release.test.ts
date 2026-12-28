@@ -46,7 +46,7 @@ function stagingApp(extraEnv: Record<string, string> = {}) {
     env: {
       STAGING_MODE: "1",
       STAGING_ACCESS_TOKEN: TOKEN,
-      VERCEL_ENV: "preview",
+      NODE_ENV: "test",
       ...extraEnv,
     },
     openDb: (userId) => openUserDb(dataDir, migrationsDir, userId),
@@ -73,7 +73,7 @@ const jwtEnv = {
   AUTH_JWKS_URL: "https://example.supabase.co/auth/v1/.well-known/jwks.json",
   AUTH_ISSUER: "https://example.supabase.co/auth/v1",
   SUPABASE_URL: "https://example.supabase.co",
-  SUPABASE_ANON_KEY: "anon-key",
+  SUPABASE_PUBLISHABLE_KEY: "sb_publishable_example",
 };
 
 describe("SEC-04 body/rate limit", () => {

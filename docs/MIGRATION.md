@@ -1,5 +1,7 @@
 # Muse → 독립 웹 환경 마이그레이션
 
+> SQLite 이력 및 로컬 전용 안내다. Vercel은 [PostgreSQL 전환 절차](PRODUCTION.md)를 따른다.
+
 외모체크를 Muse 플랫폼 없이 일반 HTTPS 웹 환경에서 실행·배포하기 위한
 구성과 절차. 기존 기능·알고리즘(neujoh-4.0.0)·데이터 정책은 보존하고,
 플랫폼 종속 부분만 `standalone/` 런타임으로 대체했다. 빌드 시 SDK import를 alias한다.
@@ -107,7 +109,7 @@ production에서는 기동 거부(fail-closed).
 ## 8. Vision API
 
 
-Luna 모델과 서명 키 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조.
+Luna 모델과 API 키 설정은 [OWNER-SETUP.md](OWNER-SETUP.md) 참조.
 
 ## 9. 배포 절차 (사용자 계정 필요)
 
@@ -118,7 +120,7 @@ Vision API 키(OpenAI 등). 이 빌드에서는 실제 배포하지 않았다.
    `https://<도메인>/login` 등록.
 2. Railway 서비스 생성 → 이 저장소 연결, `/data` 볼륨 마운트.
 3. 환경 변수 설정 (`.env.example` 참조): `AUTH_JWKS_URL`, `AUTH_ISSUER`,
-   `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `VISION_API_KEY`.
+   `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `VISION_API_KEY`.
 4. 배포 후 `/healthz` 확인 → 로그인 → 카메라/사진 분석 → 기록 저장 확인.
 5. 기존 데이터 이전은 6절 절차.
 

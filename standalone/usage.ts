@@ -6,7 +6,7 @@
 // 영속화해 재시작·재배포 후에도 일일 상한이 유지되게 한다.
 //
 // 설계:
-// - 사용자별 DB(db.ts/db-node.ts)와 분리된 전역 파일 하나. 전역 상한과
+// - 사용자별 DB(db.ts)와 분리된 전역 파일 하나. 전역 상한과
 //   kill switch는 사용자 파일에 둘 수 없기 때문이다.
 // - subject id 원문은 저장하지 않는다. sha256 해시만 키로 쓴다
 //   (db-shared.userDbFileName과 같은 방식).
@@ -20,16 +20,7 @@
 // - DB 오류 시 기본 fail-closed(거부). 비용 캡이 조용히 열리는 것보다
 //   Vision만 잠시 막히는 쪽이 안전하다. 로컬 분석은 이 경로와 무관하다.
 //
-// 런타임: 코어는 SqliteAdapter(migrations.ts)만 의존한다. Bun은
-// openUsageStore(), Node(Vercel)는 node:sqlite 핸들을
-// usageStoreFromNodeSqlite()에 넘긴다. 단 Vercel /tmp에서는 영속성이
-// 없으므로 staging 한계가 그대로 적용된다 (docs/VERCEL-STAGING.md).
-//
-// 연결: standalone/vision.ts가 시도마다 tryConsume({bucket:"vision"})를
-// 인메모리 캡과 병행 호출한다 (둘 다 통과해야 허용, 엄격한 쪽이 이긴다).
-// 진입점(server.ts=Bun, vercel-entry.ts=Node)이 store를 열어 app.ts에
-// 주입한다. 이 파일은 bun:sqlite를 정적 import하지 않는다 — Vercel Node
-// 번들에 섞이면 런타임에서 깨지기 때문이다 (openUsageStore는 지연 로드).
+// 로컬 Bun 서버의 SQLite 사용량 정책. Vercel은 동일 설정을 PostgreSQL 예약에 사용한다.
 
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
@@ -508,44 +499,6 @@ export function openUsageStore(
       sqlite.query(sql).run(...(params as never[]));
     },
     transaction: (fn) => sqlite.transaction(fn)(),
-  };
-  return createUsageStore(adapter, config, () => sqlite.close());
-}
-
-/** node:sqlite DatabaseSync의 구조적 타입 (런타임 import 없이 연결). */
-export interface NodeSqliteLike {
-  exec(sql: string): void;
-  prepare(sql: string): {
-    all(...params: unknown[]): unknown[];
-    run(...params: unknown[]): unknown;
-  };
-  close(): void;
-}
-
-/** Node 런타임(Vercel)용: 호출자가 연 node:sqlite 핸들을 감싼다. */
-export function usageStoreFromNodeSqlite(
-  sqlite: NodeSqliteLike,
-  config: UsageConfig = DEFAULT_USAGE_CONFIG,
-): UsageStore {
-  const bind = (params: unknown[]) =>
-    params.map((v) => (v === undefined ? null : v));
-  const adapter: SqliteAdapter = {
-    exec: (sql) => sqlite.exec(sql),
-    query: (sql, params = []) =>
-      sqlite.prepare(sql).all(...bind(params)) as Record<string, unknown>[],
-    run: (sql, params = []) => {
-      sqlite.prepare(sql).run(...bind(params));
-    },
-    transaction: (fn) => {
-      sqlite.exec("BEGIN IMMEDIATE");
-      try {
-        fn();
-        sqlite.exec("COMMIT");
-      } catch (e) {
-        sqlite.exec("ROLLBACK");
-        throw e;
-      }
-    },
   };
   return createUsageStore(adapter, config, () => sqlite.close());
 }
