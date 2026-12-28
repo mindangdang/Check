@@ -136,7 +136,13 @@ export default async function handler(
       );
       return;
     }
+    const controller = new AbortController();
+    res.once("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
+    if (res.destroyed) controller.abort();
     const request = new Request(`${proto}://${host}${req.url ?? "/"}`, {
+      signal: controller.signal,
       method: req.method ?? "GET",
       headers,
       body: body && body.length ? new Uint8Array(body) : undefined,

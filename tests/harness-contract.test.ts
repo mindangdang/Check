@@ -199,11 +199,13 @@ export function countOccurrences(source: string, needle: string): number {
 // 각 항목은 Owner 지시로 확정된 화면 계약이다. 근거는 복기 문서 참조.
 const REQUIRED: { file: string; source: string; needle: string; count: number; why: string }[] = [
   { file: "App.tsx", source: app, needle: '["오류", vlmFailure ? JSON.stringify', count: 1, why: "PR #30 Owner 요청 — 실행 환경 진단에 VLM 실패 원인 표시" },
+  { file: "App.tsx", source: app, needle: "AI 맞춤 동의 철회</span>", count: 1, why: "Owner 요청으로 내 데이터에서 AI 맞춤 OFF와 동의 철회를 분리" },
   // 의미 계약 중심: JSX 줄바꿈·클래스 순서·구현 문자열 차이는 실패로 보지 않는다.
   { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "Viral.tsx", source: viral, needle: "내가 보는 나랑 얼마나 다른지", count: 1, why: "박스 2 남이 보는 내 얼굴 — 중복 선언 금지" },
+  { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
   { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
   { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
@@ -220,6 +222,7 @@ const FORBIDDEN: { needle: string; why: string }[] = [
   { needle: "오늘의 키워드", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "밀어서 보기", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "남이 볼땐 어떨까", why: "Owner 삭제 지시 2026-12-26" },
+  { needle: "styleRecommendations.map", why: "Owner 요청으로 박스 3에서 추구미 추천 제거" },
   { needle: "해금하기", why: "숨은 느좋력으로 용어 확정" },
   { needle: "expectedScoreGain", why: "근거 없는 예상 상승량 제거 확정" },
   { needle: "함께 분석하는 데 동의해요", why: "Owner 삭제 지시 2026-12-27 — AI 맞춤 토글 하나로만 제어" },

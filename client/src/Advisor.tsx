@@ -192,7 +192,7 @@ export function AdvisorPanel({
 }) {
   const [open, setOpen] = useState(false);
   const aiAnalysis = shared.analysis;
-  const fixes = aiAnalysis?.topFixes ?? rules;
+  const fixes = aiAnalysis?.topFixes ?? (rules?.length ? rules : null);
   const advice = localAdvice;
   const recommendations = ((advice?.recommendations ??
     []) as PersonalizedRecommendation[]).map((r) => ({
@@ -233,6 +233,7 @@ export function AdvisorPanel({
         </p>
       )}
 
+      {shared.historical && !aiAnalysis && fixes && <AdviceRequest advice={shared} />}
       {rules && shared.available && (fixes?.length ?? 0) < 3 && <AdviceRequest advice={shared} label="AI로 TOP 3 자세히 분석하기" />}
       {fixes ? (
         <div className="advice-list hr-top3">
@@ -267,6 +268,8 @@ export function AdvisorPanel({
             />
           ))}
         </div>
+      ) : shared.historical ? (
+        <AdviceRequest advice={shared} />
       ) : (
         <p className="evidence" style={{ marginTop: 10 }}>
           확인된 추천이 아직 없어요.

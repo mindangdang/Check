@@ -1,3 +1,4 @@
+import { ruleOnlyScore, scoringIdentity, VLM_CATEGORY_LABELS, VLM_CATEGORY_WEIGHTS } from "../../server/src/shared/vlmEngine";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
@@ -131,6 +132,7 @@ type AlarmSlot = "morning" | "day" | "night";
 
 interface DisplayResult {
   evaluation: CheckRecord["evaluation"];
+  revision?: number;
   status: "valid" | "provisional" | "retake";
   score: number | null;
   visualScore: number | null;
@@ -205,6 +207,7 @@ function fromSession(r: FaceScoreResult, dateKey: string, measurementId: string)
 function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): DisplayResult {
   return {
     evaluation: c.evaluation,
+    revision: c.revision,
     status: c.status,
     score: c.score,
     visualScore: c.visualScore,
@@ -244,8 +247,7 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 
 /** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
  * re-render·재조회·공유 카드에서 같은 문구가 유지된다. 대표 점수
- * (canonical 적용 시 학습형 점수)를 그대로 쓰며, Vision/VLM은 대표
- * 점수를 바꾸지 않으므로 문구도 바뀌지 않는다 (shared/verdict.ts). */
+ * 구간이 바뀌면 해당 구간의 문구를 사용한다 (shared/verdict.ts). */
 function verdictFor(
   r: Pick<DisplayResult, "score" | "measurementId">,
   gender: VerdictGender | null,
@@ -270,8 +272,22 @@ function forecastFor(r: DisplayResult) {
   });
 }
 
+// 철회 직후에는 서버 재조회 전에도 기존 측정의 규칙 점수만 사용한다.
+function withoutAi<T extends CheckRecord | DisplayResult>(record: T): T {
+  if (record.enhancedScore != null || ("visionStatus" in record && ["ready", "partial"].includes(record.visionStatus))) {
+    record = { ...record, enhancedScore: null, categoryScores: null };
+  }
+  const evaluation = record.evaluation;
+  if (!evaluation?.scoring) return record;
+  const { ruleScore, configVersion, scoringVersion } = evaluation.scoring;
+  const restored = { ...evaluation, score: ruleScore, scoring: ruleOnlyScore(ruleScore, configVersion, scoringVersion) };
+  delete restored.analysisKey;
+  return { ...record, score: ruleScore, evaluation: restored };
+}
+
 function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResult) {
-  return a.scoreKind === b.scoreKind && a.algorithmVersion === b.algorithmVersion &&
+  return scoringIdentity(a.evaluation?.scoring) === scoringIdentity(b.evaluation?.scoring) &&
+    a.scoreKind === b.scoreKind && a.algorithmVersion === b.algorithmVersion &&
     a.evaluation?.modelVersion === b.evaluation?.modelVersion &&
     a.evaluation?.calibrationVersion === b.evaluation?.calibrationVersion &&
     a.evaluation?.engine === b.evaluation?.engine &&
@@ -302,6 +318,10 @@ function punchlineFor(r: DisplayResult): string {
 }
 
 function statusLabel(r: DisplayResult): string {
+  const scoring = r.evaluation?.scoring;
+  if (scoring?.scoringMode === "hybrid") return "규칙 기반 점수와 AI 평가를 합산했어요.";
+  if (scoring) return "규칙 기반 점수 · " + (scoring.vlmStatus === "partial" || scoring.vlmStatus === "unassessable"
+    ? "AI 평가 범위가 부족해 기본 점수를 유지했어요." : "기존 평가 방식으로 산정했어요.");
   const kind =
     r.scoreKind === "learned"
       ? "학습형 모델 점수 · 검증된 모델이 산정한 대표 점수"
@@ -556,9 +576,10 @@ export function App() {
   );
   const data = useQuery({
     queryKey: ["checks"],
-    queryFn: () => api.listChecks({ limit: 60 }),
+    queryFn: ({ signal }) => api.listChecks({ limit: 60 }, { signal }),
     enabled: !guestSession,
   });
+  const withdrawalEpoch = useRef(0);
   const [extraChecks, setExtraChecks] = useState<CheckRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -592,7 +613,9 @@ export function App() {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     try {
+      const epoch = withdrawalEpoch.current;
       const page = await api.listChecks({ limit: 60, cursor: nextCursor });
+      if (epoch !== withdrawalEpoch.current) return;
       setExtraChecks((prev) => [...prev, ...page.checks]);
       setNextCursor(page.nextCursor);
     } catch {
@@ -644,14 +667,24 @@ export function App() {
     __OEMO_CONFIG__?: { visionConfigured?: boolean; visionMaxEdge?: number };
   }).__OEMO_CONFIG__;
   const visionConfigured = visionConfig?.visionConfigured !== false;
-  // 촬영 전 Vision 동의 (기본 미선택, 선택은 기기에만 기억하고 언제든 변경 가능)
-  const [visionConsent, setVisionConsent] = useState<boolean>(() => {
+  // 기존 동의 키는 유지하고, 새 분석을 실행할지 여부는 별도 설정으로 관리한다.
+  const [visionConsent, setVisionConsent] = useState(() => {
     try {
       return window.localStorage.getItem("oemo-vision-consent") === "1";
     } catch {
       return false;
     }
   });
+  const [aiEnabled, setAiEnabled] = useState(() => {
+    try {
+      return window.localStorage.getItem("oemo-ai-enabled") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const aiOn = visionConfigured && visionConsent && aiEnabled;
+  const [confirmWithdrawal, setConfirmWithdrawal] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   // 채점 전송 동의: AI 맞춤(Vision) 동의와 별개. 기본 꺼짐.
   const [scoringConsent, setScoringConsent] = useState<boolean>(() => {
     try {
@@ -672,10 +705,12 @@ export function App() {
   }, []);
   const [inferenceError, setInferenceError] = useState<string | null>(null);
   const inferenceSeqRef = useRef(0);
-  const toggleVisionConsent = useCallback((next: boolean) => {
-    setVisionConsent(next);
+  const toggleAi = useCallback((next: boolean) => {
+    setAiEnabled(next);
+    if (next) setVisionConsent(true);
     try {
-      window.localStorage.setItem("oemo-vision-consent", next ? "1" : "0");
+      if (next) window.localStorage.setItem("oemo-vision-consent", "1");
+      window.localStorage.setItem("oemo-ai-enabled", next ? "1" : "0");
     } catch {
       /* 저장 실패 시 세션 내 설정으로만 유지 */
     }
@@ -698,8 +733,8 @@ export function App() {
   } | null>(null);
   const adviceRequest = useRef<AbortController | null>(null);
   const [pageSuspended, setPageSuspended] = useState(false);
-  const withdrawal = useRef<Promise<void> | null>(null);
-  const refreshedSnapshot = useRef<{ original: string; profile: string; token: string } | null>(null);
+  const withdrawal = useRef(false);
+  const refreshedSnapshot = useRef<{ original: string; profile: string; token: string; revision: number } | null>(null);
   const cancelAdvice = useCallback(() => {
     adviceRequest.current?.abort();
     adviceRequest.current = null;
@@ -1380,10 +1415,12 @@ export function App() {
         try {
           const preview = stylingOnly || !autoSave;
           const snapshotProfile = JSON.stringify(profileRef.current);
+          const epoch = withdrawalEpoch.current;
           const canonical = preview ? await api.evaluateCheck({ ...pendingSave, preview: true })
             : await saveMutation.mutateAsync(pendingSave);
           if (seq !== inferenceSeqRef.current) return;
           const check = canonical.preview ?? canonical.check;
+          if (epoch !== withdrawalEpoch.current) return;
           if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
@@ -1392,7 +1429,7 @@ export function App() {
               ...prev,
               result: fromRecord(check),
               signedSnapshot: canonical.signedSnapshot,
-              snapshotInput: canonical.signedSnapshot ? pendingSave : undefined,
+              snapshotInput: pendingSave,
               snapshotProfile,
               saved: !preview && !canonical.keptExisting && check.score != null,
               awaitingSaveConfirm: !stylingOnly && !autoSave && check.score != null,
@@ -1459,19 +1496,25 @@ export function App() {
 
   const retryingSaveRef = useRef(false);
   const retrySave = useCallback(async () => {
-    if (!session?.pendingSave || retryingSaveRef.current) return;
+    if (!session?.pendingSave || retryingSaveRef.current || adviceRequest.current) return;
     retryingSaveRef.current = true;
     try {
       const targetId = session.measurementId;
       const snapshotProfile = JSON.stringify(profileRef.current);
-      const canonical = await saveMutation.mutateAsync(session.pendingSave);
+      const epoch = withdrawalEpoch.current;
+      // 미저장 분석을 찾지 못한 서버가 규칙 점수만 저장하는 일을 막는다.
+      const canonical = await saveMutation.mutateAsync({
+        ...session.pendingSave,
+        expectedAnalysisKey: session.result.evaluation?.analysisKey,
+      });
+      if (epoch !== withdrawalEpoch.current) return;
       setSession((prev) =>
         prev && prev.measurementId === targetId
           ? {
               ...prev,
               result: fromRecord(canonical.preview ?? canonical.check),
               signedSnapshot: canonical.signedSnapshot,
-              snapshotInput: canonical.signedSnapshot ? session.pendingSave ?? undefined : undefined,
+              snapshotInput: session.pendingSave ?? undefined,
               snapshotProfile,
               saved: !canonical.keptExisting && canonical.check.score != null,
               keptExisting: canonical.keptExisting,
@@ -1483,7 +1526,10 @@ export function App() {
       );
       toast(canonical.check.score == null ? "평가 범위가 부족해요" : canonical.keptExisting ? "오늘의 기존 기록을 유지했어요" : "기록을 저장했어요");
     } catch (e) {
-      toast(describeSaveFailure(e instanceof Error ? e.message : ""));
+      const code = (e as { code?: string } | null)?.code;
+      toast(code === "SNAPSHOT_CHANGED"
+        ? "AI 분석을 확인할 수 없어 저장하지 못했어요. 다시 저장해주세요."
+        : describeSaveFailure(e instanceof Error ? e.message : ""));
     } finally {
       retryingSaveRef.current = false;
     }
@@ -2073,10 +2119,19 @@ export function App() {
   const viewingRecord =
     viewingId != null ? (checks.find((c) => c.id === viewingId) ?? null) : null;
 
-  const display: DisplayResult | null = viewingRecord
-    ? fromRecord(viewingRecord)
+  const historyAnalysis = useQuery({
+    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision],
+    enabled: !!viewingRecord?.measurementId && !guestSession && !withdrawing,
+    queryFn: ({ signal }) => api.getContentAnalysis({
+      measurementId: viewingRecord!.measurementId!, revision: viewingRecord!.revision,
+    }, { signal }),
+    retry: false,
+    gcTime: 0,
+  });
+  const display: DisplayResult | null = viewingId != null
+    ? viewingRecord && fromRecord(viewingRecord)
     : (session?.result ?? null);
-  const displayImg = viewingRecord ? null : (session?.imgUrl ?? null);
+  const displayImg = viewingId != null ? null : (session?.imgUrl ?? null);
 
   const todayDisplay: DisplayResult | null =
     session && !viewingRecord && session.result.score != null
@@ -2123,6 +2178,7 @@ export function App() {
   // 카테고리 점수는 결과 화면 "점수 자세히 보기"에서만 노출한다.
   // 공유 카드·요약 문구에는 대표 점수 외 카테고리 점수를 중복 노출하지 않는다.
   const summaryLine = (r: DisplayResult): string =>
+    r.evaluation?.scoring?.scoringMode === "hybrid" ? "AI 맞춤 포함" :
     r.scoreKind === "basic" ? "기본 분석" : "느좋력 체크";
 
   // 공유 카드는 shareCard.ts(9:16/1:1 spec)가 만든다. 얼굴 사진은
@@ -2364,7 +2420,26 @@ export function App() {
     }
     updateDraft(patch as Partial<StylingProfile>);
   };
+  const clearAiResults = useCallback(() => {
+    withdrawalEpoch.current++;
+    cancelAdvice();
+    refreshedSnapshot.current = null;
+    setVlmFailure(null);
+    setContent(null);
+    setStylingBefore(null);
+    setShareOpen(false);
+    void queryClient.cancelQueries({ queryKey: ["checks"] });
+    queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
+    setExtraChecks([]);
+    setSession(prev => prev && ({
+      ...prev, result: withoutAi(prev.result), snapshotProfile: undefined,
+    }));
+    queryClient.setQueryData<typeof data.data>(["checks"], prev => prev && ({
+      ...prev, checks: prev.checks.map(withoutAi),
+    }));
+  }, [cancelAdvice, queryClient]);
   const handleAiToggle = (next: boolean) => {
+    if (withdrawing) return;
     if (guestSession && next) {
       toast("AI 맞춤 분석은 로그인 후 이용할 수 있어요. 기본 분석은 지금 바로 가능해요");
       return;
@@ -2373,22 +2448,55 @@ export function App() {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
       return;
     }
-    toggleVisionConsent(next);
+    toggleAi(next);
     if (!next) {
       cancelAdvice();
+      setContent(prev => prev?.analysis ? prev : null);
       setVlmFailure(null);
-      setContent(null);
-      if (!guestSession) {
-        const pending = api.cancelVisionAnalysis({ withdrawAll: true })
-          .then(() => void invalidate())
-          .catch(() => toast("서버의 분석 기록 삭제를 다시 시도해주세요."));
-        withdrawal.current = pending;
-        void pending.then(() => {
-          if (withdrawal.current === pending) withdrawal.current = null;
-        });
-      }
     }
   };
+  const withdrawAiConsent = async () => {
+    if (guestSession || withdrawal.current || withdrawing) return;
+    withdrawal.current = true;
+    setWithdrawing(true);
+    handleAiToggle(false);
+    setVisionConsent(false);
+    clearAiResults();
+    try {
+      window.localStorage.setItem("oemo-vision-consent", "withdrawing");
+    } catch {
+      /* 저장 실패 시 세션 내 설정으로만 유지 */
+    }
+    try {
+      const result = await api.cancelVisionAnalysis({ withdrawAll: true });
+      if (!result.ok || !result.applied) throw new Error("WITHDRAWAL_FAILED");
+      setConfirmWithdrawal(false);
+      toast("AI 분석을 삭제하고 기존 기록을 규칙 점수로 복원했어요.");
+    } catch {
+      toast("AI 동의 철회를 완료하지 못했어요. 다시 시도해주세요.");
+    } finally {
+      try {
+        window.localStorage.setItem("oemo-vision-consent", "0");
+      } catch {
+        /* 저장 실패 시 세션 내 설정으로만 유지 */
+      }
+      await queryClient.cancelQueries({ queryKey: ["checks"] });
+      withdrawal.current = false;
+      setWithdrawing(false);
+      void invalidate();
+    }
+  };
+  // 다른 탭에서 확정하거나 철회한 결과는 같은 측정의 최신 서버 revision으로 교체한다.
+  useLayoutEffect(() => {
+    if (!session?.saved || withdrawing) return;
+    const latest = checks.find(row => row.measurementId === session.measurementId);
+    if (!latest || latest.revision <= (session.result.revision ?? 0)) return;
+    cancelAdvice();
+    setContent(null);
+    setSession(prev => prev?.measurementId === latest.measurementId && latest.revision > (prev.result.revision ?? 0)
+      ? { ...prev, result: fromRecord(latest), snapshotProfile: undefined }
+      : prev);
+  }, [checks, session?.saved, session?.measurementId, session?.result.revision, withdrawing, cancelAdvice]);
   const resultActive = tab === "home" && resultOpen && !devRoute && viewingId == null &&
     !cameraOpen && !cameraOpening && !busy;
   const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256;
@@ -2396,25 +2504,22 @@ export function App() {
   // 프로필은 화면 진입 시에도 갱신된다. 자동 갱신만으로 실패한 요청을 반복하지 않는다.
   useLayoutEffect(() => {
     cancelAdvice();
-    setContent(prev => prev?.error ? prev : null);
+    setContent(prev => prev?.error || prev?.analysis ? prev : null);
   }, [advicePreferences, cancelAdvice]);
   useLayoutEffect(() => {
     refreshedSnapshot.current = null;
   }, [sessionMeasurementId, session?.signedSnapshot, imageHash]);
-  // 새 평가와 직접 선택한 스타일은 별도 분석 조건이다.
+  // 같은 측정의 확정 결과를 프로필 변경이나 화면 재진입으로 다시 분석하지 않는다.
   useLayoutEffect(() => {
     cancelAdvice();
-    setContent(null);
+    setContent(prev => {
+      if (prev?.measurementId !== sessionMeasurementId || !prev?.analysis) return null;
+      if (session?.result.evaluation?.analysisKey) return prev;
+      // 미저장 분석의 승계가 불가능하면 새 점수와 기존 분석을 섞지 않는다.
+      return { ...prev, analysis: null, diagnostics: undefined, error: "저장된 평가와 AI 분석을 연결할 수 없어요." };
+    });
     setVlmFailure(null);
   }, [sessionMeasurementId, session?.signedSnapshot, imageHash, desiredStyle, cancelAdvice]);
-  useLayoutEffect(() => {
-    if (!visionConsent) {
-      refreshedSnapshot.current = null;
-      setSession(prev => prev?.snapshotProfile !== undefined ? { ...prev, snapshotProfile: undefined } : prev);
-      setContent(null);
-      setVlmFailure(null);
-    }
-  }, [visionConsent]);
   useLayoutEffect(() => {
     const leave = () => {
       cancelAdvice();
@@ -2426,10 +2531,19 @@ export function App() {
     };
     const show = () => setPageSuspended(false);
     const syncConsent = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== "oemo-vision-consent") return;
+      if (event.key === "oemo-ai-enabled" || event.key === null) {
+        setAiEnabled(event.newValue === "1");
+        if (event.newValue !== "1") {
+          cancelAdvice();
+          setContent(prev => prev?.analysis ? prev : null);
+        }
+      }
+      if (event.key !== "oemo-vision-consent" && event.key !== null) return;
+      setVisionConsent(event.newValue === "1");
       if (event.newValue === "1") return;
-      leave();
-      setVisionConsent(false);
+      clearAiResults();
+      setWithdrawing(event.newValue === "withdrawing");
+      if (event.newValue !== "withdrawing") void invalidate();
     };
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", show);
@@ -2440,14 +2554,20 @@ export function App() {
       window.removeEventListener("storage", syncConsent);
       leave();
     };
-  }, [available, visionConsent, cancelAdvice]);
+  }, [available, aiOn, cancelAdvice, clearAiResults, invalidate]);
+  const categoryEvidence = viewingRecord ? historyAnalysis.data?.categories
+    : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null;
   const sharedAdvice: SharedAdvice = {
-    analysis: content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
-    busy: content?.busy ?? false, error: content?.error ?? null, consent: visionConsent,
+    historical: !!viewingRecord,
+    analysis: viewingRecord ? historyAnalysis.data?.analysis ?? null
+      : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
+    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy ?? false,
+    error: viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
+    consent: aiOn,
     available,
     onConsent: handleAiToggle,
     request: () => {
-      if (!session?.imageBase64 || !visionConsent || !available || adviceRequest.current ||
+      if (!session?.imageBase64 || !aiOn || !available || withdrawing || adviceRequest.current || retryingSaveRef.current ||
           content?.busy || content?.analysis) return;
       const { measurementId, imageBase64, signedSnapshot, snapshotInput } = session;
       const controller = new AbortController();
@@ -2462,21 +2582,31 @@ export function App() {
         let stage = "snapshot_refresh";
         try {
           let token = signedSnapshot;
-          if (signedSnapshot && snapshotInput && session.snapshotProfile !== advicePreferences) {
+          let expectedRevision = session.result.revision;
+          if (snapshotInput && session.snapshotProfile !== advicePreferences && (signedSnapshot || !session.saved)) {
             const refreshed = refreshedSnapshot.current;
-            if (refreshed?.original === signedSnapshot && refreshed.profile === advicePreferences) {
+            if (refreshed && refreshed.original === signedSnapshot && refreshed.profile === advicePreferences) {
               token = refreshed.token;
+              expectedRevision = refreshed.revision;
             } else {
               // 철회로 폐기한 서명과 이전 프로필의 서명은 저장 없이 다시 발급받는다.
-              await withdrawal.current;
               if (signal.aborted) return;
               const preview = await api.evaluateCheck({
                 ...snapshotInput, preview: true, expectedBaselineRevision: undefined,
               }, { signal });
               if (signal.aborted) return;
+              const refreshedCheck = preview.preview ?? preview.check;
+              if (refreshedCheck.measurementId !== measurementId ||
+                  refreshedCheck.score !== session.result.score ||
+                  (refreshedCheck.evaluation?.visionImageSha256 ?? refreshedCheck.evaluation?.imageSha256) !== imageHash) {
+                throw Object.assign(new Error("평가 기록이 변경됐어요."), { code: "SNAPSHOT_CHANGED" });
+              }
+              expectedRevision = refreshedCheck.revision;
               token = preview.signedSnapshot;
-              if (!token) throw Object.assign(new Error("서명된 평가가 없어요."), { code: "SNAPSHOT_MISMATCH" });
-              refreshedSnapshot.current = { original: signedSnapshot, profile: advicePreferences, token };
+              if (signedSnapshot && !token) throw Object.assign(new Error("서명된 평가가 없어요."), { code: "SNAPSHOT_MISMATCH" });
+              if (signedSnapshot && token) {
+                refreshedSnapshot.current = { original: signedSnapshot, profile: advicePreferences, token, revision: expectedRevision };
+              }
             }
           }
           stage = "analyzeContent";
@@ -2484,8 +2614,32 @@ export function App() {
             consent: true, image: { dataBase64: imageBase64, mimeType: "image/jpeg" },
             measurementId, desiredStyleId: desiredStyle, signedSnapshot: token,
           }, { signal });
-          if (signal.aborted) return;
+          if (signal.aborted || adviceRequest.current !== controller ||
+              sessionRef.current?.measurementId !== measurementId ||
+              sessionRef.current.result.revision !== session.result.revision) return;
           adviceRequest.current = null;
+          const evaluation = response.evaluation;
+          if (evaluation && response.analysis) {
+            if (evaluation.measurementId !== measurementId ||
+                (evaluation.visionImageSha256 ?? evaluation.imageSha256) !== imageHash ||
+                evaluation.scoring?.ruleScore !== (session.result.evaluation?.scoring?.ruleScore ?? session.result.score) ||
+                (response.revision !== null && (expectedRevision == null ||
+                  response.revision < expectedRevision || response.revision > expectedRevision + 1))) {
+              throw Object.assign(new Error("평가 기록이 변경됐어요."), { code: "SNAPSHOT_CHANGED" });
+            }
+            setSession(prev => prev?.measurementId === measurementId && prev.result.revision === session.result.revision
+              ? { ...prev, result: { ...prev.result, evaluation, score: evaluation.score,
+                  revision: response.revision ?? expectedRevision } }
+              : prev);
+            if (response.revision !== null) {
+              queryClient.setQueryData<typeof data.data>(["checks"], prev => prev && ({
+                ...prev,
+                checks: prev.checks.map(row => row.measurementId === measurementId && row.revision === expectedRevision
+                  ? { ...row, score: evaluation.score!, evaluation, revision: response.revision! } : row),
+              }));
+              void invalidate();
+            }
+          }
           const code = response.failure?.code ?? (response.analysis ? null : "INVALID_RESPONSE");
           if (code) {
             setVlmFailure({
@@ -2530,17 +2684,16 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (visionConsent && available && !content && !adviceRequest.current) sharedAdvice.request();
+    if (aiOn && available && !content && !adviceRequest.current) sharedAdvice.request();
   });
   // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
   // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
-  const aiOn = visionConfigured && visionConsent;
   const aiNote = !visionConfigured
     ? "지금은 AI 맞춤 분석을 준비 중이에요"
     : guestSession && !aiOn
       ? "AI 맞춤은 로그인 후 이용할 수 있어요. 기본 분석은 바로 가능해요"
       : aiOn
-        ? "켜짐 · 숨은 느좋력과 TOP 3를 함께 분석해요"
+        ? "켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
   const aiToggle = (
     <button
@@ -2548,9 +2701,9 @@ export function App() {
       role="switch"
       aria-checked={aiOn}
       aria-label="AI 맞춤 스타일링"
-      disabled={!visionConfigured && !visionConsent}
+      disabled={!visionConfigured || withdrawing}
       className="hr-ai-toggle"
-      onClick={() => handleAiToggle(!visionConsent)}
+      onClick={() => handleAiToggle(!aiOn)}
     >
       <span className="hr-ai-lbl">AI 맞춤</span>
       <span className="hr-ai-switch" aria-hidden="true" />
@@ -2595,8 +2748,9 @@ export function App() {
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        AI 맞춤 토글을 켜면 사진 한 장을 외부 AI에 보내 숨은 느좋력과 TOP 3를 분석해요.
-        끄면 동의를 철회하고 서버의 심화 분석 기록을 삭제해요. 서버 채점은 별도로 선택할 수 있어요.
+        AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력, TOP 3를 분석하는 데 동의한 것으로 봐요.
+        끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요. 동의 철회는 MY의 내 데이터에서 할 수 있어요.
+        서버 채점은 별도로 선택할 수 있어요.
       </p>
     </details>
   );
@@ -2627,10 +2781,10 @@ export function App() {
   );
 
   // L1 변화: 직전 기록 대비 (같은 산정 방식일 때만 숫자로 비교)
-  const prevRecord = display
+  const prevRecord = display?.dateKey
     ? (checks.find(
         (c) =>
-          c.dateKey !== display.dateKey &&
+          c.dateKey < display.dateKey! &&
           sameEngine(c, display) &&
           !c.corrupt,
       ) ?? null)
@@ -2646,11 +2800,11 @@ export function App() {
    * 가짜 데이터 없음 — 기록이 없으면 평소 값은 null로 비워둔다. */
   const comparableRecords = display
     ? checks.filter(
-        (c) => sameEngine(c, display) && !c.corrupt,
+        (c) => sameEngine(c, display) && !c.corrupt && (!display.dateKey || c.dateKey <= display.dateKey),
       )
     : [];
-  const priorRecords = display
-    ? comparableRecords.filter((c) => c.dateKey !== display.dateKey)
+  const priorRecords = display?.dateKey
+    ? comparableRecords.filter((c) => c.dateKey < display.dateKey!)
     : [];
   const usualScore =
     priorRecords.length > 0
@@ -2840,7 +2994,7 @@ export function App() {
               <button
                 type="button"
                 className="link-btn"
-                disabled={saveMutation.isPending}
+                disabled={saveMutation.isPending || content?.busy}
                 onClick={() => void retrySave()}
               >
                 {saveMutation.isPending ? "저장 중…" : "오늘 기록으로 저장"}
@@ -2859,7 +3013,7 @@ export function App() {
                 <button
                   type="button"
                   className="link-btn"
-                  disabled={saveMutation.isPending}
+                  disabled={saveMutation.isPending || content?.busy}
                   onClick={() => void retrySave()}
                 >
                   {saveMutation.isPending ? "저장 중…" : "다시 저장"}
@@ -2893,6 +3047,8 @@ export function App() {
                 </span>
               )}
             </figure>
+            {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
+            {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
             {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{impressionSummary}</strong></p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
@@ -2924,7 +3080,20 @@ export function App() {
                     {resultCondition ?? ""}
                   </p>
                 ) : null}
-            {display.scoreKind !== "basic" && (
+            {display.evaluation?.scoring?.scoringMode === "hybrid" && (
+              <p className="evidence">
+                규칙 기반 {display.evaluation.scoring.ruleScore}점 × {display.evaluation.scoring.appliedWeights.rule * 100}%
+                {" + "}AI 평가 {display.evaluation.scoring.vlmScore}점 × {display.evaluation.scoring.appliedWeights.vlm * 100}%
+                {" = "}최종 {display.score}점
+              </p>
+            )}
+            {categoryEvidence && Object.entries(categoryEvidence).map(([key, item]) => (
+              <p key={key} className="evidence">
+                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"} · {item.evidence}
+              </p>
+            ))}
+            {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
+            {display.scoreKind !== "basic" && display.evaluation?.scoring?.scoringMode !== "hybrid" && (
               <p className="verdict-sub hr-verdict-sub">
                 {display.evaluation?.engine === "vnext"
                   ? "VNext · 얼굴, 피부, 헤어, 스타일링, 분위기를 함께 평가했어요."
@@ -3029,20 +3198,20 @@ export function App() {
             겹치면(둘 다 measurementId) React reconciliation이 ViralPanel
             fiber를 매 렌더 새로 만들고 옛 DOM을 지우지 않아 박스 2·3이
             Orphan DOM으로 누적된다 (2026-12-27 실측 재현). */}
-          {(display.evaluation || display.score != null) && (
-            <ViralPanel key={`viral-${display.measurementId}`} advice={sharedAdvice} measurementId={display.measurementId}
+          {(viewingRecord || display.evaluation || display.score != null) && (
+            <ViralPanel key={`viral-${display.measurementId}-${display.revision}`} advice={sharedAdvice} measurementId={display.measurementId}
               imgUrl={displayImg} guest={guestSession}
               forecastHeadline={forecastFor(display)?.headline ?? null} />
           )}
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
-          {(display.evaluation || (!viewingRecord && session?.advice)) && (
+          {(viewingRecord || display.evaluation || session?.advice) && (
             <AdvisorPanel
               localAdvice={viewingRecord ? null : session?.advice ?? null}
               shared={sharedAdvice}
               rules={display.evaluation?.rules ?? null}
               stylingOnly={!viewingRecord && !!session?.stylingOnly}
-              onFeedback={submitFeedback}
+              onFeedback={viewingRecord ? undefined : submitFeedback}
               recaptureBusy={busy || cameraOpening}
               onRecapture={viewingRecord ? undefined : () => requireGender(() => recaptureAfterFix())}
             />
@@ -3303,7 +3472,7 @@ export function App() {
           </button>
           {/* 7. 친구 대결 (결과 화면 맨 아래) */}
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
-            <ChallengeCard key={`challenge-${display.measurementId}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
+            <ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
         </>
       )}
@@ -3775,7 +3944,7 @@ export function App() {
               className="hr-last"
               onClick={() => {
                 if (session && todayDisplay?.score != null &&
-                    (!session.saved || (visionConsent && session.imageBase64 && !content))) {
+                    (!session.saved || (aiOn && session.imageBase64 && !content))) {
                   setResultOpen(true);
                 } else {
                   setTab("history");
@@ -3859,6 +4028,7 @@ export function App() {
     ? recentChart.filter((c) => sameEngine(c, recentChart[recentChart.length - 1]!))
     : [];
   const chartKindLabel =
+    recentChart.at(-1)?.evaluation?.scoring?.scoringMode === "hybrid" ? "AI 맞춤 포함" :
     chartKind === "basic"
       ? "기본 분석"
       : chartKind === "learned"
@@ -3907,7 +4077,7 @@ export function App() {
       </header>
 
       <LongTermSection toast={toast} guest={guestSession} />
-      {!guestSession && <WrappedCard />}
+      {!guestSession && !withdrawing && <WrappedCard key={data.data?.baselineRevision} />}
 
       {viewingRecord && resultSection}
 
@@ -4122,7 +4292,8 @@ export function App() {
                         <span className="mock-row-d2">
                           {weekdayLabel(c.dateKey)}
                           {c.dateKey === todayKey ? " · 오늘" : ""}
-                          {c.scoreKind === "basic"
+                          {c.evaluation?.scoring?.scoringMode === "hybrid" ? " · AI 맞춤 포함" :
+                            c.scoreKind === "basic"
                             ? " · 기본 분석"
                             : c.scoreKind === "learned"
                               ? " · 학습형 모델"
@@ -4358,6 +4529,29 @@ export function App() {
         <h2 id="dataTitle" className="mock-sec-title">
           내 데이터
         </h2>
+        {!guestSession && (
+          <>
+            <button type="button" className="mock-set-row mock-link-row"
+              aria-expanded={confirmWithdrawal} disabled={withdrawing}
+              onClick={() => setConfirmWithdrawal(value => !value)}>
+              <span className="mock-set-txt">
+                <span className="mock-set-t1">AI 맞춤 동의 철회</span>
+                <span className="mock-set-t2">AI 분석을 삭제하고 기존 기록은 규칙 점수로 복원해요</span>
+              </span>
+            </button>
+            {confirmWithdrawal && (
+              <div className="mock-confirm" role="alert">
+                <p>AI 맞춤 동의를 철회할까요? 저장된 AI 분석과 혼합 점수로 만든 대결 링크가 삭제돼요. 측정 기록은 남아요.</p>
+                <div className="mock-confirm-btns">
+                  <button type="button" className="mock-confirm-cancel" disabled={withdrawing}
+                    onClick={() => setConfirmWithdrawal(false)}>취소</button>
+                  <button type="button" className="mock-confirm-del" disabled={withdrawing}
+                    onClick={() => void withdrawAiConsent()}>{withdrawing ? "철회 중…" : "동의 철회하기"}</button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
         <button
           type="button"
           className="mock-set-row mock-link-row"
@@ -4563,8 +4757,8 @@ export function App() {
               심화 분석을 요청하면 추천 결과도 저장해요.
             </li>
             <li>
-              <b>AI 맞춤 분석</b> — 동의 후 직접 요청할 때만 사진 한 장을 외부 AI에 전송해요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요. 토글을 끄면
-              즉시 철회돼요.
+              <b>AI 맞춤 분석</b> — AI 맞춤을 켜면 사진 한 장을 외부 AI에 보내 분석해요. 원본은 우리 서버에 저장하지 않으며, 분석 제공자의 처리 정책은 이 방침에 따로 고지해요.
+              토글을 끄면 새 분석만 중단돼요. MY의 내 데이터에서 동의를 철회하면 AI 분석을 삭제하고 혼합 점수를 측정 당시의 규칙 점수로 복원해요.
             </li>
             <li>
               <b>개인화 취향</b> — 성별·분위기·관심 영역과 추천 피드백은
@@ -4581,8 +4775,9 @@ export function App() {
           <summary>점수 산정 방식과 한계</summary>
           <p>
             느좋력은 지금 촬영된 얼굴과 스타일링이 주는 인상을 평가해요.
-            얼굴 조화·피부 표현은 기기 안에서, 헤어·색감·분위기는 AI 맞춤
-            동의 시에만 평가해요. 개인 컨디션(평소 대비)은 느좋력과 따로
+            AI 맞춤을 켜면 얼굴 조화, 피부 표현, 스타일링, 전체 분위기를 함께 평가해요.
+            네 항목을 모두 평가할 수 있을 때만 기본 점수와 AI 평가를 합산해요.
+            개인 컨디션(평소 대비)은 느좋력과 따로
             표시돼요. 검증용 사진 모음이 아직 없어 결과는 실험 단계이며,
             측정 품질 수치는 정확도 확률이 아니에요.
           </p>
@@ -4764,7 +4959,7 @@ export function App() {
               {(() => {
                 const md = modelDiagnostics;
                 const vlm = content?.measurementId === session?.measurementId ? content?.diagnostics : undefined;
-                const ruleScore = session?.result.localScore ?? null;
+                const ruleScore = session?.result.evaluation?.scoring?.ruleScore ?? session?.result.score ?? null;
                 const vlmScore = vlm?.experimental?.score ?? null;
                 const difference = ruleScore == null || vlmScore == null
                   ? null : Math.round((vlmScore - ruleScore) * 10) / 10;
@@ -4787,7 +4982,7 @@ export function App() {
                   imageInput: imageInputInfo,
                   visionConfigured,
                   vlmFailure,
-                  vlm: vlm ? { ...vlm, ruleScore, difference } : null,
+                  vlm: vlm ? { ...vlm, ruleScore, difference, categoryWeights: VLM_CATEGORY_WEIGHTS } : null,
                 };
                 const yn = (v: boolean | null | undefined) =>
                   v == null ? "unknown" : v ? "예" : "아니오";
@@ -4800,7 +4995,10 @@ export function App() {
                       ["API / 전체 요청", `${vlm?.usage?.apiMs ?? "-"} / ${vlm?.totalMs ?? "-"} ms`],
                       ["입력 / 출력 / 추론 토큰", `${vlm?.usage?.inputTokens ?? "-"} / ${vlm?.usage?.outputTokens ?? "-"} / ${vlm?.usage?.reasoningTokens ?? "-"}`],
                       ["예상 비용 (USD)", vlm?.usage?.estimatedCostUsd?.toFixed(8) ?? "미확인"],
-                      ["규칙 기반 / VLM 실험 점수", `${ruleScore ?? "-"} / ${vlmScore ?? "-"}`],
+                      ["규칙 기반 / VLM 점수", `${ruleScore ?? "-"} / ${vlmScore ?? "-"}`],
+                      ["VLM 카테고리 가중치", JSON.stringify(VLM_CATEGORY_WEIGHTS)],
+                      ["점수 확정 상태", JSON.stringify(vlm?.evaluation?.scoring ?? session?.result.evaluation?.scoring ?? null)],
+                      ["추천 후보 및 제외 사유", JSON.stringify(vlm?.ranking ?? null)],
                       ["차이 (VLM − 규칙)", difference == null ? "-" : String(difference)],
                       ["오류", vlmFailure ? JSON.stringify(vlmFailure) : "-"],
                       ["관찰 및 평가 근거", vlm?.experimental ? JSON.stringify(vlm.experimental) : "-"],
