@@ -2357,14 +2357,24 @@ export function App() {
     }));
   }, [cancelAdvice, queryClient]);
   const recovered = withdrawing ? null : trial.data?.recovered;
+  const clearTrialResult = useCallback(() => {
+    if (!trial.data?.measurementId || sessionRef.current?.measurementId !== trial.data.measurementId) return;
+    setContent(null);
+    setShareOpen(false);
+    setSession(prev => prev && { ...prev, result: withoutAi(prev.result) });
+  }, [trial.data?.measurementId]);
   useEffect(() => {
-    if (!guestSession || !trial.data || trial.data.state === "available") return;
+    if (!guestSession) {
+      if (trial.data?.state === "cancelled") clearTrialResult();
+      return;
+    }
+    if (!trial.data || trial.data.state === "available") return;
     setAiEnabled(false);
     if (trial.data.state === "cancelled") {
       setVisionConsent(false);
       clearAiResults();
     }
-  }, [clearAiResults, guestSession, trial.data?.state]);
+  }, [clearAiResults, clearTrialResult, guestSession, trial.data?.state]);
   const restoreTrial = () => {
     if (!recovered || !trial.data?.measurementId || (trial.data.expiresAt ?? 0) <= Date.now()) return;
     cancelAdvice();
@@ -2382,13 +2392,10 @@ export function App() {
     if (!trial.data?.expiresAt) return;
     const timer = window.setTimeout(() => {
       queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev => prev && ({ ...prev, recovered: null, expiresAt: null }));
-      if (sessionRef.current?.measurementId === trial.data?.measurementId) {
-        setContent(null);
-        setSession(prev => prev && { ...prev, result: withoutAi(prev.result) });
-      }
+      clearTrialResult();
     }, Math.max(0, trial.data.expiresAt - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [clearAiResults, queryClient, trial.data?.expiresAt, trial.data?.measurementId]);
+  }, [clearTrialResult, queryClient, trial.data?.expiresAt]);
   const handleAiToggle = (next: boolean) => {
     if (withdrawing) return;
     if (guestSession && next) {
@@ -2418,14 +2425,18 @@ export function App() {
       setVlmFailure(null);
     }
   };
-  const withdrawAiConsent = async () => {
+  const withdrawAiConsent = async (trialOnly = guestSession) => {
     if (withdrawal.current || withdrawing) return;
     withdrawal.current = true;
     setWithdrawing(true);
-    handleAiToggle(false);
-    setVisionConsent(false);
-    clearAiResults();
-    if (guestSession) {
+    if (trialOnly && !guestSession) {
+      clearTrialResult();
+    } else {
+      handleAiToggle(false);
+      setVisionConsent(false);
+      clearAiResults();
+    }
+    if (trialOnly) {
       try {
         if (!trial.data) throw new Error("WITHDRAWAL_FAILED");
         await queryClient.cancelQueries({ queryKey: ["guestStatus"] });
@@ -2513,6 +2524,11 @@ export function App() {
     };
     const show = () => setPageSuspended(false);
     const syncConsent = (event: StorageEvent) => {
+      if (trialBinding && (event.key === "oemo-guest-withdraw" || event.key === null)) {
+        clearTrialResult();
+        queryClient.removeQueries({ queryKey: ["guestStatus"] });
+        void trial.refetch();
+      }
       if (guestSession) {
         if (event.key === "oemo-guest-withdraw" || event.key === null) {
           setVisionConsent(false);
@@ -2546,7 +2562,7 @@ export function App() {
       window.removeEventListener("storage", syncConsent);
       leave();
     };
-  }, [available, aiOn, cancelAdvice, clearAiResults, guestSession, invalidate, queryClient, trial.refetch]);
+  }, [available, aiOn, cancelAdvice, clearAiResults, clearTrialResult, guestSession, invalidate, queryClient, trialBinding, trial.refetch]);
   const restored = recovered && recovered.check.evaluation?.analysisKey === display?.evaluation?.analysisKey &&
     recovered.check.measurementId === display?.measurementId ? recovered : null;
   const categoryEvidence = restored?.categories ?? (viewingRecord ? historyAnalysis.data?.categories
@@ -2557,7 +2573,7 @@ export function App() {
     historical: !!viewingRecord,
     analysis: restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
       : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null),
-    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || trial.data?.state === "running",
+    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
     error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
     available,
@@ -2614,6 +2630,7 @@ export function App() {
           if (guestSession && (!trial.data || !snapshotInput?.imageSha256)) {
             throw Object.assign(new Error("체험 상태를 확인해주세요."), { code: "SNAPSHOT_CHANGED" });
           }
+          const trialDeadline = Date.now() + 15 * 60_000;
           const response = guestSession && trial.data && snapshotInput?.imageSha256
             ? await guestApi.guestAnalyze({
                 consent: true, image, binding: trial.data.binding, epoch: trial.data.epoch,
@@ -2632,6 +2649,12 @@ export function App() {
                 (response.revision !== null && (expectedRevision == null ||
                   response.revision < expectedRevision || response.revision > expectedRevision + 1))) {
               throw Object.assign(new Error("평가 기록이 변경됐어요."), { code: "SNAPSHOT_CHANGED" });
+            }
+            // 상태 재조회 실패 시에도 임시 분석을 계속 보여주지 않는다.
+            if (guestSession) {
+              queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev => prev && ({
+                ...prev, state: "completed", measurementId, expiresAt: prev.expiresAt ?? trialDeadline,
+              }));
             }
             setSession(prev => prev?.measurementId === measurementId && prev.result.revision === session.result.revision
               ? { ...prev, result: { ...prev.result, evaluation, score: evaluation.score,
@@ -2696,8 +2719,8 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (aiOn && available && !content && !adviceRequest.current && !trial.isError &&
-        (!guestSession || (trial.data?.state === "available" && session?.snapshotInput?.imageSha256))) {
+    if (aiOn && available && !content && !adviceRequest.current &&
+        (!guestSession || (!trial.isError && trial.data?.state === "available" && session?.snapshotInput?.imageSha256))) {
       sharedAdvice.request();
     }
   });
@@ -4528,6 +4551,10 @@ export function App() {
         <h2 id="dataTitle" className="mock-sec-title">
           내 데이터
         </h2>
+        {!guestSession && recovered && <button type="button" className="mock-set-row mock-link-row"
+          disabled={withdrawing} onClick={() => void withdrawAiConsent(true)}>
+          무료 체험 동의 철회 및 임시 결과 삭제
+        </button>}
         <button type="button" className="mock-set-row mock-link-row"
               aria-expanded={confirmWithdrawal} disabled={withdrawing}
               onClick={() => setConfirmWithdrawal(value => !value)}>

@@ -205,6 +205,7 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },
+  { file: "App.tsx", source: app, needle: "무료 체험 동의 철회 및 임시 결과 삭제", count: 1, why: "Owner 요청으로 회원 기록과 분리된 체험 동의 철회" },
   { file: "App.tsx", source: app, needle: "더 자세히 알고 싶다면?", count: 1, why: "게스트 회원가입 안내 단일 표시" },
   { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
   { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },

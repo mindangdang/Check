@@ -92,8 +92,8 @@ export function createActionClient<TActions>(): ActionClient<TActions> {
         return async (args: unknown, options?: { signal?: AbortSignal }) => {
           const call = async () => {
             if (!sameSession()) throw new SpaceActionError("로그인 상태가 바뀌었어요.", 401, "UNAUTHORIZED");
-            // 로그인 직후의 임시 결과 조회도 게스트 쿠키로만 인가한다.
-            const token = prop === "guestStatus" ? null : sessionToken;
+            // 로그인 직후의 임시 결과 조회와 철회도 게스트 쿠키로만 인가한다.
+            const token = prop === "guestStatus" || prop === "guestWithdraw" ? null : sessionToken;
             const stagingToken = localStorage.getItem(STAGING_TOKEN_KEY);
             return fetch(`${apiBaseUrl()}/api/actions/${prop}`, {
               method: "POST",
