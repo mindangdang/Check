@@ -1,3 +1,4 @@
+import { CHECK_TONE } from "./tone";
 // 장기기록 비교 계약: 과거 사진 vs 현재 사진, 질문별 VLM 1회.
 //
 // 원칙:
@@ -48,7 +49,7 @@ export function longTermQuestion(id: string) {
   return LONGTERM_QUESTIONS.find((q) => q.id === id) ?? null;
 }
 
-export const LONGTERM_PROMPT_VERSION = "longterm-vlm-v1";
+export const LONGTERM_PROMPT_VERSION = "longterm-vlm-v2";
 export const LONGTERM_RESULT_SCHEMA_VERSION = "longterm-result-v1";
 
 export type DatePrecision = "exact" | "month" | "unknown";
@@ -247,9 +248,10 @@ export function buildLongTermPrompt(args: {
     "",
     `첫 번째 이미지는 과거 사진(${photoDateLabel(args.pastDate)}), 두 번째 이미지는 현재 사진(${photoDateLabel(args.currentDate)})이다. 두 사진의 같은 사람을 비교하라.`,
     q.focus,
+    CHECK_TONE,
     "",
     "규칙:",
-    "- 핵심 답변(coreAnswer)을 먼저 2~4문장으로 답하라. 단정하지 말고 관찰 근거를 함께 말하라.",
+    "- 핵심 답변(coreAnswer)을 먼저 2~3문장으로 답하라. 단정하지 말고 관찰 근거를 함께 말하라.",
     "- 비교 가능성(status)을 comparable/partially_comparable/no_significant_change/not_comparable 중 하나로 판정하라. 뚜렷한 변화가 없으면 no_significant_change로 두고 억지로 변화 요인을 만들지 마라.",
     "- 변화 요인(changesTop3)은 0~3개, 영향이 큰 순서로. 각 요인은 attribution으로 실제 변화 가능성(likely_real)/촬영 조건 영향(likely_capture)/판단 어려움(uncertain)을 구분하라.",
     "- 촬영 조건 차이(captureDifferences)는 0~6개로, 조명·각도·거리·렌즈·화질·표정·헤어·메이크업 차이를 실제 변화와 분리해 적어라.",

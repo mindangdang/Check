@@ -68,7 +68,7 @@ function ResultScreen({ saved, guest = false, shared, measurementId = "m-1" }: {
   return (
     <section className="hr-result">
       <ViralPanel key={`viral-${measurementId}`} advice={shared}
-        measurementId={measurementId} imgUrl="data:image/png;base64,x" guest={guest} />
+        measurementId={measurementId} />
       <AdvisorPanel localAdvice={null} shared={shared}
         rules={shared.analysis?.topFixes ?? null} stylingOnly={false} />
       {saved && !guest && (
@@ -107,8 +107,8 @@ function expectSingleCards(saved: boolean) {
   expect(count('[aria-label="바이럴 콘텐츠"]')).toBe(1);
   expect(count('[aria-label="바로 바꿔볼 부분 TOP 3"]')).toBe(1);
   expect(count(".hr-challenge")).toBe(saved ? 1 : 0);
-  // 박스 2·3·4 각 정확히 1개, 순서 유지
-  expect(titles()).toEqual(["남이 보는 내 얼굴", "숨은 느좋력 찾기", "지금 고칠 것 TOP 3"]);
+  // 박스 3·4 각 정확히 1개, 순서 유지
+  expect(titles()).toEqual(["숨은 느좋력 찾기", "지금 고칠 것 TOP 3"]);
   // 가시성: 연결돼 있고 hidden 아님 (픽셀 간격은 NOT_VERIFIED, 상단 주석 참조)
   for (const el of Array.from(container.querySelectorAll(".hr-num-card"))) {
     expect(el.isConnected).toBe(true);
@@ -161,11 +161,11 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expectSingleCards(false);
   });
 
-  test("게스트: 박스 3·대결 없음, 박스 2·4는 각 1개", async () => {
+  test("게스트: 대결 없음, 박스 3·4는 각 1개", async () => {
     await render(<ResultScreen saved guest shared={advice()} />);
     expect(count('[aria-label="바이럴 콘텐츠"]')).toBe(1);
     expect(count(".hr-challenge")).toBe(0);
-    expect(titles()).toEqual(["남이 보는 내 얼굴", "지금 고칠 것 TOP 3"]);
+    expect(titles()).toEqual(["숨은 느좋력 찾기", "지금 고칠 것 TOP 3"]);
   });
 
   test("에러 상태에서도 카드 개수 계약 유지", async () => {

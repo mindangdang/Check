@@ -204,7 +204,9 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
-  { file: "Viral.tsx", source: viral, needle: "내가 보는 나랑 얼마나 다른지", count: 1, why: "박스 2 남이 보는 내 얼굴 — 중복 선언 금지" },
+  { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },
+  { file: "App.tsx", source: app, needle: "무료 체험 동의 철회 및 임시 결과 삭제", count: 1, why: "Owner 요청으로 회원 기록과 분리된 체험 동의 철회" },
+  { file: "App.tsx", source: app, needle: "더 자세히 알고 싶다면?", count: 1, why: "게스트 회원가입 안내 단일 표시" },
   { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
   { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
   { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
@@ -221,6 +223,7 @@ const FORBIDDEN: { needle: string; why: string }[] = [
   { needle: "반박 시 직접 측정 바람", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "오늘의 키워드", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "밀어서 보기", why: "Owner 삭제 지시 2026-12-26" },
+  { needle: "남이 보는 내 얼굴", why: "Owner 무료 AI 체험 개편에서 박스 2 삭제" },
   { needle: "남이 볼땐 어떨까", why: "Owner 삭제 지시 2026-12-26" },
   { needle: "styleRecommendations.map", why: "Owner 요청으로 박스 3에서 추구미 추천 제거" },
   { needle: "해금하기", why: "숨은 느좋력으로 용어 확정" },
@@ -281,7 +284,7 @@ describe("하네스: 필수 요소 manifest (누락·무단 삭제·중복 선�
   }
   test("위반 케이스를 실제로 잡는다 (사진 슬롯 삭제/박스 중복)", () => {
     expect(countOccurrences(app.replace("hr-verdict-photo", ""), "className=\"hr-verdict-photo\"")).toBe(0);
-    expect(countOccurrences(viral + viral, "내가 보는 나랑 얼마나 다른지")).toBe(2);
+    expect(countOccurrences(viral + viral, "봉인 해제하면 폼 미침")).toBe(2);
   });
 });
 
@@ -297,7 +300,7 @@ describe("하네스: 삭제 확정 요소 부활 방지", () => {
 });
 
 describe("하네스: 결과 화면 순서·간격 계약", () => {
-  test("점수/팩폭 사진 → 박스1 → ViralPanel(2·3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
+  test("점수/팩폭 사진 → 박스1 → ViralPanel(3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
     const order = [
       "className=\"hr-verdict-photo\"",
       "어디서 점수가 오르고 내렸는지",
@@ -308,11 +311,6 @@ describe("하네스: 결과 화면 순서·간격 계약", () => {
     const idx = order.map((t) => app.indexOf(t));
     expect(idx.every((v) => v >= 0)).toBe(true);
     expect([...idx].sort((a, b) => a - b)).toEqual(idx);
-  });
-
-  test("박스 2 → 박스 3 순서 (Viral.tsx)", () => {
-    expect(viral.indexOf('title="남이 보는 내 얼굴"'))
-      .toBeLessThan(viral.indexOf('title="숨은 느좋력 찾기"'));
   });
 
   test("박스 간격 16px 단일 규격", () => {

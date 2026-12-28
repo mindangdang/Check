@@ -9,6 +9,9 @@
 import type { Actions } from "../../server/src/actions";
 import { createActionClient } from "@hatch/space-sdk/client";
 
+import type { guestActions } from "../../standalone/guest";
+
+export const guestApi = createActionClient<typeof guestActions>();
 export const api = createActionClient<typeof Actions>();
 
 // Re-exported for convenience so client code can do

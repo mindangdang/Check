@@ -8,11 +8,8 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  evaluateGuestAccess,
   isGuestSession,
   normalizeShareCardInput,
-  parseGuestUsageState,
-  recordGuestAnalysis,
   resolveShareCardSpec,
   sanitizeAnalyticsEvent,
   scoreBandFor,
@@ -107,60 +104,7 @@ describe("analytics sanitize", () => {
   });
 });
 
-describe("guest 제한", () => {
-  const today = "2026-12-26";
-
-  test("로컬 분석은 하루 상한까지, 공유는 항상, 서버 기능은 가입 필요", () => {
-    let state = parseGuestUsageState(null, today);
-    expect(evaluateGuestAccess(state, "local_analysis", today).allowed).toBe(true);
-    expect(evaluateGuestAccess(state, "share_card", today).allowed).toBe(true);
-    for (const action of [
-      "vision_analysis",
-      "save_record",
-      "view_history",
-      "personalization",
-    ] as const) {
-      const access = evaluateGuestAccess(state, action, today);
-      expect(access.allowed).toBe(false);
-      expect(access.requiresSignup).toBe(true);
-      expect(access.reason).toBe("signup_required");
-    }
-    state = recordGuestAnalysis(state, today);
-    state = recordGuestAnalysis(state, today);
-    const third = evaluateGuestAccess(state, "local_analysis", today);
-    expect(third.allowed).toBe(true);
-    expect(third.remainingToday).toBe(1);
-    state = recordGuestAnalysis(state, today);
-    const blocked = evaluateGuestAccess(state, "local_analysis", today);
-    expect(blocked.allowed).toBe(false);
-    expect(blocked.reason).toBe("daily_limit");
-    // 공유 카드는 상한 후에도 허용 (이미 받은 결과 공유)
-    expect(evaluateGuestAccess(state, "share_card", today).allowed).toBe(true);
-    // 다음 날 리셋
-    expect(
-      evaluateGuestAccess(state, "local_analysis", "2026-12-27").allowed,
-    ).toBe(true);
-  });
-
-  test("저장된 상태 파싱은 오염 입력을 정규화한다", () => {
-    expect(parseGuestUsageState("{broken", today)).toEqual({
-      dateKey: today,
-      localAnalyses: 0,
-    });
-    expect(
-      parseGuestUsageState(
-        JSON.stringify({ dateKey: "2026-12-25", localAnalyses: 99 }),
-        today,
-      ),
-    ).toEqual({ dateKey: today, localAnalyses: 0 });
-    expect(
-      parseGuestUsageState({ dateKey: today, localAnalyses: -5 }, today),
-    ).toEqual({ dateKey: today, localAnalyses: 0 });
-    expect(
-      parseGuestUsageState({ dateKey: today, localAnalyses: 2 }, today),
-    ).toEqual({ dateKey: today, localAnalyses: 2 });
-  });
-
+describe("guest 판정", () => {
   test("게스트 판정: jwt+토큰 없음만 게스트", () => {
     expect(isGuestSession(null, false)).toBe(false); // 플랫폼 내장
     expect(isGuestSession({ authMode: "jwt" }, false)).toBe(true);

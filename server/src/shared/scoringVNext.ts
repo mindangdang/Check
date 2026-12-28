@@ -164,7 +164,7 @@ export function buildEvaluation(args: {
     const metric = {
       score: complete ? generalizedMean(entries, SKIN_FUSION_P) : null, reliability, featureRefs: refs,
       mapping: metricById(id)!.mapping,
-      observations: [label + " " + evidence], limitations: [complete ? limitation : "필요한 측정값이 부족해요."],
+      observations: [label + " " + evidence], limitations: [complete ? limitation : "이 사진에선 잘 안 보여요."],
     };
     // 기본 점수에는 기존 H/S 입력만 포함한다. 반사광 좌우 차이는 VNext 전용이다.
     if (!complete || id === "skin_finish" || reliability < VNEXT_MIN_RELIABILITY) return;
@@ -179,8 +179,8 @@ export function buildEvaluation(args: {
   };
   local("facial_balance", ["facialBalance"], "눈꼬리와 볼, 턱의 좌우 배치 오차", "고개 방향에 따라 달라져요.");
   local("contour_harmony", ["contour"], "턱선 안팎의 밝기 대비", "그림자와 배경에 영향을 받아요.");
-  local("skin_tone_presentation", ["skinUniformity", "rednessAreaRatio"], "양 볼의 색 편차 / 붉은 영역 비율", "조명과 메이크업의 영향이 있어요.");
-  local("skin_texture_presentation", ["skinTexture", "blemishAreaRatio"], "피부 미세 대비 / 국소 색상 차이 비율", "흐림과 사진 압축에 영향을 받아요.");
+  local("skin_tone_presentation", ["skinUniformity", "rednessAreaRatio"], "양 볼의 색 편차 / 붉은 영역 비율", "빛과 메이크업에 따라 달라져요.");
+  local("skin_texture_presentation", ["skinTexture", "blemishAreaRatio"], "피부 미세 대비 / 국소 색상 차이 비율", "사진이 흐리거나 압축되면 달라져요.");
   local("skin_finish", ["glossOptimal", "reflectionEvenness"], "반사광 편차 / 좌우 차이", "빛의 방향에 따라 달라져요.");
   const explanation: string[] = [];
   const limitations: string[] = [];
@@ -192,10 +192,10 @@ export function buildEvaluation(args: {
       { name: "피부 표현", score: skin, weight: t / (h + t) }];
     areas.sort((a, b) => (b.score - 70) * b.weight - (a.score - 70) * a.weight);
     const [best, other] = areas;
-    if (best!.score > 70) explanation.push(`${best!.name} ${Math.round(best!.score)}점이 가장 크게 기여했어요. 반영 비중은 ${Math.round(best!.weight * 100)}%예요.`);
+    if (best!.score > 70) explanation.push(`${best!.name} ${Math.round(best!.score)}점이 오늘의 주인공! 비중은 ${Math.round(best!.weight * 100)}%예요.`);
     if (other!.score < 70) explanation.push(`개선 여지 · ${other!.name} ${Math.round(other!.score)}점`);
   }
-  limitations.push("기기에서 측정한 얼굴 배치와 윤곽, 피부 표현을 반영해요. 조명과 자세의 영향이 있어요.");
+  limitations.push("얼굴 배치, 윤곽, 피부 표현을 봤어요. 빛과 자세에 따라 달라져요.");
   const adviceMetrics = basic.map(e => {
     const skin = e.categoryId === "skin";
     const group = skin ? ["skinUniformity", "rednessAreaRatio", "blemishAreaRatio", "skinTexture", "glossOptimal"]

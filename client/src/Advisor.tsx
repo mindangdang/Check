@@ -209,7 +209,6 @@ export function AdvisorPanel({
     now: PersonalizedRecommendation[];
     later: PersonalizedRecommendation[];
   };
-  // 게스트 체험에서는 기기에서 측정한 정보로 만든 추천만 사용한다.
   const top3 = [...now, ...later].slice(0, 3); // 근거 있는 추천만, 개수 채우기 금지
   const rest = [...now, ...later].slice(3);
   return (
@@ -234,11 +233,12 @@ export function AdvisorPanel({
       )}
 
       {shared.historical && !aiAnalysis && fixes && <AdviceRequest advice={shared} />}
-      {rules && shared.available && (fixes?.length ?? 0) < 3 && <AdviceRequest advice={shared} label="AI로 TOP 3 자세히 분석하기" />}
+      {shared.guest && <AdviceRequest advice={shared} label="AI로 TOP 3 자세히 분석하기" />}
+      {!shared.guest && rules && shared.available && (fixes?.length ?? 0) < 3 && <AdviceRequest advice={shared} label="AI로 TOP 3 자세히 분석하기" />}
       {fixes ? (
         <div className="advice-list hr-top3">
           {fixes.length > 0 && fixes.length < 3 && <p className="evidence">확인된 추천 {fixes.length}개</p>}
-          {fixes.length===0 && aiAnalysis && <p className="evidence">지금 사진으로는 구체적인 개선 행동을 확정하기 어려워요. 촬영 조건을 바꿔 다시 찍어보세요.</p>}
+          {fixes.length===0 && aiAnalysis && <p className="evidence">디테일이 잘 안 보여요. 빛이 얼굴에 고르게 닿을 때 다시 찍어봐요.</p>}
           {fixes.map((f, i) => (
             <article key={f.title} className="advice-rec hr-top3-item">
               <span className="hr-top3-rank">{i + 1}</span>

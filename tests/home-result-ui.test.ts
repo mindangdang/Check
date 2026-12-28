@@ -46,7 +46,7 @@ describe("홈 목업 구조", () => {
 });
 
 describe("결과 목업 구조", () => {
-  test("점수 → 팩폭 사진 → 상세보기 → 남이 보는 내 얼굴 → 숨은 느좋력 → 다시 찍어보기 순서", () => {
+  test("점수 → 팩폭 사진 → 상세보기 → 숨은 느좋력 → 다시 찍어보기 순서", () => {
     const result = app.slice(
       app.indexOf("const resultSection"),
       app.indexOf("const profileForm"),
@@ -128,7 +128,7 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).toContain(
       ".hr-viral-panel{display:flex;flex-direction:column;gap:16px;min-width:0}",
     );
-    // 박스 2·3 정의 각 1회, ViralPanel 마운트 1회.
+    // 박스 3 정의 각 1회, ViralPanel 마운트 1회.
     // 유리 효과(backdrop-filter+반투명 배경)는 Owner 지시로 복원 유지.
     expect(css).toContain("--hr-glass:rgba(255,255,255,.62)");
     expect(css).toContain(
@@ -138,7 +138,7 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(css).toContain(
       ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
     );
-    expect(viral.match(/num=\{2\}/g)?.length).toBe(1);
+    expect(viral).not.toContain("num={2}");
     expect(viral.match(/num=\{3\}/g)?.length).toBe(1);
     expect(app.match(/<ViralPanel/g)?.length).toBe(1);
   });

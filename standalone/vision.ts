@@ -951,6 +951,17 @@ async function completeWithinBudget<T>(
     );
     throw costErrorForDenyReason(denyReason);
   }
+  const requestBody = JSON.stringify({
+    model: config.model,
+    messages: [
+      ...(options.system ? [{ role: "system", content: options.system }] : []),
+      { role: "user", content },
+    ],
+    response_format: format.responseFormat,
+    max_completion_tokens: 2000, reasoning_effort: lunaEffort(config),
+    // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
+  });
+  await options.beforeDispatch?.();
   const startedAt = performance.now();
   let apiMs: number | null = null;
   let providerStatus: number | undefined;
@@ -962,16 +973,7 @@ async function completeWithinBudget<T>(
         "content-type": "application/json",
         authorization: `Bearer ${config.apiKey}`,
       },
-      body: JSON.stringify({
-        model: config.model,
-        messages: [
-          ...(options.system ? [{ role: "system", content: options.system }] : []),
-          { role: "user", content },
-        ],
-        response_format: format.responseFormat,
-        max_completion_tokens: 2000, reasoning_effort: lunaEffort(config),
-        // 구조화 응답만 필요하므로 출력 상한으로 비용·latency를 제한한다.
-      }),
+      body: requestBody,
       signal: AbortSignal.timeout(remainingMs),
     });
     providerStatus = res.status;

@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
   api,
+  guestApi,
   profileApi,
   STYLING_CATEGORIES,
   STYLING_CATEGORY_LABELS,
@@ -78,11 +79,7 @@ import {
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
 import { CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY, type VNextAggregateResult } from "../../server/src/shared/scoringVNext";
 import {
-  GUEST_USAGE_STORAGE_KEY,
-  evaluateGuestAccess,
   isGuestSession,
-  parseGuestUsageState,
-  recordGuestAnalysis,
 } from "../../server/src/shared/production";
 import {
   CAMERA_ATTEMPTS,
@@ -299,23 +296,23 @@ function punchlineFor(r: DisplayResult): string {
     const weakest = entries[0];
     if (weakest && (cats[weakest] ?? 100) < 65) {
       const lines: Record<NeujohCategoryKey, string> = {
-        harmony: "얼굴 자체보다 프레이밍을 바꾸면 조화가 확 살아나요.",
-        skin: "피부 표현만 정리해도 인상이 차분해지는 날임.",
-        hairFraming: "머리만 바꿔도 오늘 느낌이 달라질 각임.",
-        colorStyling: "립이나 색감 하나만 바꿔도 분위기가 정리돼요.",
-        vibe: "스타일 방향을 하나로 맞추면 느낌이 살아나요.",
+        harmony: "옆머리 한쪽만 넘겨봐. 얼굴선이 확 살아날 듯.",
+        skin: "빛 튀는 곳만 티슈로 톡톡.",
+        hairFraming: "앞머리 살짝 걷으면 분위기 달라질 각.",
+        colorStyling: "립 컬러 하나로 오늘 무드 바꿔볼까?",
+        vibe: "포인트 하나만 남겨봐. 분위기 확 살 듯.",
       };
       return lines[weakest];
     }
   }
-  return "전체적으로 조화로운 인상임. 지금 스타일 유지하세요.";
+  return "오늘의 포인트는 점수 상세보기에서 확인해봐.";
 }
 
 function statusLabel(r: DisplayResult): string {
   const scoring = r.evaluation?.scoring;
-  if (scoring?.scoringMode === "hybrid") return "규칙 기반 점수와 AI 평가를 합산했어요.";
+  if (scoring?.scoringMode === "hybrid") return "규칙 30% + AI 70%로 계산했어요.";
   if (scoring) return "규칙 기반 점수 · " + (scoring.vlmStatus === "partial" || scoring.vlmStatus === "unassessable"
-    ? "AI 평가 범위가 부족해 기본 점수를 유지했어요." : "기존 평가 방식으로 산정했어요.");
+    ? "AI가 다 확인하기 어려워 기본 점수를 유지했어요." : "기존 평가 방식으로 산정했어요.");
   const kind =
     r.scoreKind === "learned"
       ? "학습형 모델 점수 · 검증된 모델이 산정한 대표 점수"
@@ -553,11 +550,8 @@ function adviceFailureMessage(code: string, status: number | null): string {
 export function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<MainTab>("home");
-  /* 게스트 체험: jwt 모드에서 토큰이 없으면 가입 없이 로컬 분석만 허용한다
-   * (shared/production.ts 정책). 서버 쿼리를 발사하면 401로 /login에
-   * 강제 이동해 첫 분석 자체가 막히므로, 게스트에서는 쿼리를 끈다.
-   * 토큰 키는 standalone/shims/client.tsx의 ACCESS_TOKEN_KEY와 같다. */
-  const guestSession = isGuestSession(
+  // JWT가 없으면 회원 기록과 분리된 무료 체험 세션으로 시작한다.
+  const [guestSession] = useState(() => isGuestSession(
     (globalThis as { __OEMO_CONFIG__?: { authMode?: string; staging?: boolean } })
       .__OEMO_CONFIG__ ?? null,
     (() => {
@@ -567,7 +561,30 @@ export function App() {
         return false;
       }
     })(),
-  );
+  ));
+  const [justSignedIn, setJustSignedIn] = useState(false);
+  const [trialBinding, setTrialBinding] = useState<string>();
+  useEffect(() => {
+    if (guestSession) return;
+    try {
+      if (sessionStorage.getItem("oemo-login-complete") !== "1") return;
+      sessionStorage.removeItem("oemo-login-complete");
+      setJustSignedIn(true);
+      const binding = sessionStorage.getItem("oemo-trial-binding");
+      sessionStorage.removeItem("oemo-trial-binding");
+      if (binding) setTrialBinding(binding);
+    } catch { /* 저장소가 차단된 환경 */ }
+  }, [guestSession]);
+  const signup = useRef<HTMLDialogElement>(null);
+  const openSignup = () => signup.current?.showModal();
+  const trial = useQuery({
+    queryKey: ["guestStatus"],
+    enabled: guestSession || !!trialBinding,
+    queryFn: ({ signal }) => guestApi.guestStatus({ binding: trialBinding }, { signal }),
+    retry: false,
+    gcTime: 0,
+    refetchInterval: query => query.state.data?.state === "running" ? 3000 : false,
+  });
   const data = useQuery({
     queryKey: ["checks"],
     queryFn: ({ signal }) => api.listChecks({ limit: 60 }, { signal }),
@@ -664,6 +681,7 @@ export function App() {
   const visionConfigured = visionConfig?.visionConfigured !== false;
   // 기존 동의 키는 유지하고, 새 분석을 실행할지 여부는 별도 설정으로 관리한다.
   const [visionConsent, setVisionConsent] = useState(() => {
+    if (guestSession) return false;
     try {
       return window.localStorage.getItem("oemo-vision-consent") === "1";
     } catch {
@@ -684,13 +702,14 @@ export function App() {
   const toggleAi = useCallback((next: boolean) => {
     setAiEnabled(next);
     if (next) setVisionConsent(true);
+    if (guestSession) return;
     try {
       if (next) window.localStorage.setItem("oemo-vision-consent", "1");
       window.localStorage.setItem("oemo-ai-enabled", next ? "1" : "0");
     } catch {
       /* 저장 실패 시 세션 내 설정으로만 유지 */
     }
-  }, []);
+  }, [guestSession]);
   // 스타일링 세션: 수정 전 결과 (기기 메모리에서만, 기준선 미반영)
   const [stylingBefore, setStylingBefore] = useState<{
     result: DisplayResult;
@@ -775,22 +794,6 @@ export function App() {
   const pendingCheckRef = useRef<(() => void) | null>(null);
   const requireGender = useCallback(
     (action: () => void) => {
-      if (guestSession) {
-        const todayKey = dateKeyOf(new Date());
-        let stored: string | null = null;
-        try {
-          stored = window.localStorage.getItem(GUEST_USAGE_STORAGE_KEY);
-        } catch { /* 기기 저장 불가 시 세션 내 체험으로만 동작 */ }
-        const access = evaluateGuestAccess(
-          parseGuestUsageState(stored, todayKey),
-          "local_analysis",
-          todayKey,
-        );
-        if (!access.allowed) {
-          toast("오늘 게스트 체험을 다 썼어요. 로그인하면 계속 분석할 수 있어요");
-          return;
-        }
-      }
       if (genderRef.current) {
         action();
         return;
@@ -1245,7 +1248,7 @@ export function App() {
                       : null,
                 },
               );
-        const image = result.status === "retake" || guestSession ? null : canvasToJpegBase64(canvas);
+        const image = result.status === "retake" ? null : canvasToJpegBase64(canvas);
         // 채점용 JPEG와 해시는 유지하고, 긴 변이 768px를 넘는 Luna 입력만 별도로 축소한다.
         const visionImage = image && visionConfig?.visionMaxEdge === 768 && Math.max(image.width, image.height) > 768
           ? canvasToJpegBase64(canvas, 768) : image;
@@ -1263,7 +1266,7 @@ export function App() {
             .filter(([, m]) => m.valid && isNum(m.value))
             .map(([k, m]) => [k, m.value as number]),
         );
-        if (result.status !== "retake") {
+        if (!guestSession && result.status !== "retake") {
           setPrefPhotos((prev) => [...prev.slice(-1), { imgUrl, features: featureValues }]);
         }
         setSession({
@@ -1296,31 +1299,6 @@ export function App() {
         });
         if (guestSession || result.status === "retake") setScanning(false);
         if (result.score == null) return;
-        if (guestSession) {
-          try {
-            const stored = window.localStorage.getItem(GUEST_USAGE_STORAGE_KEY);
-            window.localStorage.setItem(
-              GUEST_USAGE_STORAGE_KEY,
-              JSON.stringify(
-                recordGuestAnalysis(
-                  parseGuestUsageState(stored, todayKey),
-                  todayKey,
-                ),
-              ),
-            );
-          } catch { /* 저장 불가 환경에서는 횟수 제한 없이 체험만 제공 */ }
-          setSession((prev) =>
-            prev && prev.measurementId === measurementId
-              ? {
-                  ...prev,
-                  saveError:
-                    "게스트 체험 결과예요. 기록 저장과 AI 맞춤 분석은 로그인 후 이용할 수 있어요.",
-                }
-              : prev,
-          );
-          toast(`기본 분석 ${display.score}점 · 게스트 체험 결과예요`);
-          return;
-        }
         const pendingSave: Parameters<typeof api.evaluateCheck>[0] = {
           dateKey: todayKey,
           slot: slotOf(now),
@@ -1342,6 +1320,10 @@ export function App() {
           expectedRevision: checks.find((c) => c.dateKey === todayKey)?.revision,
           expectedBaselineRevision: data.data?.baselineRevision,
         };
+        if (guestSession) {
+          setSession(prev => prev?.measurementId === measurementId ? { ...prev, snapshotInput: pendingSave } : prev);
+          return;
+        }
         // 날짜 불명 사진(EXIF 없음/오늘이 아님)은 오늘 기록에 자동
         // 반영하지 않는다. 결과는 보여주고 명시 저장만 받는다.
         // 저품질 측정이 정상 기록을 덮는 것은 서버 교체 정책이 막는다.
@@ -2066,7 +2048,7 @@ export function App() {
   const display: DisplayResult | null = viewingId != null
     ? viewingRecord && fromRecord(viewingRecord)
     : (session?.result ?? null);
-  const displayImg = viewingId != null ? null : (session?.imgUrl ?? null);
+  const displayImg = viewingId != null ? null : (session?.imgUrl || null);
 
   const todayDisplay: DisplayResult | null =
     session && !viewingRecord && session.result.score != null
@@ -2253,13 +2235,13 @@ export function App() {
   const [legalOpen, setLegalOpen] = useState<"terms" | "privacy" | null>(null);
   // 개발자 전용 경로: #/dev 해시로만 열린다 (일반 화면·하단 네비에 없음)
   const [devRoute, setDevRoute] = useState<boolean>(
-    () => typeof window !== "undefined" && window.location.hash === "#/dev",
+    () => !guestSession && typeof window !== "undefined" && window.location.hash === "#/dev",
   );
   useEffect(() => {
-    const onHash = () => setDevRoute(window.location.hash === "#/dev");
+    const onHash = () => setDevRoute(!guestSession && window.location.hash === "#/dev");
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [guestSession]);
 
   const recentChart = checks
     .filter((c) => {
@@ -2374,11 +2356,63 @@ export function App() {
       ...prev, checks: prev.checks.map(withoutAi),
     }));
   }, [cancelAdvice, queryClient]);
+  const recovered = withdrawing ? null : trial.data?.recovered;
+  const clearTrialResult = useCallback(() => {
+    if (!trial.data?.measurementId || sessionRef.current?.measurementId !== trial.data.measurementId) return;
+    setContent(null);
+    setShareOpen(false);
+    setSession(prev => prev && { ...prev, result: withoutAi(prev.result) });
+  }, [trial.data?.measurementId]);
+  useEffect(() => {
+    if (!guestSession) {
+      if (trial.data?.state === "cancelled") clearTrialResult();
+      return;
+    }
+    if (!trial.data || trial.data.state === "available") return;
+    setAiEnabled(false);
+    if (trial.data.state === "cancelled") {
+      setVisionConsent(false);
+      clearAiResults();
+    }
+  }, [clearAiResults, clearTrialResult, guestSession, trial.data?.state]);
+  const restoreTrial = () => {
+    if (!recovered || !trial.data?.measurementId || (trial.data.expiresAt ?? 0) <= Date.now()) return;
+    cancelAdvice();
+    setContent(null);
+    setSession({
+      result: fromRecord(recovered.check), measurementId: trial.data.measurementId,
+      imgUrl: "", imageBase64: null, extraction: null, advice: null, saved: false, saveError: null,
+      pendingSave: null, latencyMs: null, ablation: null, stylingOnly: false, featureValues: {},
+      keptExisting: false, awaitingSaveConfirm: false,
+    });
+    setResultOpen(true);
+    window.scrollTo({ top: 0 });
+  };
+  useEffect(() => {
+    if (!trial.data?.expiresAt) return;
+    const timer = window.setTimeout(() => {
+      queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev => prev && ({ ...prev, recovered: null, expiresAt: null }));
+      clearTrialResult();
+    }, Math.max(0, trial.data.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [clearTrialResult, queryClient, trial.data?.expiresAt]);
   const handleAiToggle = (next: boolean) => {
     if (withdrawing) return;
     if (guestSession && next) {
-      toast("AI 맞춤 분석은 로그인 후 이용할 수 있어요. 기본 분석은 지금 바로 가능해요");
-      return;
+      if (!trial.data || trial.isError) {
+        void trial.refetch();
+        toast("무료 체험 상태를 확인하고 있어요. 잠시 후 다시 눌러주세요.");
+        return;
+      }
+      if (trial.data.state === "running") {
+        toast("AI 분석 중이에요. 홈에서 결과를 확인할 수 있어요.");
+        return;
+      }
+      if (trial.data.state !== "available") {
+        openSignup();
+        return;
+      }
+      setContent(null);
     }
     if (!visionConfigured && next) {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
@@ -2391,13 +2425,35 @@ export function App() {
       setVlmFailure(null);
     }
   };
-  const withdrawAiConsent = async () => {
-    if (guestSession || withdrawal.current || withdrawing) return;
+  const withdrawAiConsent = async (trialOnly = guestSession) => {
+    if (withdrawal.current || withdrawing) return;
     withdrawal.current = true;
     setWithdrawing(true);
-    handleAiToggle(false);
-    setVisionConsent(false);
-    clearAiResults();
+    if (trialOnly && !guestSession) {
+      clearTrialResult();
+    } else {
+      handleAiToggle(false);
+      setVisionConsent(false);
+      clearAiResults();
+    }
+    if (trialOnly) {
+      try {
+        if (!trial.data) throw new Error("WITHDRAWAL_FAILED");
+        await queryClient.cancelQueries({ queryKey: ["guestStatus"] });
+        await guestApi.guestWithdraw({ binding: trial.data.binding });
+        queryClient.removeQueries({ queryKey: ["guestStatus"] });
+        try { localStorage.setItem("oemo-guest-withdraw", String(Date.now())); } catch { /* 현재 탭만 갱신 */ }
+        setConfirmWithdrawal(false);
+        toast("AI 동의를 철회하고 무료 분석 결과를 삭제했어요.");
+      } catch {
+        toast("AI 동의 철회를 완료하지 못했어요. 다시 시도해주세요.");
+      } finally {
+        withdrawal.current = false;
+        setWithdrawing(false);
+        void trial.refetch();
+      }
+      return;
+    }
     try {
       window.localStorage.setItem("oemo-vision-consent", "withdrawing");
     } catch {
@@ -2435,7 +2491,8 @@ export function App() {
   }, [checks, session?.saved, session?.measurementId, session?.result.revision, withdrawing, cancelAdvice]);
   const resultActive = tab === "home" && resultOpen && !devRoute && viewingId == null &&
     !cameraOpen && !cameraOpening && !busy;
-  const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256;
+  const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256 ??
+    session?.snapshotInput?.visionImageSha256 ?? session?.snapshotInput?.imageSha256;
   const available = !!(resultActive && !pageSuspended && visionConfigured && session?.imageBase64 && imageHash);
   // 프로필은 화면 진입 시에도 갱신된다. 자동 갱신만으로 실패한 요청을 반복하지 않는다.
   useLayoutEffect(() => {
@@ -2461,11 +2518,27 @@ export function App() {
       setContent(prev => prev?.busy ? null : prev);
     };
     const hide = () => {
+      if (guestSession && adviceRequest.current) setAiEnabled(false);
       setPageSuspended(true);
       leave();
     };
     const show = () => setPageSuspended(false);
     const syncConsent = (event: StorageEvent) => {
+      if (trialBinding && (event.key === "oemo-guest-withdraw" || event.key === null)) {
+        clearTrialResult();
+        queryClient.removeQueries({ queryKey: ["guestStatus"] });
+        void trial.refetch();
+      }
+      if (guestSession) {
+        if (event.key === "oemo-guest-withdraw" || event.key === null) {
+          setVisionConsent(false);
+          setAiEnabled(false);
+          clearAiResults();
+          queryClient.removeQueries({ queryKey: ["guestStatus"] });
+          void trial.refetch();
+        }
+        return;
+      }
       if (event.key === "oemo-ai-enabled" || event.key === null) {
         setAiEnabled(event.newValue === "1");
         if (event.newValue !== "1") {
@@ -2489,19 +2562,27 @@ export function App() {
       window.removeEventListener("storage", syncConsent);
       leave();
     };
-  }, [available, aiOn, cancelAdvice, clearAiResults, invalidate]);
-  const categoryEvidence = viewingRecord ? historyAnalysis.data?.categories
-    : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null;
+  }, [available, aiOn, cancelAdvice, clearAiResults, clearTrialResult, guestSession, invalidate, queryClient, trialBinding, trial.refetch]);
+  const restored = recovered && recovered.check.evaluation?.analysisKey === display?.evaluation?.analysisKey &&
+    recovered.check.measurementId === display?.measurementId ? recovered : null;
+  const categoryEvidence = restored?.categories ?? (viewingRecord ? historyAnalysis.data?.categories
+    : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null);
   const sharedAdvice: SharedAdvice = {
+    guest: guestSession,
+    guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: viewingRecord ? historyAnalysis.data?.analysis ?? null
-      : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null,
-    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy ?? false,
-    error: viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
+    analysis: restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
+      : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null),
+    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
+    error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
     available,
     onConsent: handleAiToggle,
     request: () => {
+      if (guestSession && (!aiOn || content?.error || trial.isError || trial.data?.state !== "available")) {
+        handleAiToggle(true);
+        return;
+      }
       if (!session?.imageBase64 || !aiOn || !available || withdrawing || adviceRequest.current || retryingSaveRef.current ||
           content?.busy || content?.analysis) return;
       const { measurementId, imageBase64, signedSnapshot, snapshotInput } = session;
@@ -2518,7 +2599,7 @@ export function App() {
         try {
           let token = signedSnapshot;
           let expectedRevision = session.result.revision;
-          if (snapshotInput && session.snapshotProfile !== advicePreferences && (signedSnapshot || !session.saved)) {
+          if (!guestSession && snapshotInput && session.snapshotProfile !== advicePreferences && (signedSnapshot || !session.saved)) {
             const refreshed = refreshedSnapshot.current;
             if (refreshed && refreshed.original === signedSnapshot && refreshed.profile === advicePreferences) {
               token = refreshed.token;
@@ -2545,22 +2626,35 @@ export function App() {
             }
           }
           stage = "analyzeContent";
-          const response = await api.analyzeContent({
-            consent: true, image: { dataBase64: imageBase64, mimeType: "image/jpeg" },
-            measurementId, desiredStyleId: desiredStyle, signedSnapshot: token,
-          }, { signal });
+          const image = { dataBase64: imageBase64, mimeType: "image/jpeg" };
+          if (guestSession && (!trial.data || !snapshotInput?.imageSha256)) {
+            throw Object.assign(new Error("체험 상태를 확인해주세요."), { code: "SNAPSHOT_CHANGED" });
+          }
+          const trialDeadline = Date.now() + 15 * 60_000;
+          const response = guestSession && trial.data && snapshotInput?.imageSha256
+            ? await guestApi.guestAnalyze({
+                consent: true, image, binding: trial.data.binding, epoch: trial.data.epoch,
+                input: { ...snapshotInput, measurementId, imageSha256: snapshotInput.imageSha256 },
+              }, { signal })
+            : await api.analyzeContent({ consent: true, image, measurementId,
+                desiredStyleId: desiredStyle, signedSnapshot: token }, { signal });
           if (signal.aborted || adviceRequest.current !== controller ||
               sessionRef.current?.measurementId !== measurementId ||
               sessionRef.current.result.revision !== session.result.revision) return;
-          adviceRequest.current = null;
           const evaluation = response.evaluation;
           if (evaluation && response.analysis) {
             if (evaluation.measurementId !== measurementId ||
                 (evaluation.visionImageSha256 ?? evaluation.imageSha256) !== imageHash ||
-                evaluation.scoring?.ruleScore !== (session.result.evaluation?.scoring?.ruleScore ?? session.result.score) ||
+                (!guestSession && evaluation.scoring?.ruleScore !== (session.result.evaluation?.scoring?.ruleScore ?? session.result.score)) ||
                 (response.revision !== null && (expectedRevision == null ||
                   response.revision < expectedRevision || response.revision > expectedRevision + 1))) {
               throw Object.assign(new Error("평가 기록이 변경됐어요."), { code: "SNAPSHOT_CHANGED" });
+            }
+            // 상태 재조회 실패 시에도 임시 분석을 계속 보여주지 않는다.
+            if (guestSession) {
+              queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev => prev && ({
+                ...prev, state: "completed", measurementId, expiresAt: prev.expiresAt ?? trialDeadline,
+              }));
             }
             setSession(prev => prev?.measurementId === measurementId && prev.result.revision === session.result.revision
               ? { ...prev, result: { ...prev.result, evaluation, score: evaluation.score,
@@ -2575,6 +2669,7 @@ export function App() {
               void invalidate();
             }
           }
+          adviceRequest.current = null;
           const code = response.failure?.code ?? (response.analysis ? null : "INVALID_RESPONSE");
           if (code) {
             setVlmFailure({
@@ -2596,7 +2691,7 @@ export function App() {
           } | null;
           const code = failure?.code ?? (error instanceof TypeError ? "NETWORK_ERROR" : "UNKNOWN_ERROR");
           // DB_UNAVAILABLE은 액션 실행 전 DB open 실패에만 반환된다.
-          if (canRetry && code === "DB_UNAVAILABLE" && failure?.status === 503) {
+          if (!guestSession && canRetry && code === "DB_UNAVAILABLE" && failure?.status === 503) {
             const timer = window.setTimeout(() => void attempt(false), 1000);
             signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
             return;
@@ -2612,6 +2707,11 @@ export function App() {
             issues: failure?.issues, requestId: failure?.requestId,
           });
           setContent({ measurementId, busy: false, error: adviceFailureMessage(code, status), analysis: null });
+        } finally {
+          if (guestSession) {
+            setAiEnabled(false);
+            void trial.refetch();
+          }
         }
       };
       void attempt(true);
@@ -2619,14 +2719,21 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (aiOn && available && !content && !adviceRequest.current) sharedAdvice.request();
+    if (aiOn && available && !content && !adviceRequest.current &&
+        (!guestSession || (!trial.isError && trial.data?.state === "available" && session?.snapshotInput?.imageSha256))) {
+      sharedAdvice.request();
+    }
   });
   // 홈 목업: AI 맞춤 토글은 체크 버튼 옆에 하나만. 켜지면 칸 전체가
   // 검정으로 채워지고, 아래 안내 문구(aiNote)가 상태에 따라 바뀐다.
   const aiNote = !visionConfigured
     ? "지금은 AI 맞춤 분석을 준비 중이에요"
     : guestSession && !aiOn
-      ? "AI 맞춤은 로그인 후 이용할 수 있어요. 기본 분석은 바로 가능해요"
+      ? trial.data?.state === "available"
+        ? "첫 AI 분석 무료 · 켜면 외부 AI에 사진 한 장을 보내는 데 동의해요."
+        : trial.data?.state === "running" ? "AI 분석 중이에요."
+          : trial.data ? "규칙 점수는 언제든 무료예요. 새 AI 분석은 로그인 후 이용할 수 있어요."
+            : "무료 체험 상태를 확인해주세요. 규칙 점수는 언제든 무료예요."
       : aiOn
         ? "켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
@@ -2649,7 +2756,8 @@ export function App() {
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
         AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력, TOP 3를 분석하는 데 동의한 것으로 봐요.
-        끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요. 동의 철회는 MY의 내 데이터에서 할 수 있어요.
+        {guestSession ? "무료 AI 결과는 최대 15분 동안 다시 볼 수 있어요." : "끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요."}
+        동의 철회는 MY의 내 데이터에서 할 수 있어요.
       </p>
     </details>
   );
@@ -2946,6 +3054,9 @@ export function App() {
                 </span>
               )}
             </figure>
+            {(guestSession || restored) && !sharedAdvice.busy && <p className="evidence" role="status">
+              {display.evaluation?.scoring?.scoringMode === "hybrid" ? "규칙 30% + AI 70%" : "규칙 기반 점수"}
+            </p>}
             {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
             {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
             {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{impressionSummary}</strong></p>}
@@ -3038,7 +3149,9 @@ export function App() {
                             ? "피부톤 균일함과 붉은기·잡티를 함께 봤어요."
                             : k === "harmony"
                               ? "이목구비의 시각적 균형을 봤어요."
-                              : "AI 맞춤 평가를 점수로 바꿨어요."
+                              : display.evaluation?.scoring?.scoringMode === "hybrid"
+                                ? "AI가 사진에서 짚은 포인트예요."
+                                : "규칙 기반으로 확인한 항목이에요."
                         }
                         tone={i % 3}
                       />
@@ -3095,22 +3208,20 @@ export function App() {
 
           {/* key 접두사 필수: 같은 Fragment 형제인 ChallengeCard와 key가
             겹치면(둘 다 measurementId) React reconciliation이 ViralPanel
-            fiber를 매 렌더 새로 만들고 옛 DOM을 지우지 않아 박스 2·3이
+            fiber를 매 렌더 새로 만들고 옛 DOM을 지우지 않아 박스 3이
             Orphan DOM으로 누적된다 (2026-12-27 실측 재현). */}
-          {(viewingRecord || display.evaluation || display.score != null) && (
-            <ViralPanel key={`viral-${display.measurementId}-${display.revision}`} advice={sharedAdvice} measurementId={display.measurementId}
-              imgUrl={displayImg} guest={guestSession}
-              forecastHeadline={forecastFor(display)?.headline ?? null} />
-          )}
+          {guestSession && recovered && !restored && <button type="button" className="link-btn"
+            onClick={restoreTrial}>무료 AI 결과 다시 보기</button>}
+          <ViralPanel key={`viral-${display.measurementId}-${display.revision}`} advice={sharedAdvice} measurementId={display.measurementId} />
           {/* 5. 바로 바꿔볼 부분 TOP 3 */}
           {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
-          {(viewingRecord || display.evaluation || session?.advice) && (
+          {(guestSession || viewingRecord || display.evaluation || session?.advice) && (
             <AdvisorPanel
               localAdvice={viewingRecord ? null : session?.advice ?? null}
               shared={sharedAdvice}
               rules={display.evaluation?.rules ?? null}
               stylingOnly={!viewingRecord && !!session?.stylingOnly}
-              onFeedback={viewingRecord ? undefined : submitFeedback}
+              onFeedback={guestSession || restored || viewingRecord ? undefined : submitFeedback}
               recaptureBusy={busy || cameraOpening}
               onRecapture={viewingRecord ? undefined : () => requireGender(() => recaptureAfterFix())}
             />
@@ -3164,6 +3275,7 @@ export function App() {
                       className="btn btn-ghost btn-small"
                       type="button"
                       onClick={() => {
+                        if (guestSession) return openSignup();
                         setSatisfaction(
                           "의견 고마워요. 이 비교는 기기 안에서만 유지돼요.",
                         );
@@ -3352,12 +3464,13 @@ export function App() {
               className="btn btn-ghost btn-small"
               type="button"
               onClick={() => {
+                if (guestSession) return openSignup();
                 setViewingId(null);
                 setTab("history");
                 window.scrollTo({ top: 0 });
               }}
             >
-              기록 보기
+              {guestSession ? "기록 저장·보기" : "기록 보기"}
             </button>
           </div>
           <button
@@ -3834,6 +3947,9 @@ export function App() {
         </div>
 
         {homeNotices}
+        {justSignedIn && <p role="status">로그인됐어요. 기록을 남기려면 사진을 다시 찍거나 골라주세요.</p>}
+        {recovered && <button type="button" className="link-btn"
+          onClick={restoreTrial}>무료 AI 결과 다시 보기</button>}
 
         {recentScore != null && recentTitle && (
           <section className="hr-glass hr-recent" aria-label="최근 기록">
@@ -4317,6 +4433,15 @@ export function App() {
         </div>
       </section>
 
+      {guestSession ? <section className="section mock-glass">
+        <button type="button" className="mock-set-row mock-link-row" onClick={openSignup}>
+          추구미 추천 · 취향 설정
+        </button>
+        <button type="button" className="mock-set-row mock-link-row" onClick={openSignup}>
+          기록 기반 진단 · 장기 비교
+        </button>
+        {aiDetails}
+      </section> : <>
       <section className="section mock-glass" aria-labelledby="genderTitle">
         <div className="mock-sec-head">
           <h2 id="genderTitle" className="mock-sec-title">
@@ -4421,23 +4546,28 @@ export function App() {
         {aiDetails}
       </section>
 
+      </>}
       <section className="section mock-glass" aria-labelledby="dataTitle">
         <h2 id="dataTitle" className="mock-sec-title">
           내 데이터
         </h2>
-        {!guestSession && (
-          <>
-            <button type="button" className="mock-set-row mock-link-row"
+        {!guestSession && recovered && <button type="button" className="mock-set-row mock-link-row"
+          disabled={withdrawing} onClick={() => void withdrawAiConsent(true)}>
+          무료 체험 동의 철회 및 임시 결과 삭제
+        </button>}
+        <button type="button" className="mock-set-row mock-link-row"
               aria-expanded={confirmWithdrawal} disabled={withdrawing}
               onClick={() => setConfirmWithdrawal(value => !value)}>
               <span className="mock-set-txt">
                 <span className="mock-set-t1">AI 맞춤 동의 철회</span>
-                <span className="mock-set-t2">AI 분석을 삭제하고 기존 기록은 규칙 점수로 복원해요</span>
+                <span className="mock-set-t2">{guestSession ? "무료 분석 결과를 삭제해요" : "AI 분석을 삭제하고 기존 기록은 규칙 점수로 복원해요"}</span>
               </span>
             </button>
             {confirmWithdrawal && (
               <div className="mock-confirm" role="alert">
-                <p>AI 맞춤 동의를 철회할까요? 저장된 AI 분석과 혼합 점수로 만든 대결 링크가 삭제돼요. 측정 기록은 남아요.</p>
+                <p>AI 맞춤 동의를 철회할까요? {guestSession
+                  ? "무료 분석 결과가 삭제되고 체험 횟수는 복원되지 않아요."
+                  : "저장된 AI 분석과 혼합 점수로 만든 대결 링크가 삭제돼요. 측정 기록은 남아요."}</p>
                 <div className="mock-confirm-btns">
                   <button type="button" className="mock-confirm-cancel" disabled={withdrawing}
                     onClick={() => setConfirmWithdrawal(false)}>취소</button>
@@ -4446,8 +4576,7 @@ export function App() {
                 </div>
               </div>
             )}
-          </>
-        )}
+        {!guestSession && <>
         <button
           type="button"
           className="mock-set-row mock-link-row"
@@ -4563,9 +4692,10 @@ export function App() {
             개인화 데이터 삭제
           </button>
         )}
+        </>}
       </section>
 
-      <section
+      {!guestSession && <section
         className="section mock-glass taste-box"
         aria-labelledby="profileTitle"
       >
@@ -4610,8 +4740,7 @@ export function App() {
             {saveProfileMutation.isPending ? "저장 중…" : "취향 저장"}
           </button>
         </div>
-      </section>
-
+      </section>}
       <section className="section mock-glass" aria-labelledby="legalTitle">
         <h2 id="legalTitle" className="mock-sec-title">
           약관과 개인정보
@@ -4647,6 +4776,10 @@ export function App() {
             <li>
               <b>원본 사진</b> — 기본 측정은 기기에서 진행해요. 서버 채점에 동의하면 사진을
               채점 서버로 전송해요. 채점과 심화 분석에 사용한 원본 사진은 서버에 저장하지 않아요.
+            </li>
+            <li>
+              <b>무료 체험</b> — 분석 결과와 측정값은 15분 동안 다시 볼 수 있어요.
+              체험 구분용 쿠키와 사용 여부는 최대 90일 동안 유지해요. 요청 상태와 비용, IP의 해시값은 사용량 관리에 써요.
             </li>
             <li>
               <b>저장되는 기록</b> — 점수, 측정값, 평가 근거, 사진의 해시와 촬영 시각을 기록해요.
@@ -4831,6 +4964,20 @@ export function App() {
   return (
     <div className="app-shell">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
+      {guestSession && <dialog ref={signup} className="guest-signup" aria-labelledby="signupTitle">
+        <h2 id="signupTitle">더 자세히 알고 싶다면?</h2>
+        <p>회원가입하고 내 숨은 느좋력과 맞춤 개선 팁을 계속 확인해 보세요.</p>
+        <button type="button" className="btn btn-primary" onClick={() => {
+          try {
+            if (recovered && trial.data) sessionStorage.setItem("oemo-trial-binding", trial.data.binding);
+            else sessionStorage.removeItem("oemo-trial-binding");
+          } catch { /* 로그인 후 재촬영 안내 */ }
+          location.assign("/login");
+        }}>
+          회원가입 / 로그인
+        </button>
+        <button type="button" className="link-btn" onClick={() => signup.current?.close()}>나중에</button>
+      </dialog>}
       <main className="wrap">
         {devRoute && devToolsEnabled ? (
           <div className="screen">
@@ -5154,6 +5301,7 @@ export function App() {
               className={"bottom-nav-item" + (tab === value ? " active" : "")}
               aria-current={tab === value ? "page" : undefined}
               onClick={() => {
+                if (guestSession && value === "history") return openSignup();
                 if (value !== "history") setViewingId(null);
                 if (value === "home") setResultOpen(false);
                 setTab(value);

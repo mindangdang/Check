@@ -161,7 +161,7 @@ export function clientIp(
   env: Record<string, string | undefined>,
 ): string {
   const direct = req.headers.get("x-client-ip");
-  if (direct) return direct;
+  if (direct && !env.VERCEL) return direct;
   const trustProxy =
     env.TRUST_PROXY === "1" || Boolean(env.VERCEL) || Boolean(env.RAILWAY_ENVIRONMENT);
   if (trustProxy) {
