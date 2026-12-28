@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { Actions } from "../server/src/actions";
-import { contentResultSchema } from "../server/src/shared/viral";
+import { contentResultSchema, readStoredContent, projectContent } from "../server/src/shared/viral";
 import { defineAction, z, type Ctx } from "./shims/space-sdk";
 
 const cookieName = "__Host-check-guest";
@@ -65,15 +65,18 @@ export const guestActions = {
         throw new Error("FORBIDDEN: 체험 세션을 확인해주세요.");
       }
       const { settled, ...trial } = await db.guestStatus();
-      const data = z.object({
-        display, evaluation: check.shape.evaluation, result: contentResultSchema,
-      }).nullable().parse(settled ?? null);
+      const parsed = z.object({
+        display, evaluation: check.shape.evaluation, result: z.unknown(),
+      }).nullable().safeParse(settled ?? null);
+      const data = parsed.success ? parsed.data : null;
+      const stored = readStoredContent(data?.result);
+      const result = stored && projectContent(stored, null, true);
       return {
         ...trial, binding: db.guest!.binding,
-        recovered: data ? {
+        recovered: data && result ? {
           check: { ...data.display, features: {}, evaluation: data.evaluation, score: data.evaluation?.score ?? null },
-          analysis: data.result.analysis,
-          categories: data.result.experimental?.categories ?? null,
+          analysis: result.analysis,
+          categories: result.experimental?.categories ?? null,
         } : null,
       };
     },

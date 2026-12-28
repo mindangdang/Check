@@ -178,6 +178,9 @@ export function validateLongTermResult(
 ): { ok: true; result: LongTermResult } | { ok: false; issues: string[] } {
   const issues: string[] = [];
   if (!isRecord(input)) return { ok: false, issues: ["result not object"] };
+  if (input.schemaVersion !== undefined && input.schemaVersion !== LONGTERM_RESULT_SCHEMA_VERSION) {
+    issues.push("schemaVersion mismatch");
+  }
   if (input.questionId !== questionId) issues.push("questionId mismatch");
   if (
     input.status !== undefined &&

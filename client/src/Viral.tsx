@@ -64,17 +64,16 @@ export function ViralPanel({ measurementId, advice }: {
   measurementId: string | null; advice: SharedAdvice;
 }) {
   const { analysis } = advice;
-  // 유효분만: 빈 필드·중복 region 항목은 렌더링하지 않는다.
-  // region 집합으로 판정하면 같은 region의 무효·중복 항목까지 함께
-  // 렌더링되므로, 통과한 항목 자체(identity)를 집합에 담는다.
-  const seenRegions = new Set<string>();
+  // 동일한 항목만 한 번 표시하고 같은 부위의 다른 관찰은 유지한다.
+  const seenInsights = new Set<string>();
   const validInsights = new Set((analysis?.facialInsights ?? []).filter((item) => {
     const valid = item.region in regionLabels &&
       [item.observation, item.perceivedImpression, item.recommendedStyle,
         item.recommendationReason, item.stylingMethod, item.expectedVisualEffect]
         .every((v) => typeof v === "string" && v.trim().length > 0);
-    if (!valid || seenRegions.has(item.region)) return false;
-    seenRegions.add(item.region);
+    const key = JSON.stringify(item);
+    if (!valid || seenInsights.has(key)) return false;
+    seenInsights.add(key);
     return true;
   }));
   // potentialUnlocks는 레거시 저장본 전용 폴백이다. 유효한
@@ -83,7 +82,7 @@ export function ViralPanel({ measurementId, advice }: {
   const validUnlocks = (analysis?.potentialUnlocks ?? []).filter((u) => {
     const valid = [u.feature, u.observation, u.action, u.expectedVisualEffect]
       .every((v) => typeof v === "string" && v.trim().length > 0);
-    const key = `${u.feature?.trim()}\u0000${u.action?.trim()}`;
+    const key = JSON.stringify(u);
     if (!valid || seenUnlocks.has(key)) return false;
     seenUnlocks.add(key);
     return true;
@@ -100,8 +99,8 @@ export function ViralPanel({ measurementId, advice }: {
       <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
-        {analysis?.facialInsights?.map((item) => validInsights.has(item) && (
-          <div key={item.region}>
+        {analysis?.facialInsights?.map((item, i) => validInsights.has(item) && (
+          <div key={item.region + "-" + i}>
             <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
             <p>{item.observation}{item.observation.includes(item.perceivedImpression)
               ? "" : ` ${item.perceivedImpression}`}</p>

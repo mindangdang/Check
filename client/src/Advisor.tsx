@@ -12,7 +12,11 @@ import {
   tierRecommendations,
   type AdviceRecommendation,
   type AppearanceAdvice,
+  type StylingProfile,
 } from "../../server/src/shared/advisor";
+import {
+  actionSignature, excludedActionCategories, excludedAdviceText, inferActionCategories, isUnsafeText,
+} from "../../server/src/shared/contentPolicy";
 import { AdviceRequest, type SharedAdvice } from "./Viral";
 import type { ContentAnalysis } from "../../server/src/shared/viral";
 import {
@@ -197,9 +201,10 @@ function RecommendationCard({
 }
 
 export function AdvisorPanel({
-  localAdvice, shared, rules, stylingOnly, onFeedback, onRecapture, recaptureBusy = false,
+  localAdvice, shared, rules, profile, stylingOnly, onFeedback, onRecapture, recaptureBusy = false,
 }: {
   localAdvice: AppearanceAdvice | null;
+  profile?: StylingProfile | null;
   shared: SharedAdvice;
   rules: ContentAnalysis["topFixes"] | null;
   stylingOnly: boolean;
@@ -209,24 +214,26 @@ export function AdvisorPanel({
 }) {
   const [open, setOpen] = useState(false);
   const aiAnalysis = shared.analysis;
-  // 유효분만: 빈 제목·단계 없는 항목 제외. 제목 또는 단계 구성이
-  // 같으면 같은 행동으로 보고 중복 제외한다(서버 중복 계약과 동일).
-  // 단계 내부 중복도 제거해 중복 key·반복 표시를 막는다.
+  // 저장 시점의 규칙 추천과 로컬 폴백에도 현재 제외 설정을 적용한다.
+  const excluded = excludedActionCategories(profile);
+  const allowed = (text: string, category?: string) =>
+    !isUnsafeText(text) && !inferActionCategories(text, category).some(c => excluded.has(c));
   const seenFix = new Set<string>();
   const validFixes = (aiAnalysis?.topFixes ?? rules ?? []).flatMap((f) => {
     const steps = [...new Set((f.steps ?? []).map((step) => step.trim()).filter(Boolean))];
     if (!f.title?.trim() || steps.length === 0) return [];
-    const titleKey = `t:${f.title.replace(/\s/g, "")}`;
-    const stepsKey = `s:${steps.join("|").replace(/\s/g, "")}`;
-    if (seenFix.has(titleKey) || seenFix.has(stepsKey)) return [];
-    seenFix.add(titleKey);
-    seenFix.add(stepsKey);
+    const key = actionSignature(f.region, [f.title, ...steps].join(" "));
+    if (seenFix.has(key) || !allowed([f.title, f.observation, ...steps, f.expectedVisualEffect].join(" "), f.category)) return [];
+    seenFix.add(key);
     return [{ ...f, steps }];
   }).slice(0, 3);
   const fixes = aiAnalysis || rules?.length ? validFixes : null;
   const advice = localAdvice;
   const recommendations = ((advice?.recommendations ??
-    []) as PersonalizedRecommendation[]).map((r) => ({
+    []) as PersonalizedRecommendation[]).filter((r) =>
+      allowed([r.title, r.reason, r.observation, r.recommendation, r.personalizationReason,
+        ...r.instructions, r.expectedVisualEffect].join(" "), r.category === "outfit" ? "fashion" : r.category)
+    ).map((r) => ({
     ...r,
     // priority가 없는 추천도 버려지지 않게 기본값을 채운다
     priority:
@@ -271,7 +278,7 @@ export function AdvisorPanel({
           {fixes.length > 0 && fixes.length < 3 && <p className="evidence">확인된 추천 {fixes.length}개</p>}
           {fixes.length===0 && aiAnalysis && <p className="evidence">디테일이 잘 안 보여요. 빛이 얼굴에 고르게 닿을 때 다시 찍어봐요.</p>}
           {fixes.map((f, i) => (
-            <article key={f.title} className="advice-rec hr-top3-item">
+            <article key={actionSignature(f.region, [f.title, ...f.steps].join(" "))} className="advice-rec hr-top3-item">
               <span className="hr-top3-rank">{i + 1}</span>
               <div className="hr-top3-txt">
                 <p className="hr-top3-t1">{f.title}</p>
@@ -327,7 +334,7 @@ export function AdvisorPanel({
         <details className="advice-details">
           <summary>분석 한계 보기</summary>
           <ul className="advice-limitations">
-            {advice.limitations.map((l) => (
+            {advice.limitations.filter(l => !excludedAdviceText(l, excluded)).map((l) => (
               <li key={l}>{l}</li>
             ))}
           </ul>

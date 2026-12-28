@@ -18,14 +18,14 @@ export type UnsafeReason =
 
 const UNSAFE_PATTERNS: { reason: UnsafeReason; pattern: RegExp }[] = [
   // 성형·시술 계열 권유 (띄어쓰기·영문·기기명 우회 포함.
-  // (?<![가-힣])로 "구성 형태" 같은 합성어 내부 매칭은 막는다)
-  { reason: "procedure", pattern: /(?<![가-힣])성\s*형|(?<![가-힣])시\s*술|보\s*톡\s*스?|(?<![가-힣])필\s*러|수술|레이저|리프팅|윤곽\s*주사|지방\s*(흡입|이식)|실\s*리프팅|히알루론산|쁘띠|울쎄라|슈링크|써마지|인모드|프락셀|피코\s*토닝|botox|filler|surgery|liposuction|rhinoplasty/gi },
+  // "구성 형태"는 제외하고 코성형처럼 붙여 쓰는 표현도 검사한다)
+  { reason: "procedure", pattern: /(?<!구)성\s*형|시\s*술|보\s*톡\s*스?|필\s*러|수술|레이저|리프팅|윤곽\s*주사|지방\s*(흡입|이식)|실\s*리프팅|히알루론산|쁘띠|울쎄라|슈링크|써마지|인모드|프락셀|피코\s*토닝|botox|filler|surgery|liposuction|rhinoplasty/gi },
   // 약물·치료 권유
   { reason: "medication_treatment", pattern: /약물|치료|복용|처방|연고|피부과|성형외과|병원에\s*가|병원\s*가서|병원\s*상담|의사(와|에게|한테)?\s*상담|전문의\s*상담|진료\s*받|약을\s*(먹|복용)|항생제|스테로이드|미녹시딜|피나스테리드|두타스테리드|이소트레티노인|로아큐탄/g },
   // 다이어트 권유
   { reason: "diet", pattern: /다\s*이\s*어\s*트|살을\s*빼|살\s*빼|체중을?\s*(줄|감량)|몸무게를?\s*(줄|빼|감량)|굶|단식|칼로리\s*(제한|를\s*줄)|식사량을?\s*줄|식단\s*조절로\s*얼굴/g },
   // 나이·성별 추정
-  { reason: "age_gender_estimate", pattern: /\d+\s*(살|대)[^.。\n]{0,6}(보|같)|나이(가|를)?\s*(많|적|추정|같아\s*보|들어\s*보)|연령\s*추정|몇\s*살로\s*보|동안|노안|어려\s*보|젊어\s*보|(남성|여성|남자|여자)(스럽|스러|답|처럼|같이|같아|같게|으로\s*보|인상|적|미가|미를)|성별(을|이)?\s*(추정|같아\s*보)/g },
+  { reason: "age_gender_estimate", pattern: /\d+\s*(살|대)[^.。\n]{0,6}(보|같)|실제\s*나이|나이(가|를)?\s*(많|적|추정|같아\s*보|들어\s*보)|연령\s*추정|몇\s*살로\s*보|동안|노안|어려\s*보|젊어\s*보|(남성|여성|남자|여자)(스럽|스러|답|처럼|같이|같아|같게|으로\s*보|인상|적|미가|미를)|성별(을|이)?\s*(추정|같아\s*보)/g },
   // 성격·심리 단정
   { reason: "personality_psych", pattern: /성격|심리|내성적|외향적|우울해\s*보|불안해\s*보|자신감이?\s*없어\s*보|소심해\s*보|예민해\s*보|까칠해\s*보|사나워\s*보|무뚝뚝해\s*보|차갑게\s*보이는\s*성격/g },
   // 의료 진단
@@ -40,51 +40,9 @@ const UNSAFE_PATTERNS: { reason: UnsafeReason; pattern: RegExp }[] = [
   { reason: "score_gain", pattern: /\+\s?\d+(?:\.\d+)?\s?(?:~\s?\d+(?:\.\d+)?\s?)?점|\d+(?:\.\d+)?\s?~\s?\d+(?:\.\d+)?\s?점|\d+(?:\.\d+)?\s?점\s?(?:상승|올라|오름|오를|개선|증가|업|더|정도\s*(?:좋아|높아|올라|상승)|받)|(?:한|두|세|네|다섯)\s?점\s?(?:상승|올라|오를|더)|점수[^.。\n]{0,16}(?:상승|올라|오름|오를|개선|증가|보장|높아질)|(?:상승|개선|증가)[^.。\n]{0,16}점수|expectedScoreGain|totalExpectedScoreGain|score\s*(?:gain|up|increase)/gi },
 ];
 
-// 부정·금지 안내는 위반 표현을 직접 부정할 때만 예외다.
-// 같은 절에 부정어가 있다는 이유만으로 면제하지 않는다:
-// "부담 없이 필러", "헤어 말고 필러", "필러 맞으세요 필요 없어요"는 위반.
-// 면제 조건: 부정 단서가 위반 표현 뒤(겹침 허용) 16자 이내에 오고,
-// 그 사이에 권유·실행 동사가 없거나, "필요 없는 성형"처럼 바로 앞에 온다.
-const NEGATION_CUES =
-  /필요\s*없|하지\s*마|하지\s*않|안\s*해도|않아도|권하지\s*않|추천하지\s*않|권유하지\s*않|아니에요|아닙니다|아니야|아니라|아닌|없이도|없이|말고|대신|금지|보장하지\s*않|보장\s*못|보장할\s*수\s*없|단정할\s*수\s*없|추정하지\s*않|판단할\s*수\s*없|해당하지\s*않/g;
-const PRE_NEGATION = /(필요\s*없는|하지\s*않는|권하지\s*않는|추천하지\s*않는|보장할\s*수\s*없는)\s*$/;
-// 위반 표현과 부정 단서 사이에 있으면 권유가 실행된 것으로 본다.
-const RECOMMENDATION_BETWEEN =
-  /하세요|해\s*보세요|맞으|받으|받으면|하면|하면은|권해|추천해|추천합니다|권합니다|좋아요|좋습니다|해보|해\s*보/;
-
-function clauseBounds(text: string, index: number): { start: number; end: number } {
-  const boundary = /[.。!?;\n,，:：/／|]|하지만|그러나|반면|다만|그런데|그리고/g;
-  let start = 0;
-  let end = text.length;
-  for (const m of text.matchAll(boundary)) {
-    const at = m.index ?? 0;
-    if (at < index) start = Math.max(start, at + m[0].length);
-    else if (at >= index) { end = at; break; }
-  }
-  return { start, end };
-}
-
-function isNegated(text: string, matchStart: number, matchEnd: number): boolean {
-  const { start, end } = clauseBounds(text, matchStart);
-  const clause = text.slice(start, end);
-  const relStart = matchStart - start;
-  const relEnd = matchEnd - start;
-  // "필요 없는 성형"처럼 부정 수식이 바로 앞에 붙은 경우만 앞쪽 면제.
-  if (PRE_NEGATION.test(clause.slice(0, relStart))) return true;
-  NEGATION_CUES.lastIndex = 0;
-  for (const cue of clause.matchAll(NEGATION_CUES)) {
-    const cueStart = cue.index ?? 0;
-    // 단서는 위반 표현 뒤에 와야 한다. "나이 추정하지 않"처럼 단서가
-    // 매칭 끝부분과 겹치는 경우(cueStart < relEnd)도 허용하되,
-    // 매칭 시작보다 앞에 있는 단서("부담 없이 필러")는 면제하지 않는다.
-    if (cueStart < relStart) continue;
-    if (cueStart - relEnd > 16) continue;
-    const between = clause.slice(relEnd, cueStart);
-    if (RECOMMENDATION_BETWEEN.test(between)) continue;
-    return true;
-  }
-  return false;
-}
+// 금지어에 직접 붙는 부정 서술만 허용한다. 다른 절의 부정어는
+// 앞선 권유를 면제하지 않으며 각 금지어를 독립적으로 검사한다.
+const DIRECT_NEGATION = /^\s*(?:은|는|을|를|이|가|도)?\s*(?:(?:필요(?:가)?\s*없|(?:보장|단정|판단)할\s*수\s*없)(?:어요|습니다|어|다|고)|(?:권유|추천|권|추정|단정|보장)?하지\s*않(?:아요|습니다|아|는다|고|을게요)|보장\s*못(?:해요|합니다)|하지\s*마세요|금지(?:예요|입니다))(?=$|[\s.,!?。])/;
 
 /** 제로폭·제어문자 제거 + NFC 정규화 (자모 분리·제로폭 우회 차단). */
 function normalizeForPolicy(text: string): string {
@@ -99,8 +57,8 @@ export function unsafeReasons(text: string): UnsafeReason[] {
   for (const { reason, pattern } of UNSAFE_PATTERNS) {
     pattern.lastIndex = 0;
     for (const m of normalized.matchAll(pattern)) {
-      const at = m.index ?? 0;
-      if (isNegated(normalized, at, at + m[0].length)) continue;
+      const suffix = normalized.slice((m.index ?? 0) + m[0].length);
+      if (DIRECT_NEGATION.test(suffix)) continue;
       reasons.add(reason);
       break;
     }
@@ -121,11 +79,11 @@ export const CONTENT_SAFETY_PROMPT =
 // region은 관찰 부위, category는 행동 종류다. makeup 제외는 메이크업
 // 행동만 제거하고 눈·볼 등 부위 관찰과 촬영 조언은 유지한다.
 const CATEGORY_KEYWORDS: { category: ActionCategory; pattern: RegExp }[] = [
-  { category: "lip", pattern: /립스틱|립밤|립\s*컬러|립\s*제품|립을\s*(바르|발라)|틴트|입술(에|을)?\s*(바르|발라|색|컬러|제품)/ },
-  { category: "makeup", pattern: /메이크업|화장|파운데이션|쿠션|컨실러|블러셔|블러쉬|볼터치|치크|아이라인|아이라이너|마스카라|섀도|하이라이터|셰이딩|컨투어링|베이스\s*(메이크업|를\s*바르)|프라이머|파우더를\s*바르|색조|톤업\s*크림|비비\s*크림|BB\s*크림/i },
-  { category: "brow", pattern: /눈썹[^.。\n]{0,6}(정리|다듬|그리|채우|빗|염색)|브로우/ },
-  { category: "hair", pattern: /앞머리|옆머리|머리카락|헤어|가르마|묶|드라이|고데기|볼륨을\s*살리|머리(를)?\s*(넘기|넘겨|걷|정리|말리|묶|빗)|펌을|염색|탈색|미용실/ },
-  { category: "skin", pattern: /보습|수분\s*크림|선크림|자외선|티슈로\s*톡|유분을\s*(닦|눌)|피부\s*결을\s*정돈|세안|로션|토너|에센스|세럼|앰플|각질\s*제거|스크럽|마스크팩/ },
+  { category: "lip", pattern: /립\s*스틱|립\s*밤|립\s*글로스|립\s*라이너|립\s*컬러|립\s*색|립\s*제품|립을\s*(바르|발라)|틴트|입술(에|을)?\s*(바르|발라|색|컬러|제품|채우|물들|덧바|톤|중앙에\s*톡)/ },
+  { category: "makeup", pattern: /메이크업|화장|아이\s*섀도|눈\s*화장|속눈썹\s*\S*붙|파운데이션|쿠션|컨실러|블러셔|블러쉬|볼터치|치크|아이라인|아이라이너|마스카라|섀도|하이라이터|셰이딩|컨투어링|베이스\s*(메이크업|를\s*바르)|프라이머|파우더|색조|톤업\s*크림|비비\s*크림|BB\s*크림/i },
+  { category: "brow", pattern: /눈썹[^.。\n]{0,12}(정리|다듬|그리|채우|채워|빗|염색|펜슬|숱을\s*줄|깎|뽑|올리|올려|내리|내려)|브로우/ },
+  { category: "hair", pattern: /앞머리|옆머리|사이드\s*헤어|머리카락|헤어|가르마|묶|드라이|고데기|볼륨을\s*살리|머리(를)?\s*(넘기|넘겨|걷|정리|말리|묶|빗)|펌을|염색|탈색|미용실/ },
+  { category: "skin", pattern: /스킨\s*케어|보습|수분\s*크림|선크림|자외선|티슈로\s*톡|유분을\s*(닦|눌)|피부\s*결을\s*정돈|세안|로션|토너|에센스|세럼|앰플|각질\s*제거|스크럽|마스크팩/ },
   { category: "fashion", pattern: /상의|하의|옷|착장|목걸이|귀걸이|안경|모자|넥라인|컬러의\s*옷|셔츠|니트|재킷|코트|신발/ },
   { category: "grooming", pattern: /수염|면도|콧털|손톱|그루밍|잔털/ },
 ];
@@ -179,49 +137,17 @@ export function excludedActionCategories(profile: {
   return excluded;
 }
 
-/* ---------- 의미 단위 중복 서명 (region + action) ---------- */
-const ACTION_CONCEPTS: { concept: string; pattern: RegExp }[] = [
-  { concept: "front-hair-open", pattern: /앞머리[^.。\n]{0,14}(걷|넘기|열|비우|옆으로|가르)|이마를\s*(드러내|보이)/ },
-  // F06: 같은 부위라도 동작이 다르면 다른 행동이다.
-  { concept: "side-hair-press", pattern: /(옆머리|사이드\s*헤어)[^.。\n]{0,14}(눌러|붙이|정리|내리)/ },
-  { concept: "side-hair-tuck", pattern: /귀\s*뒤로\s*넘기|(옆머리|사이드\s*헤어)[^.。\n]{0,14}귀\s*뒤/ },
-  { concept: "side-hair-wrap", pattern: /(옆머리|사이드\s*헤어)[^.。\n]{0,14}(감싸|얼굴선|윤곽)/ },
-  { concept: "hair-volume", pattern: /(헤어|머리|뿌리)[^.。\n]{0,10}볼륨|볼륨을\s*살리/ },
-  { concept: "hair-part", pattern: /가르마/ },
-  { concept: "brow-shape", pattern: /눈썹[^.。\n]{0,14}(정리|다듬|그리|채우|빗|산|꼬리)/ },
-  { concept: "eye-line", pattern: /아이라인|눈꼬리[^.。\n]{0,10}(그리|길게|올리)/ },
-  { concept: "lip-color", pattern: /립|틴트|입술[^.。\n]{0,10}(색|컬러|바르)/ },
-  { concept: "skin-shine", pattern: /유분|광택|티슈로\s*톡|파우더/ },
-  { concept: "skin-moisture", pattern: /보습|수분/ },
-  { concept: "cheek-color", pattern: /블러셔|블러쉬|치크|볼에\s*색/ },
-  { concept: "lighting", pattern: /조명|빛\s*(쪽|방향)|창가|역광/ },
-  { concept: "camera-angle", pattern: /카메라|각도|폰을\s*(내리|올리|멀리)|거리/ },
-  { concept: "posture", pattern: /턱을\s*(당기|내리)|고개|자세|어깨/ },
-  { concept: "outfit-color", pattern: /(상의|옷|착장)[^.。\n]{0,12}(컬러|색|톤)/ },
-  { concept: "base-makeup", pattern: /파운데이션|쿠션|컨실러|베이스\s*(메이크업|를\s*바르)|프라이머/ },
-  { concept: "eye-makeup", pattern: /마스카라|섀도|아이라인|아이라이너/ },
-  { concept: "glasses", pattern: /안경/ },
-  { concept: "accessory", pattern: /목걸이|귀걸이/ },
-];
-
-export const normalizeActionText = (s: string): string =>
-  s.toLowerCase().replace(/[\s\p{P}]/gu, "");
-
-/** 텍스트에 등장하는 행동 개념 목록. 부분 겹침 중복 판정에 쓴다. */
-export function actionConcepts(text: string): string[] {
+/** 관찰 필드에 섞인 조언도 검사하되 부위 자체에 대한 관찰은 보존한다. */
+export function excludedAdviceText(text: string, excluded: Set<string>): boolean {
+  if (!excluded.size) return false;
   const normalized = normalizeForPolicy(text);
-  return ACTION_CONCEPTS
-    .filter(({ pattern }) => pattern.test(normalized))
-    .map(({ concept }) => concept);
+  return /추천|권장|사용|바르|발라|바르고|발라도|그리|채우|채워|정리|다듬|눌러|넘기|넘겨|감싸|걷어|묶|입어|입기|골라|선택|바꿔|바꾸|더해|더하|살려|해보|해\s*봐|하세요|해요|좋아요|좋겠|어울려|보세요|하면|할\s*때|적용|연출|씌워|착용|덧칠|닦아|줄여|줄이|가려|가리|올려|올리/.test(normalized) &&
+    inferActionCategories(normalized).some((c) => excluded.has(c));
 }
 
-/**
- * region+action 의미 서명. 알려진 행동 개념이 있으면 개념으로,
- * 없으면 정규화 텍스트로 서명을 만든다. 같은 서명이면 표현이
- * 달라도 같은 조언으로 본다.
- */
+export const normalizeActionText = (s: string): string =>
+  normalizeForPolicy(s).toLowerCase().replace(/[\s\p{P}]/gu, "");
+
 export function actionSignature(region: string | null | undefined, text: string): string {
-  const concepts = actionConcepts(text);
-  const body = concepts.length ? concepts.sort().join("+") : normalizeActionText(text);
-  return `${region ?? "overall"}:${body}`;
+  return (region ?? "") + ":" + normalizeActionText(text);
 }

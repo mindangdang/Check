@@ -71,6 +71,8 @@ import {
   buildLocalAdvice,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
+import { applyContentExclusions, projectContent } from "../../server/src/shared/viral";
+import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
 import { AdvisorPanel } from "./Advisor";
 import {
   verdictTextFor,
@@ -2043,7 +2045,7 @@ export function App() {
     viewingId != null ? (checks.find((c) => c.id === viewingId) ?? null) : null;
 
   const historyAnalysis = useQuery({
-    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision],
+    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision, advicePreferences],
     enabled: !!viewingRecord?.measurementId && !guestSession && !withdrawing,
     queryFn: ({ signal }) => api.getContentAnalysis({
       measurementId: viewingRecord!.measurementId!, revision: viewingRecord!.revision,
@@ -2573,12 +2575,14 @@ export function App() {
     recovered.check.measurementId === display?.measurementId ? recovered : null;
   const categoryEvidence = restored?.categories ?? (viewingRecord ? historyAnalysis.data?.categories
     : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null);
+  const excluded = excludedActionCategories(profile);
+  const visibleAnalysis = restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
+    : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null);
   const sharedAdvice: SharedAdvice = {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
-      : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null),
+    analysis: visibleAnalysis ? applyContentExclusions(visibleAnalysis, profile) : null,
     busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
     error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
@@ -3112,7 +3116,7 @@ export function App() {
               .filter(([key]) => key in VLM_CATEGORY_LABELS)
               .map(([key, item]) => (
               <p key={key} className="evidence">
-                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"}{item.evidence?.trim() ? ` · ${item.evidence}` : ""}
+                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"}{item.evidence?.trim() && !excludedAdviceText(item.evidence, excluded) ? ` · ${item.evidence}` : ""}
               </p>
             ))}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
@@ -3233,6 +3237,7 @@ export function App() {
             <AdvisorPanel
               localAdvice={viewingRecord ? null : session?.advice ?? null}
               shared={sharedAdvice}
+              profile={profile}
               rules={display.evaluation?.rules ?? null}
               stylingOnly={!viewingRecord && !!session?.stylingOnly}
               onFeedback={guestSession || restored || viewingRecord ? undefined : submitFeedback}
@@ -5016,6 +5021,9 @@ export function App() {
               {(() => {
                 const md = modelDiagnostics;
                 const vlm = content?.measurementId === session?.measurementId ? content?.diagnostics : undefined;
+                const projected = vlm?.analysis ? projectContent({
+                  analysis: vlm.analysis, experimental: vlm.experimental ?? undefined,
+                }, profile) : undefined;
                 const ruleScore = session?.result.evaluation?.scoring?.ruleScore ?? session?.result.score ?? null;
                 const vlmScore = vlm?.experimental?.score ?? null;
                 const difference = ruleScore == null || vlmScore == null
@@ -5058,8 +5066,8 @@ export function App() {
                       ["추천 후보 및 제외 사유", JSON.stringify(vlm?.ranking ?? null)],
                       ["차이 (VLM − 규칙)", difference == null ? "-" : String(difference)],
                       ["오류", vlmFailure ? JSON.stringify(vlmFailure) : "-"],
-                      ["관찰 및 평가 근거", vlm?.experimental ? JSON.stringify(vlm.experimental) : "-"],
-                      ["분석 결과", vlm?.analysis ? JSON.stringify(vlm.analysis) : "-"],
+                      ["관찰 및 평가 근거", projected?.experimental ? JSON.stringify(projected.experimental) : "-"],
+                      ["분석 결과", projected?.analysis ? JSON.stringify(projected.analysis) : "-"],
                     ] : [["기록", !visionConfigured ? "VISION_UNAVAILABLE" : content?.busy ? "분석 중" : "아직 VLM 분석 기록이 없어요"]],
                   ],
                   [
