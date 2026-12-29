@@ -64,6 +64,7 @@ import {
 } from "./shared/capture";
 import {
   STYLING_CATEGORY_KEYS,
+  defaultCategoriesForProfile,
   applyRecommendationFeedback,
   normalizeStylingProfile,
   type StylingProfile,
@@ -3778,6 +3779,7 @@ export const Actions = {
         // 무료 실행권은 공급자 요청의 준비가 끝난 뒤에만 예약한다.
         if (!ctx.postgres?.guest) await claim();
         const preferences = {
+          defaultCategories: defaultCategoriesForProfile(profile),
           preferredCategories: profile?.preferredCategories, excludedCategories: profile?.excludedCategories,
           preferredVibes: profile?.preferredVibes, makeupPreference: profile?.makeupPreference,
           availableTimeSeconds: profile?.availableTimeSeconds,
@@ -3821,18 +3823,22 @@ export const Actions = {
         } };
         let analysis = semantic.analysis;
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
-        const experimental = sanitizeExperimentalEvidence(raw.experimental);
+        const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
         const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };
         if (analysis.status !== "unassessable") {
-          const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
+          const capture = applyContentExclusions({
+            ...analysis, topFixes: analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture"),
+          }, profile).topFixes;
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);
-          const requiredCandidates = hasContent({ ...analysis, topFixes: [] }, experimental)
+          // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
+          const otherEvidence = applyContentExclusions({ ...analysis, topFixes: [] }, profile);
+          const requiredCandidates = hasContent(otherEvidence, experimental)
             ? undefined : analysis.topFixes;
           analysis.topFixes = rankFixes(
             [...snapshot.rules, ...analysis.topFixes], trusted, profile, removed, requiredCandidates,

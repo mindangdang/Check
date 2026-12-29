@@ -104,9 +104,9 @@ describe("canonical content analysis (content-1.4.0)", () => {
       expect(validateContentAnalysis(v)).toBeNull();
     }
     // colorHex는 region 라벨만으로는 유지되지 않는다(F10): 추천 문구에
-    // 실제 색상 언급이 있어야 한다.
+    // 대응하는 구체적 색상명이 있어야 한다 (P1 R02).
     const hex = clone(); hex.topFixes[0].region = "outfit";
-    hex.topFixes[0].title = "상의 색상 고르기"; hex.topFixes[0].colorHex = "#B4656F";
+    hex.topFixes[0].title = "뮤트 로즈 상의 고르기"; hex.topFixes[0].colorHex = "#B4656F";
     expect(validateContentAnalysis(hex)?.topFixes[0]?.colorHex).toBe("#B4656F");
     const ungroundedHex = clone(); ungroundedHex.topFixes[0].region = "outfit";
     ungroundedHex.topFixes[0].colorHex = "#B4656F";

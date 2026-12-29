@@ -210,6 +210,8 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
   { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
   { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
+  { file: "Viral.tsx", source: viral, needle: "<b>{item.stylingMethod}</b>", count: 1, why: "Owner P1 Phase 7 — 박스 3 손질법 강조" },
+  { file: "Advisor.tsx", source: advisor, needle: "f.steps.map", count: 1, why: "Owner P1 Phase 7 — 박스 4 제목 다음에 실행 단계 표시" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "<ChallengeCard", count: 1, why: "친구 대결 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "외모정병러를 위한", count: 1, why: "홈 카피" },
