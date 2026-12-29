@@ -102,11 +102,11 @@ export function ViralPanel({ measurementId, advice }: {
         {analysis?.facialInsights?.map((item, i) => validInsights.has(item) && (
           <div key={item.region + "-" + i}>
             <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
-            <p>{item.observation}{item.observation.includes(item.perceivedImpression)
-              ? "" : ` ${item.perceivedImpression}`}</p>
-            <p>{item.recommendationReason}</p>
-            <p>적용 방법 · {item.stylingMethod}</p>
-            <p>{item.expectedVisualEffect}</p>
+            <p>{[...new Set([item.observation, item.perceivedImpression, item.recommendationReason])]
+              .filter((text, index) => index === 0 || (text !== item.recommendedStyle && !item.observation.includes(text)))
+              .join(" ")}</p>
+            <p><b>{item.stylingMethod}</b>{item.expectedVisualEffect === item.recommendedStyle || item.stylingMethod.includes(item.expectedVisualEffect)
+              ? "" : ` ${item.expectedVisualEffect}`}</p>
             <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]}{item.limitations?.trim() ? ` · ${item.limitations}` : ""}</p>
           </div>
         ))}

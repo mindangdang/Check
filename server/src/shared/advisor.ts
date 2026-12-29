@@ -844,6 +844,24 @@ export function topPersonalizedRecommendations(
   return top;
 }
 
+export const LIP_SWATCHES = {
+  mutedRose: [
+    { name: "뮤트 로즈", hex: "#B4656F" },
+    { name: "로즈 베이지", hex: "#C08A7E" },
+    { name: "딥 로즈", hex: "#9E4A56" },
+  ],
+  coral: [
+    { name: "소프트 코랄", hex: "#D97762" },
+    { name: "테라코타", hex: "#B85C48" },
+    { name: "코랄 베이지", hex: "#CE8B6D" },
+  ],
+  rosePink: [
+    { name: "로즈 핑크", hex: "#C26D7C" },
+    { name: "말린 장미", hex: "#A85D68" },
+    { name: "핑크 베이지", hex: "#C48B84" },
+  ],
+};
+
 /** 립 팔레트: 피부·상의 색상 맥락으로 고르는 참고용 후보.
  * 단일 사진으로 퍼스널 컬러를 확정하지 않으며, 조명·디스플레이에
  * 따라 실제 발색이 달라진다. */
@@ -861,11 +879,7 @@ export function lipPaletteFor(
   if (coolDarkOutfit) {
     return {
       family: "채도를 낮춘 로즈",
-      swatches: [
-        { name: "뮤트 로즈", hex: "#B4656F" },
-        { name: "로즈 베이지", hex: "#C08A7E" },
-        { name: "딥 로즈", hex: "#9E4A56" },
-      ],
+      swatches: LIP_SWATCHES.mutedRose.map(swatch => ({ ...swatch })),
       reason:
         "어두운 쿨톤 상의엔 차분한 로즈가 딱이야.",
     };
@@ -873,22 +887,14 @@ export function lipPaletteFor(
   if (warmOutfit || warmSkin) {
     return {
       family: "코랄·테라코타",
-      swatches: [
-        { name: "소프트 코랄", hex: "#D97762" },
-        { name: "테라코타", hex: "#B85C48" },
-        { name: "코랄 베이지", hex: "#CE8B6D" },
-      ],
+      swatches: LIP_SWATCHES.coral.map(swatch => ({ ...swatch })),
       reason:
         "따뜻한 피부 톤과 상의엔 코랄이나 테라코타가 잘 맞아.",
     };
   }
   return {
     family: "로즈 핑크",
-    swatches: [
-      { name: "로즈 핑크", hex: "#C26D7C" },
-      { name: "말린 장미", hex: "#A85D68" },
-      { name: "핑크 베이지", hex: "#C48B84" },
-    ],
+    swatches: LIP_SWATCHES.rosePink.map(swatch => ({ ...swatch })),
     reason:
       "로즈 핑크는 착장에 자연스럽게 녹아들면서 생기도 챙겨줘.",
   };

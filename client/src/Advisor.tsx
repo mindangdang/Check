@@ -9,16 +9,16 @@
  *   실패하면 기본 결과는 그대로 두고 부분 재시도만 제공한다. */
 import { useState } from "react";
 import {
-  tierRecommendations,
+  tierRecommendations, LIP_SWATCHES,
   type AdviceRecommendation,
   type AppearanceAdvice,
   type StylingProfile,
 } from "../../server/src/shared/advisor";
 import {
-  actionSignature, excludedActionCategories, excludedAdviceText, inferActionCategories, isUnsafeText,
+  actionSignature, excludedAction, excludedActionCategories, excludedAdviceText, unsafeUnit,
 } from "../../server/src/shared/contentPolicy";
 import { AdviceRequest, type SharedAdvice } from "./Viral";
-import type { ContentAnalysis } from "../../server/src/shared/viral";
+import { sanitizeColorHex, type ContentAnalysis } from "../../server/src/shared/viral";
 import {
   STYLING_CATEGORY_LABELS,
   type RecommendationFeedbackKind,
@@ -103,7 +103,8 @@ function RecommendationCard({
   const [sending, setSending] = useState(false);
   const pct = evidencePct(rec);
   const swatches = (Array.isArray(rec.colorSwatches) ? rec.colorSwatches : [])
-    .filter((s) => isColorHex(s.hex));
+    .filter(s => isColorHex(s.hex) && Object.values(LIP_SWATCHES).some(group =>
+      group.some(known => known.name === s.name && known.hex === s.hex.toUpperCase())));
   const instructions = [...new Set((Array.isArray(rec.instructions)
     ? rec.instructions : []).map((s) => s.trim()).filter(Boolean))];
   const send = async (kind: RecommendationFeedbackKind) => {
@@ -216,23 +217,28 @@ export function AdvisorPanel({
   const aiAnalysis = shared.analysis;
   // 저장 시점의 규칙 추천과 로컬 폴백에도 현재 제외 설정을 적용한다.
   const excluded = excludedActionCategories(profile);
-  const allowed = (text: string, category?: string) =>
-    !isUnsafeText(text) && !inferActionCategories(text, category).some(c => excluded.has(c));
+  const allowed = (actions: string[], descriptions: string[], category?: string) =>
+    !excludedAction(excluded, category, actions, descriptions);
   const seenFix = new Set<string>();
   const validFixes = (aiAnalysis?.topFixes ?? rules ?? []).flatMap((f) => {
     const steps = [...new Set((f.steps ?? []).map((step) => step.trim()).filter(Boolean))];
     if (!f.title?.trim() || steps.length === 0) return [];
     const key = actionSignature(f.region, [f.title, ...steps].join(" "));
-    if (seenFix.has(key) || !allowed([f.title, f.observation, ...steps, f.expectedVisualEffect].join(" "), f.category)) return [];
+    if (seenFix.has(key) || f.estimatedSeconds > (profile?.availableTimeSeconds ?? Infinity) ||
+        unsafeUnit([f.title, f.observation, ...steps, f.expectedVisualEffect]) ||
+        !allowed([f.title, ...steps], [f.observation, f.expectedVisualEffect], f.category)) return [];
     seenFix.add(key);
-    return [{ ...f, steps }];
+    return [sanitizeColorHex({ ...f, steps })];
   }).slice(0, 3);
   const fixes = aiAnalysis || rules?.length ? validFixes : null;
   const advice = localAdvice;
   const recommendations = ((advice?.recommendations ??
     []) as PersonalizedRecommendation[]).filter((r) =>
-      allowed([r.title, r.reason, r.observation, r.recommendation, r.personalizationReason,
-        ...r.instructions, r.expectedVisualEffect].join(" "), r.category === "outfit" ? "fashion" : r.category)
+      !unsafeUnit([r.title, r.reason, r.observation, r.recommendation, r.personalizationReason,
+        ...r.instructions, r.expectedVisualEffect]) &&
+      allowed([r.title, r.recommendation ?? "", ...r.instructions],
+        [r.reason, r.observation ?? "", r.personalizationReason ?? "", r.expectedVisualEffect],
+        r.category === "outfit" ? "fashion" : r.category)
     ).map((r) => ({
     ...r,
     // priority가 없는 추천도 버려지지 않게 기본값을 채운다
@@ -282,8 +288,8 @@ export function AdvisorPanel({
               <span className="hr-top3-rank">{i + 1}</span>
               <div className="hr-top3-txt">
                 <p className="hr-top3-t1">{f.title}</p>
-                {f.observation?.trim() && <p className="advice-reason hr-top3-t2">{f.observation}</p>}
                 <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
+                {f.observation?.trim() && <p className="advice-reason hr-top3-t2">{f.observation}</p>}
                 {f.expectedVisualEffect?.trim() && <p className="advice-effect">{f.expectedVisualEffect}</p>}
                 {timeLabel(f.estimatedSeconds) && <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>}
                 {isColorHex(f.colorHex) && <span aria-label="추천 색상"><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /> {f.colorHex}</span>}
@@ -334,7 +340,7 @@ export function AdvisorPanel({
         <details className="advice-details">
           <summary>분석 한계 보기</summary>
           <ul className="advice-limitations">
-            {advice.limitations.filter(l => !excludedAdviceText(l, excluded)).map((l) => (
+            {advice.limitations.filter(l => !unsafeUnit([l]) && !excludedAdviceText(l, excluded)).map((l) => (
               <li key={l}>{l}</li>
             ))}
           </ul>
