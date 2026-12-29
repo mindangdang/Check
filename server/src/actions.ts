@@ -3823,14 +3823,16 @@ export const Actions = {
         } };
         let analysis = semantic.analysis;
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
-        const experimental = sanitizeExperimentalEvidence(raw.experimental);
+        const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
         const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
         if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };
         if (analysis.status !== "unassessable") {
-          const capture = analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture");
+          const capture = applyContentExclusions({
+            ...analysis, topFixes: analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture"),
+          }, profile).topFixes;
           analysis.cameraAnalysis.recommendations = [...new Set([
             ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
           ])].slice(0, 6);

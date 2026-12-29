@@ -57,15 +57,29 @@ function normalizeForPolicy(text: string): string {
 
 /** 부정문을 구분한 금지 범주 판정. 위반 범주 목록을 반환한다. */
 export function unsafeReasons(text: string): UnsafeReason[] {
+  return checkUnsafeReasons(text, false);
+}
+
+const PREVIOUS_PATTERNS: typeof UNSAFE_PATTERNS = [
+  ...UNSAFE_PATTERNS.filter(p => p.reason !== "face_shape_defect"),
+  { reason: "face_shape_defect", pattern: /(중안부|하안부|상안부)[^.。\n]{0,10}(길|짧|넓|좁|크|작|결함|단점|등급|문제)|얼굴형[^.。\n]{0,8}(결점|단점|문제|등급)|(긴|짧은|넓은|좁은|큰|작은)\s*얼굴(이|이라|형)|광대가\s*튀어나와서|턱이\s*(길어서|짧아서|없어서)/g },
+];
+
+// 구 1.4 저장본의 원래 유효성 확인에만 사용한다. 표시 전에는 현재 정책을 다시 적용한다.
+export function unsafeInPreviousStorage(text: string): boolean {
+  return checkUnsafeReasons(text, true).length > 0;
+}
+
+function checkUnsafeReasons(text: string, previous: boolean): UnsafeReason[] {
   if (!text) return [];
   const normalized = normalizeForPolicy(text);
   const reasons = new Set<UnsafeReason>();
-  for (const { reason, pattern } of UNSAFE_PATTERNS) {
+  for (const { reason, pattern } of previous ? PREVIOUS_PATTERNS : UNSAFE_PATTERNS) {
     pattern.lastIndex = 0;
     for (const m of normalized.matchAll(pattern)) {
       const suffix = normalized.slice((m.index ?? 0) + m[0].length);
       // 시간 단위에 붙은 조사만 건너뛴다. 같은 문장의 다른 나이 표현은 별도 검사한다.
-      if (m[0] === "동안" && /\d\s*(?:초|분|시간|일|주|개월|년)\s*$/.test(normalized.slice(0, m.index)) &&
+      if (!previous && m[0] === "동안" && /\d\s*(?:초|분|시간|일|주|개월|년)\s*$/.test(normalized.slice(0, m.index)) &&
           DURATION_CONTEXT.test(suffix)) continue;
       if (DIRECT_NEGATION.test(suffix)) continue;
       reasons.add(reason);
@@ -177,9 +191,9 @@ export function excludedAction(
 }
 
 /** 각 필드와 원래 읽는 순서의 결합문 모두 검사한다. */
-export function unsafeUnit(values: readonly (string | null | undefined)[]): boolean {
+export function unsafeUnit(values: readonly (string | null | undefined)[], unsafe = isUnsafeText): boolean {
   const texts = values.filter((value): value is string => typeof value === "string");
-  return texts.some(isUnsafeText) || (texts.length > 1 && isUnsafeText(texts.join(" ")));
+  return texts.some(unsafe) || (texts.length > 1 && unsafe(texts.join(" ")));
 }
 
 export const normalizeActionText = (s: string): string =>

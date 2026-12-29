@@ -10,7 +10,7 @@ import { computeVlmScore, representativeScore, VLM_RUBRIC, VLM_RUBRIC_RULES, VLM
 import {
   ACTION_CATEGORIES, CONTENT_SAFETY_PROMPT, excludedAdviceText, actionSignature,
   excludedAction, excludedActionCategories, inferActionCategory, isUnsafeText,
-  normalizeActionText, unsafeUnit, type ActionCategory,
+  normalizeActionText, unsafeInPreviousStorage, unsafeUnit, type ActionCategory,
 } from "./contentPolicy";
 
 export const CONTENT_SCHEMA_VERSION = "content-1.4.0";
@@ -474,11 +474,11 @@ export function sanitizeColorHex(fix: FixItem): FixItem {
   return rest;
 }
 
-function uniqueInsights(insights: ContentAnalysis["facialInsights"], onDuplicate?: (i: number) => void) {
+function uniqueInsights(insights: ContentAnalysis["facialInsights"], onDuplicate?: (i: number) => void, previous = false) {
   const seenInsights = new Set<string>();
   return insights.filter((insight, i) => {
     const key = JSON.stringify(Object.entries(insight).sort().map(([k, v]) =>
-      [k, k === "stylingMethod" ? methodKey(v) : normalizeActionText(v)]));
+      [k, !previous && k === "stylingMethod" ? methodKey(v) : normalizeActionText(v)]));
     if (seenInsights.has(key)) {
       onDuplicate?.(i);
       return false;
@@ -493,6 +493,13 @@ export function validateContentSemantics(
   context?: AdviceMetricContext | null,
   providerCandidates = false,
 ): ContentSemanticResult {
+  return checkSemantics(input, context, providerCandidates, false);
+}
+
+function checkSemantics(
+  input: ContentAnalysis, context: AdviceMetricContext | null | undefined,
+  providerCandidates: boolean, previous: boolean,
+): ContentSemanticResult {
   const issues: ContentSemanticIssue[] = [];
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
   const warn = (code: ContentSemanticIssue["code"], path: string, message: string) =>
@@ -500,7 +507,7 @@ export function validateContentSemantics(
   const unsafe = (path: string, ...values: (string | null | undefined)[]) => {
     // 필드별로 쪼개면 각 조각은 안전해 보여도 이어 읽으면 위반인 경우
     // (제목 "점수" + 효과 "상승 보장", 단계 분할)를 잡기 위해 합쳐서도 본다.
-    const hit = unsafeUnit(values);
+    const hit = unsafeUnit(values, previous ? unsafeInPreviousStorage : isUnsafeText);
     if (hit) warn("UNSAFE_ADVICE", path, "unsafe unit removed");
     return hit;
   };
@@ -579,9 +586,10 @@ export function validateContentSemantics(
     }
     seenFix.add(key);
     return true;
-  }).map(sanitizeColorHex);
+  });
+  if (!previous) analysis.topFixes = analysis.topFixes.map(sanitizeColorHex);
   analysis.facialInsights = uniqueInsights(analysis.facialInsights, (i) =>
-    warn("DUPLICATE_ACTION_REMOVED", `facialInsights[${i}]`, "duplicate insight removed"));
+    warn("DUPLICATE_ACTION_REMOVED", `facialInsights[${i}]`, "duplicate insight removed"), previous);
   const seenUnlocks = new Set<string>();
   analysis.potentialUnlocks = analysis.potentialUnlocks.filter((u) => {
     const key = JSON.stringify(u);
@@ -747,6 +755,16 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
   return analysis;
 }
 
+// 빈 표식과 근거 부족 안내는 관찰·행동·채점 근거로 세지 않는다.
+const MISSING_EVIDENCE = /근거(?:가|는)?\s*(?:부족|없|불충분)|(?:판단|평가|확인|관찰|표시|식별)(?:하기|할|이|을|은)?\s*(?:수\s*없|어렵|어려|불가|못|안\s*돼)|알\s*수\s*없|정보\s*부족|insufficient|unknown/i;
+const EMPTY_MARKER = /^(?:없음|없어요|해당없음|미확인|미제공|모름|잘안보임|사진참고|판단보류|관찰|근거|추천|조언|(?:정보|관찰|근거|추천|조언|내용|자료|데이터)(?:없음|미제공)|관찰만남겼어요|제외한영역의조언은생략했어요|none|null|undefined|na|placeholder|tbd)$/;
+function hasEvidenceText(value: string): boolean {
+  const normalized = normalizeActionText(value).replace(/[\p{S}\p{Cf}]/gu, "");
+  return /\p{L}/u.test(normalized) && !EMPTY_MARKER.test(normalized) &&
+    value !== EXCLUDED_METHOD_TEXT && value !== DUPLICATE_METHOD_TEXT &&
+    !MISSING_EVIDENCE.test(normalized);
+}
+
 // 태그, 스타일 ID, 한계 안내만으로는 평가 성공을 인정하지 않는다.
 export function hasContent(analysis: ContentAnalysis, experimental?: ContentResult["experimental"]): boolean {
   const camera = analysis.cameraAnalysis;
@@ -754,10 +772,14 @@ export function hasContent(analysis: ContentAnalysis, experimental?: ContentResu
     return !!(analysis.limitations.length || camera.limitations.length ||
       camera.observations.length || camera.recommendations.length);
   }
-  return !!(analysis.currentStyle.evidence.length || analysis.styleRecommendations.length ||
-    analysis.facialInsights.length || analysis.potentialUnlocks.length || analysis.topFixes.length ||
-    camera.observations.length || camera.recommendations.length ||
-    (experimental && Object.values(experimental.categories).some(c => c.level !== null && isValidScoringEvidence(c.evidence))));
+  return analysis.currentStyle.evidence.some(hasEvidenceText) ||
+    analysis.styleRecommendations.some(r => hasEvidenceText(r.reason) && r.actions.some(hasEvidenceText)) ||
+    analysis.facialInsights.some(i => hasEvidenceText(i.observation)) ||
+    analysis.potentialUnlocks.some(u => hasEvidenceText(u.observation) && hasEvidenceText(u.action)) ||
+    analysis.topFixes.some(f => hasEvidenceText(f.observation) && f.steps.some(hasEvidenceText)) ||
+    camera.observations.some(hasEvidenceText) || camera.recommendations.some(hasEvidenceText) ||
+    Object.values(experimental?.categories ?? {}).some(c =>
+      c.level !== null && Number.isInteger(c.level) && c.level >= 0 && c.level <= 10 && isValidScoringEvidence(c.evidence));
 }
 
 /** 확정본은 구조와 의미를 모두 검사하고, 정제 과정에서 바뀌는 입력은 거부한다. */
@@ -790,20 +812,27 @@ export function validateContentAnalysis(
  * 근거 부족이면 level도 null로 둔다(F01). 근거 없는 점수를 복구하지 않는다.
  * 레거시 저장본의 observations/topFixes도 같은 정책으로 격리한다. */
 export function isValidScoringEvidence(evidence: unknown): evidence is string {
+  return validScoreText(evidence, isUnsafeText) && hasEvidenceText(evidence);
+}
+
+function validScoreText(evidence: unknown, unsafe: (value: string) => boolean): evidence is string {
   return typeof evidence === "string" && evidence.length <= 100 && evidence.replace(/[\s\p{P}\p{S}\p{Cf}]/gu, "").length >= 4 &&
-    !/근거(?:가|는)?\s*(?:부족|없|불충분)|(?:판단|평가|확인|관찰|표시|식별)(?:하기|할|이|을|은)?\s*(?:수\s*없|어렵|어려|불가|못|안\s*돼)|알\s*수\s*없|보이지\s*않|정보\s*부족|insufficient|unknown/i.test(evidence) &&
-    !isUnsafeText(evidence);
+    !MISSING_EVIDENCE.test(evidence) && !/보이지\s*않/.test(evidence) && !unsafe(evidence);
 }
 export function sanitizeExperimentalEvidence<T extends {
   categories: Record<string, { level: number | null; evidence: string }>;
   observations?: Record<string, string | null> | null;
   topFixes?: FixItem[] | null;
-}>(experimental: T): T {
-  const categories = Object.fromEntries(Object.entries(experimental.categories).map(
-    ([key, value]) => [key, isValidScoringEvidence(value.evidence)
-      ? value
-      : { ...value, level: null, evidence: value.level === null && !isUnsafeText(value.evidence)
-          ? value.evidence : "판단 근거가 부족해요." }]));
+}>(experimental: T, profile: StylingProfile | null = null): T {
+  const excluded = excludedActionCategories(profile);
+  const categories = Object.fromEntries(Object.entries(experimental.categories).map(([key, value]) => {
+    if (excludedAdviceText(value.evidence, excluded)) {
+      return [key, { level: null, evidence: "제외한 영역의 조언은 생략했어요." }];
+    }
+    if (isValidScoringEvidence(value.evidence)) return [key, value];
+    return [key, { ...value, level: null, evidence: value.level === null && !isUnsafeText(value.evidence)
+      ? value.evidence : "판단 근거가 부족해요." }];
+  }));
   const out: Record<string, unknown> = { ...experimental, categories };
   if (experimental.observations) {
     out.observations = Object.fromEntries(
@@ -956,19 +985,23 @@ export function applyContentExclusions(
   return analysis;
 }
 
+function validEnvelope(result: ContentResult, previous: boolean): boolean {
+  const { analysis, experimental, ranking } = result;
+  const unsafe = previous ? unsafeInPreviousStorage : isUnsafeText;
+  return !!experimental && !!ranking && ranking.selected === analysis.topFixes.length &&
+    ranking.selected <= ranking.generated + ranking.rules && !experimental.observations && !experimental.topFixes &&
+    Object.values(experimental.categories).every(c => !unsafe(c.evidence) &&
+      (c.level === null || (analysis.status !== "unassessable" &&
+        (previous ? validScoreText(c.evidence, unsafe) : isValidScoringEvidence(c.evidence)))));
+}
+
 /** 저장·캐시 경계에서는 현재 버전의 완전한 봉투만 허용한다. */
 export function validateContentResult(
   raw: unknown, context?: AdviceMetricContext | null, issues?: { code: string; path: string }[],
 ): ContentResult | null {
   const parsed = contentResultSchema.safeParse(raw);
-  if (!parsed.success) return null;
-  const { analysis, experimental, ranking } = parsed.data;
-  if (!experimental || !ranking || ranking.selected !== analysis.topFixes.length ||
-      ranking.selected > ranking.generated + ranking.rules || experimental.observations || experimental.topFixes ||
-      Object.values(experimental.categories).some(c => isUnsafeText(c.evidence) ||
-        (c.level !== null && (analysis.status === "unassessable" || !isValidScoringEvidence(c.evidence))))) {
-    return null;
-  }
+  if (!parsed.success || !validEnvelope(parsed.data, false)) return null;
+  const { analysis, experimental } = parsed.data;
   return validateContentAnalysis(analysis, context, issues, experimental) ? parsed.data : null;
 }
 
@@ -987,14 +1020,20 @@ const legacyResult = contentResultSchema.extend({ analysis: legacyAnalysis });
 export function readStoredContent(raw: unknown, context?: AdviceMetricContext | null): ContentResult | null {
   const current = validateContentResult(raw, context);
   if (current) return current;
-  // 구 1.4 봉투는 구조·근거·상태를 그대로 검증한다. 당시 허용된
-  // 모호한 색상만 제거하고 나머지는 현재의 엄격한 검증을 다시 통과해야 한다.
+  // 같은 1.4 버전의 정책 변경분만 변환한다. 기존 계약에서 이미 잘못된
+  // 참조·중복·색상·상태·근거는 복구 대상으로 삼지 않는다.
   const stored = contentResultSchema.safeParse(raw);
-  if (stored.success && stored.data.analysis.schemaVersion === "content-1.4.0" &&
-      stored.data.analysis.topFixes.some(f => f.colorHex) &&
-      stored.data.analysis.topFixes.every(f => !f.colorHex || previouslyGroundedColor(f))) {
-    stored.data.analysis.topFixes = stored.data.analysis.topFixes.map(sanitizeColorHex);
-    return validateContentResult(stored.data, context);
+  if (stored.success) {
+    const { analysis, experimental, ranking } = stored.data;
+    if (!experimental || !ranking || !validEnvelope(stored.data, true) ||
+        analysis.topFixes.some(f => f.colorHex && !previouslyGroundedColor(f))) return null;
+    const previous = checkSemantics(analysis, context, false, true);
+    if (!previous.ok || JSON.stringify(previous.analysis) !== JSON.stringify(analysis)) return null;
+    const cleaned = validateContentSemantics(analysis, context).analysis;
+    return validateContentResult({
+      ...stored.data, analysis: cleaned, experimental: sanitizeExperimentalEvidence(experimental),
+      ranking: { ...ranking, selected: cleaned.topFixes.length },
+    }, context);
   }
   const legacy = legacyResult.safeParse(isRecord(raw) && "analysis" in raw ? raw : { analysis: raw });
   if (!legacy.success) return null;
@@ -1173,8 +1212,8 @@ const CAPTURE_ACTION = /(?:촬영|카메라|렌즈|조명|사진|셀카|플래�
 function actionableFix(fix: Fix): boolean {
   const observation = normalizeActionText(fix.observation);
   const effect = normalizeActionText(fix.expectedVisualEffect);
-  if (!observation || !effect || observation === effect ||
-      /^(?:관찰|근거없음|잘안보임|판단불가|알수없음|사진참고|없음|모름|unknown|none)$/.test(observation)) return false;
+  if (!hasEvidenceText(fix.observation) || !hasEvidenceText(fix.expectedVisualEffect) ||
+      !fix.steps.some(hasEvidenceText) || observation === effect) return false;
   const actions = [fix.title, ...fix.steps];
   if (actions.some(text => CAPTURE_ACTION.test(text) || normalizeActionText(text) === observation)) return false;
   if (actions.every(text => GENERIC_ACTION.test(methodKey(text)))) return false;
