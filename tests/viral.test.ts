@@ -3,10 +3,12 @@ import {
   CONTENT_SCHEMA_VERSION, PHRASE_REGISTRY, STYLE_REGISTRY, TAG_REGISTRY,
   adviceMetricContextHash, buildContentPrompt,
   canonicalAdviceMetricContext, challengeComparable, contentCacheKeyMaterial,
-  deriveTopFixesStatus, monthlyWrapped, pickPhrase, selfGap,
+  deriveTopFixesStatus, monthlyWrapped, pickPhrase, selfGap, readStoredContent,
   validateContentAnalysis, validateContentSemantics,
   type AdviceMetricContext,
 } from "../server/src/shared/viral";
+import { verdictState } from "../server/src/shared/verdict";
+import { isUnsafeText } from "../server/src/shared/contentPolicy";
 import { SHARE_CARD_SPECS } from "../server/src/shared/production";
 
 describe("viral registries", () => {
@@ -43,6 +45,63 @@ describe("canonical content analysis (content-1.4.0)", () => {
     limitations: [],
   };
   const clone = () => structuredClone(valid) as any;
+
+  test("OD-02 관찰에 연결된 강한 한마디와 촬영 품질·신뢰도·점수 경계", () => {
+    for (const observation of [
+      "앞머리가 눈을 가려요", "앞머리가 한쪽으로 쏠려요", "안경이 눈을 가려요",
+      "안경에 빛이 반사돼요", "입술에 각질이 보여요", "립이 입술 밖으로 번져요", "파운데이션이 한쪽에 뭉쳐요",
+    ]) {
+      const v = clone();
+      v.topFixes[0] = { ...fix(1), observation, confidence: "high" };
+      const analysis = validateContentAnalysis(v)!;
+      const strong = verdictState(39, true, analysis);
+      expect(strong.showLowMeme).toBe(true);
+      expect(strong.summary).toBe("밝은 톤");
+      expect(strong.reaction).toBeTruthy();
+      expect(strong.reaction).not.toEqual(verdictState(40, true, analysis).reaction);
+      const stored = {
+        analysis,
+        ranking: { generated: 3, rules: 0, selected: 3, removed: [] },
+        experimental: { categories: Object.fromEntries(["harmony", "skin", "styling", "vibe"]
+          .map(key => [key, { level: 5, evidence: "사진에서 보이는 상태" }])) },
+      };
+      expect(verdictState(39, true, readStoredContent(stored)?.analysis ?? null)).toEqual(strong);
+      const legacy = { ...v, schemaVersion: "content-1.3.0" };
+      expect(verdictState(39, true, readStoredContent(legacy)?.analysis ?? null)).toEqual(strong);
+      expect(verdictState(49, true, analysis).showLowMeme).toBe(true);
+      expect(verdictState(50, true, analysis).showLowMeme).toBe(false);
+      expect(verdictState(54, true, analysis).reaction).toEqual(verdictState(40, true, analysis).reaction);
+      for (const score of [55, 64, 69, 70, 85]) expect(verdictState(score, true, analysis).reaction).toBeUndefined();
+      expect(verdictState(20, false, analysis).showLowMeme).toBe(false);
+      analysis.topFixes[0]!.confidence = "medium";
+      expect(verdictState(20, true, analysis).showLowMeme).toBe(false);
+    }
+    const v = clone();
+    v.cameraAnalysis = { ...v.cameraAnalysis, verdict: "camera_likely", observations: ["조명이 렌즈에 반사돼요"] };
+    expect(verdictState(20, true, validateContentAnalysis(v)).showLowMeme).toBe(true);
+    expect(verdictState(20, true, null).showLowMeme).toBe(false);
+    v.cameraAnalysis.verdict = "mixed_factors";
+    v.topFixes[0] = { ...fix(1), observation: "안경 위로 앞머리가 겹쳐요", confidence: "high" };
+    expect(verdictState(20, true, validateContentAnalysis(v)).reaction).toContain("머리");
+    for (const observation of [
+      "안경", "립을 바르면 번져요", "앞머리가 가려진 듯해요", "안경에 빛이 반사되지 않아요",
+      "앞머리 정리. 눈에 빛이 비쳐요", "조명이 눈을 가리지 않아요",
+    ]) {
+      v.topFixes[0] = { ...fix(1), observation, confidence: "high" };
+      expect(verdictState(20, true, validateContentAnalysis(v)).showLowMeme).toBe(false);
+    }
+  });
+
+  test("신규 분석의 구형 밈과 안전 위반은 항목 단위로 제거", () => {
+    const v = clone();
+    const banned = ["딸깍", "거제 야호", "야르", "밤티", "나가지 마", "집에 있으셈", "꼭 나가야됨?", "개똥손", "시술 함?", "아파 보여요"];
+    for (const text of banned) {
+      expect(isUnsafeText(text)).toBe(true);
+      v.currentStyle.evidence = ["밝은 톤", text];
+      expect(validateContentSemantics(v).analysis.currentStyle.evidence).toEqual(["밝은 톤"]);
+    }
+    for (const p of PHRASE_REGISTRY) expect(isUnsafeText(p.text)).toBe(false);
+  });
 
   test("유효 응답 통과 (complete=3)", () => expect(validateContentAnalysis(valid)).not.toBeNull());
   test("현재 버전의 topFixesStatus 누락 거부, 길이에서 파생", () => {
@@ -127,6 +186,14 @@ describe("canonical content analysis (content-1.4.0)", () => {
   });
   test("프롬프트: 점수 상승 계약 없음, 상태 계약 명시", () => {
     const prompt = buildContentPrompt("nerd", null);
+    for (const guest of [false, true]) {
+      const userPrompt = buildContentPrompt("nerd", null, guest);
+      expect(userPrompt).toContain("밈은 앱에서 따로 붙여");
+      expect(userPrompt).toContain("헤어, 안경, 메이크업, 입술 표현, 조명");
+      expect(userPrompt).toContain("주접, 속어, 농담");
+      expect(userPrompt).not.toContain("개씹상타치");
+      expect(userPrompt).not.toContain("립밤 하나면");
+    }
     expect(prompt).not.toContain("expectedScoreGain");
     expect(prompt).not.toContain("totalExpectedScoreGain");
     expect(prompt).toContain("analysis.status는 assessable");

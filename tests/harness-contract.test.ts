@@ -210,7 +210,7 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: "무료 체험 동의 철회 및 임시 결과 삭제", count: 1, why: "Owner 요청으로 회원 기록과 분리된 체험 동의 철회" },
   { file: "App.tsx", source: app, needle: "더 자세히 알고 싶다면?", count: 1, why: "게스트 회원가입 안내 단일 표시" },
   { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
-  { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
+  { file: "Viral.tsx", source: viral, needle: "사진 속 한 끗, 이렇게 살려봐", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
   { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
   { file: "Viral.tsx", source: viral, needle: "<b>{item.recommendedStyle}</b>", count: 1, why: "Owner C-5 — 박스 3 추천 변화 강조" },
   { file: "Viral.tsx", source: viral, needle: "<p>{item.stylingMethod}</p>", count: 1, why: "Owner C-5 — 추천 변화 아래에 구체적 손질법 표시" },
@@ -218,7 +218,8 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "Advisor.tsx", source: advisor, needle: 'className="hr-top3-time"', count: 1, why: "Owner D-1 — 두 추천 경로에서 제목 옆에 시간 표시" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "<ChallengeCard", count: 1, why: "친구 대결 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
-  { file: "App.tsx", source: app, needle: "외모정병러를 위한", count: 1, why: "홈 카피" },
+  { file: "App.tsx", source: app, needle: "오늘 나 이대로 나가도 됨?", count: 1, why: "Owner W3 홈 핵심 카피" },
+  { file: "App.tsx", source: app, needle: "외모정병러를 위한 데일리 외모체크 앱.", count: 1, why: "Owner W3 제품 소개" },
   { file: "App.tsx", source: app, needle: "외모 체크하기", count: 1, why: "홈 CTA" },
   { file: "App.tsx", source: app, needle: "갤러리에서 고르기", count: 1, why: "홈 갤러리 CTA" },
 ];
@@ -290,7 +291,7 @@ describe("하네스: 필수 요소 manifest (누락·무단 삭제·중복 선�
   }
   test("위반 케이스를 실제로 잡는다 (사진 슬롯 삭제/박스 중복)", () => {
     expect(countOccurrences(app.replace("hr-verdict-photo", ""), "className=\"hr-verdict-photo\"")).toBe(0);
-    expect(countOccurrences(viral + viral, "봉인 해제하면 폼 미침")).toBe(2);
+    expect(countOccurrences(viral + viral, "사진 속 한 끗, 이렇게 살려봐")).toBe(2);
   });
 });
 

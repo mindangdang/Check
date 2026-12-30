@@ -33,19 +33,18 @@ const themeSource = readFileSync(
 
 describe("점수별 한 문장 평가", () => {
   test("구간 경계가 정확하다", () => {
-    expect(verdictBandFor(100).key).toBe("97-100");
-    expect(verdictBandFor(97).key).toBe("97-100");
-    expect(verdictBandFor(96).key).toBe("93-96");
-    expect(verdictBandFor(85).key).toBe("85-92");
-    expect(verdictBandFor(84).key).toBe("75-84");
-    expect(verdictBandFor(65).key).toBe("65-74");
-    expect(verdictBandFor(64).key).toBe("50-64");
-    expect(verdictBandFor(49).key).toBe("0-49");
-    expect(verdictBandFor(0).key).toBe("0-49");
+    for (const [min, max] of [[0, 39], [40, 54], [55, 69], [70, 84], [85, 100]] as const) {
+      for (let score = min; score <= max; score++) {
+        expect(verdictBandFor(score).key).toBe(min + "-" + max);
+      }
+    }
+    expect(verdictBandFor(84.5).key).toBe("85-100");
+    expect(verdictBandFor(-1).key).toBe("0-39");
+    expect(verdictBandFor(101).key).toBe("85-100");
   });
 
   test("구간마다 남/여 각각 15개 이상, 중복·모욕 표현 없음", () => {
-    const banned = ["못생", "추남", "추녀", "역겹", "혐오", "돼지", "뚱뚱"];
+    const banned = ["못생", "추남", "추녀", "역겹", "혐오", "돼지", "뚱뚱", "딸깍", "거제 야호", "야르", "밤티"];
     for (const band of VERDICT_BANDS) {
       const pool = VERDICT_POOLS[band.key];
       expect(pool).toBeDefined();
@@ -57,22 +56,30 @@ describe("점수별 한 문장 평가", () => {
           for (const b of banned) expect(t).not.toContain(b);
         }
       }
-      // 남/여 전용 풀 존재
+      // OD-01 승인 전에는 여성 문구와 기존 남성 문구를 분리한다.
       expect(pool?.male.length).toBeGreaterThan(0);
-      expect(pool?.female.length).toBeGreaterThan(0);
+      expect(pool?.female).toEqual([]);
+      expect(verdictPoolFor(band.min, "female")).toEqual(verdictPoolFor(band.min, null));
+      const input = { score: band.min, measurementId: "m-1" };
+      expect(verdictTextFor({ ...input, gender: "female" })).toBe(verdictTextFor({ ...input, gender: null }));
       expect(pool?.common.length).toBeGreaterThan(0);
     }
   });
 
-  test("요구 예시 문구가 풀에 있다", () => {
-    expect(verdictPoolFor(98, "female")).toContain("오늘 쥰내 예쁨~");
+  test("교정 3회차의 주접과 데드팬, 근거 없는 부위 평가 차단", () => {
+    expect(verdictPoolFor(98, "female")).toContain("요이~ 친구 오늘 와꾸 개씹상타치");
     expect(verdictPoolFor(88, "male")).toContain("오늘 좀 느좋인데?");
-    expect(verdictPoolFor(55, "female")).toContain(
-      "오늘 느좋력 업데이트 필요함",
-    );
-    expect(verdictPoolFor(30, "male")).toContain(
-      "오늘 조명부터 다시 협상하자",
-    );
+    expect(verdictPoolFor(55, "female")).toContain("응. 나가도 됨.");
+    expect(verdictPoolFor(40, "male")).toContain("너 거울 진짜 좋아한다");
+    expect(verdictPoolFor(30, "male")).toContain("한 장 더. 빨리.");
+    for (const band of VERDICT_BANDS) {
+      for (const phrase of verdictPoolFor(band.min, "male")) {
+        expect(phrase).not.toMatch(/앞머리|립|입술|피부|안경|조명|시술|외출 포기|나가지 마/);
+      }
+    }
+    for (const score of [0, 55, 100]) {
+      expect(verdictTextFor({ score, gender: null, reliableCapture: false })).not.toMatch(/상타치|존잘|쌉구림|에바/);
+    }
   });
 
   test("measurementId+구간 고정: 재조회·공유 동일, 구간 변경 시만 갱신 가능", () => {
@@ -81,7 +88,7 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictTextFor(input)).toBe(a);
     expect(verdictTextFor({ ...input, score: 90 })).toBe(a); // 같은 구간
     const otherBand = verdictTextFor({ ...input, score: 70 });
-    expect(MEME_VERDICTS["65-74"]).toContain(otherBand);
+    expect(MEME_VERDICTS["70-84"]).toContain(otherBand);
     expect(otherBand).not.toBe(a);
   });
 

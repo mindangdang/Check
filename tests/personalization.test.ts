@@ -452,7 +452,9 @@ describe("Luna", () => {
   test("standalone Vision: prompt 전달과 응답 schema validation 유지", async () => {
     const originalFetch = globalThis.fetch;
     let requestBody = "";
+    let calls = 0;
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls++;
       requestBody = String(init?.body ?? "");
       return new Response(
         JSON.stringify({
@@ -482,6 +484,9 @@ describe("Luna", () => {
         timeout_secs: 20,
       });
       expect(out).toEqual({ ok: true });
+      expect(calls).toBe(1);
+      expect(JSON.parse(requestBody).max_completion_tokens).toBe(2000);
+      expect(requestBody).toContain("밈은 앱에서 따로 붙여");
       expect(requestBody).toContain("추구미:");
       expect(requestBody).toContain("nerd");
 

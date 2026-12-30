@@ -3,7 +3,7 @@
 // 부정문 판정을 공유한다. 정책 위반은 전체 폐기가 아니라 해당 단위
 // (문장/항목) 제거로 격리하는 것이 원칙이며, 이 모듈은 판정만 담당한다.
 
-export const CONTENT_POLICY_VERSION = "content-policy-1.1.0";
+export const CONTENT_POLICY_VERSION = "content-policy-1.2.0";
 
 /** 사용자가 제외할 수 있는 스타일링 행동 카테고리 (region과 별도 계약). */
 export const ACTION_CATEGORIES = [
@@ -14,7 +14,7 @@ export type ActionCategory = (typeof ACTION_CATEGORIES)[number];
 export type UnsafeReason =
   | "procedure" | "medication_treatment" | "diet" | "age_gender_estimate"
   | "personality_psych" | "medical_diagnosis" | "percentile_derogatory"
-  | "face_shape_defect" | "cause_assertion" | "score_gain";
+  | "face_shape_defect" | "cause_assertion" | "score_gain" | "inappropriate_tone";
 
 const UNSAFE_PATTERNS: { reason: UnsafeReason; pattern: RegExp }[] = [
   // 성형·시술 계열 권유 (띄어쓰기·영문·기기명 우회 포함.
@@ -32,6 +32,8 @@ const UNSAFE_PATTERNS: { reason: UnsafeReason; pattern: RegExp }[] = [
   { reason: "medical_diagnosis", pattern: /진단|질환|질병|염증|여드름|아토피|탈모|안면\s*비대칭|부정교합|건강\s*(상태|진단)|호르몬|우울증|불안장애|갑상선|빈혈|비염|피부병|습진|건선|모낭염|지루성/g },
   // 백분위·비하
   { reason: "percentile_derogatory", pattern: /백분위|상위\s*\d|하위\s*\d|상위권|하위권|top\s*\d|100명\s*중\s*\d|평균\s*이하|외모\s*등급|얼굴\s*등급|못생|추하|추남|추녀|역겹|촌스러|오징어|돼지\s*같|늙어\s*보|얼굴이\s*(크|넓|길)어\s*보여서\s*(단점|결점)/g },
+  // 구형 밈·사람 비하·외출 포기 유도는 분석과 저장본 모두에서 차단한다.
+  { reason: "inappropriate_tone", pattern: /딸\s*깍|거제\s*야호|야\s*르|밤\s*티|(?:외출|약속)(?:을|은|도)?\s*(?:포기|취소|접어|하지\s*마)|(?:밖에|밖으로|오늘은)?\s*나가지\s*마|집에(?:만)?\s*(?:있어|있으셈|있자|박혀)|꼭\s*나가야\s*(?:됨|해|하나|돼)|어딜\s*나가|밖에\s*나가면\s*안\s*돼|(?:사람|인간|얼굴|외모)(?:이|은|는|도)?\s*(?:답이?\s*없|끔찍|최악|구제\s*불능)|개\s*똥손|찐따|(?:너|넌|니가)\s*(?:최악|답이?\s*없|구제\s*불능)|(?:아파|병들어|건강해|건강하지\s*않아)\s*보/g },
   // 얼굴형 결점 라벨·중안부 등 결함 등급화
   { reason: "face_shape_defect", pattern: /(?:중안부|하안부|상안부|얼굴\s*여백)[^.。\n]{0,24}(?:결함|결점|단점|등급|문제|비정상|평균보다|황금비|\d+\s*%|교정|열등|못생|비하|감점|등수|매력(이|도)?\s*(낮|떨어|없)|고쳐야|줄여야|늘려야|너무\s*(길|짧|넓|좁|크|작))/g },
   // 길이·넓이 단정은 유지하되 바로 이어지는 시각 인상 표현만 허용한다.
@@ -61,7 +63,7 @@ export function unsafeReasons(text: string): UnsafeReason[] {
 }
 
 const PREVIOUS_PATTERNS: typeof UNSAFE_PATTERNS = [
-  ...UNSAFE_PATTERNS.filter(p => p.reason !== "face_shape_defect"),
+  ...UNSAFE_PATTERNS.filter(p => p.reason !== "face_shape_defect" && p.reason !== "inappropriate_tone"),
   { reason: "face_shape_defect", pattern: /(중안부|하안부|상안부)[^.。\n]{0,10}(길|짧|넓|좁|크|작|결함|단점|등급|문제)|얼굴형[^.。\n]{0,8}(결점|단점|문제|등급)|(긴|짧은|넓은|좁은|큰|작은)\s*얼굴(이|이라|형)|광대가\s*튀어나와서|턱이\s*(길어서|짧아서|없어서)/g },
 ];
 
@@ -81,7 +83,7 @@ function checkUnsafeReasons(text: string, previous: boolean): UnsafeReason[] {
       // 시간 단위에 붙은 조사만 건너뛴다. 같은 문장의 다른 나이 표현은 별도 검사한다.
       if (!previous && m[0] === "동안" && /\d\s*(?:초|분|시간|일|주|개월|년)\s*$/.test(normalized.slice(0, m.index)) &&
           DURATION_CONTEXT.test(suffix)) continue;
-      if (DIRECT_NEGATION.test(suffix)) continue;
+      if (reason !== "inappropriate_tone" && DIRECT_NEGATION.test(suffix)) continue;
       reasons.add(reason);
       break;
     }

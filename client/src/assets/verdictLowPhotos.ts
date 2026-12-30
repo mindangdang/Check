@@ -1,5 +1,5 @@
 // 팩폭 사진 분류 레지스트리와 선택 로직 (Owner 지시 2026-12-27).
-// 점수대 저(0-64)/중(65-84)/고(85-100) × 대상 남자용/여자용/공통 9개 분류.
+// 점수대 저(0-49)/중(50-84)/고(85-100) × 대상 남자용/여자용/공통 9개 분류.
 // 분류 기준: 사진에 잘생김·남자(미남·아저씨 포함) 언급이 있으면 남자용,
 // 예쁨·여자(아줌마 포함) 언급이 있으면 여자용, 그 외 공통.
 // 전체 분류표와 근거는 docs/VERDICT-PHOTOS.md.
@@ -29,7 +29,7 @@ const M = VERDICT_MID_PHOTOS;
 const H = VERDICT_HIGH_PHOTOS;
 
 export const VERDICT_PHOTO_ENTRIES: VerdictPhotoEntry[] = [
-  // 저득점 (0-64) 16장: 남자용 0 · 여자용 1 · 공통 15
+  // 저득점 (0-49) 16장: 남자용 0 · 여자용 1 · 공통 15
   { id: "L1", tier: "low", audience: "common", label: "줴줴이야 고양이", src: L[0] as string },
   { id: "L2", tier: "low", audience: "common", label: "뭘 본 건진 모르겠지만 일단 눈부터 씻자", src: L[1] as string },
   { id: "L3", tier: "low", audience: "common", label: "엉엉슨한 상황", src: L[2] as string },
@@ -46,7 +46,7 @@ export const VERDICT_PHOTO_ENTRIES: VerdictPhotoEntry[] = [
   { id: "L14", tier: "low", audience: "female", label: "내가 예뻐야할 이유가 없음", src: L[13] as string },
   { id: "L15", tier: "low", audience: "common", label: "ugly → unhappy", src: L[14] as string },
   { id: "L16", tier: "low", audience: "common", label: "정말 끝까지 못생긴 것 같아", src: L[15] as string },
-  // 중간 (65-84) 4장: 남자용 1 · 여자용 0 · 공통 3
+  // 중간 (50-84) 4장: 남자용 1 · 여자용 0 · 공통 3
   { id: "M1", tier: "mid", audience: "common", label: "얼굴은 구경하는 맛이 있긴 하지만 85년쯤 보면 질릴 외모", src: M[0] as string },
   { id: "M2", tier: "mid", audience: "common", label: "따까리라고 불러 주십시오", src: M[1] as string },
   { id: "M3", tier: "mid", audience: "male", label: "저렇게 잘생긴 남자는 죄가 있을 수가 없죠", src: M[2] as string },
@@ -67,23 +67,30 @@ export const VERDICT_PHOTO_ENTRIES: VerdictPhotoEntry[] = [
 
 export function verdictPhotoTier(score: number): VerdictPhotoTier {
   const s = Math.max(0, Math.min(100, Math.round(score)));
-  return s <= 64 ? "low" : s <= 84 ? "mid" : "high";
+  return s <= 49 ? "low" : s <= 84 ? "mid" : "high";
 }
 
 /** 점수대 + 사용자 성별 풀에서 measurementId 해시로 결정론적으로 한 장 고른다.
- * 남 → 남자용+공통, 여 → 여자용+공통, 성별 미설정 → 공통만.
- * 같은 측정·같은 성별이면 재렌더링·재조회해도 같은 사진이다. */
+ * 남 → 남자용+공통, 여·미설정 → 공통만 (여성 전용 문구 PENDING_OWNER).
+ * 촬영 품질·관찰 근거가 부족하면 중간 구간을 사용한다. */
 export function verdictPhotoFor(
   score: number,
   measurementId?: string | null,
   gender?: "male" | "female" | null,
+  context?: { reliableCapture: boolean; showLowMeme: boolean },
 ): string | null {
-  const tier = verdictPhotoTier(score);
+  const requested = verdictPhotoTier(score);
+  const tier = !context?.reliableCapture || (requested === "low" && !context.showLowMeme)
+    ? "mid" : requested;
+  // 원본 분류는 유지하고 저점은 반응 짤만 허용한다. H4는 성별 비하로 제외한다.
+  const reactions = ["L1", "L3", "L4", "L6", "L8"];
+  const audience = gender === "male" ? "male" : "common";
   const pool = VERDICT_PHOTO_ENTRIES.filter(
-    (e) => e.tier === tier && (e.audience === "common" || e.audience === gender),
+    (e) => e.id !== "H4" && e.tier === tier && (e.audience === "common" || e.audience === audience) &&
+      (tier !== "low" || reactions.includes(e.id)),
   );
   if (pool.length === 0) return null;
-  const seed = `${measurementId ?? "legacy"}|${tier}|${gender ?? "common"}|verdict-photo`;
+  const seed = `${measurementId ?? "legacy"}|${tier}|${audience}|verdict-photo`;
   let h = 0x811c9dc5;
   for (let i = 0; i < seed.length; i++) { h ^= seed.charCodeAt(i); h = Math.imul(h, 0x01000193); }
   return (pool[(h >>> 0) % pool.length] as VerdictPhotoEntry).src;

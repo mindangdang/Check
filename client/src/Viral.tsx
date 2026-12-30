@@ -96,7 +96,7 @@ export function ViralPanel({ measurementId, advice }: {
   // 실제 flex 컨테이너(.hr-viral-panel)를 유지한다. docs/RETROSPECTIVE-2026-12-27.md
   return (
     <section aria-label="바이럴 콘텐츠" className="hr-viral-panel">
-      <NumCard num={3} title="숨은 느좋력 찾기" sub="봉인 해제하면 폼 미침, 진짜로"
+      <NumCard num={3} title="숨은 느좋력 찾기" sub="사진 속 한 끗, 이렇게 살려봐"
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
         {analysis?.facialInsights?.map((item, i) => validInsights.has(item) && (
