@@ -87,6 +87,19 @@ const FEEDBACK_OPTIONS: { kind: RecommendationFeedbackKind; label: string }[] = 
   { kind: "exclude", label: "안 받고 싶어요" },
 ];
 
+function AdviceHeading({ rank, title, seconds }: {
+  rank?: number;
+  title: string;
+  seconds?: number | null;
+}) {
+  const time = timeLabel(seconds);
+  return <div className="hr-top3-head">
+    {rank != null && <span className="hr-top3-rank">{String(rank).padStart(2, "0")}</span>}
+    <p className="hr-top3-t1">{title}</p>
+    {time && <span className="hr-top3-time">{time}</span>}
+  </div>;
+}
+
 function RecommendationCard({
   rec,
   rank,
@@ -127,9 +140,8 @@ function RecommendationCard({
   }
   return (
     <article className="advice-rec hr-top3-item">
-      {rank != null && <span className="hr-top3-rank">{rank}</span>}
+      <AdviceHeading rank={rank} title={rec.title} seconds={rec.estimatedTimeSeconds} />
       <div className="hr-top3-txt">
-        <p className="hr-top3-t1">{rec.title}</p>
         <p className="advice-meta hr-top3-meta">
           {recommendationCategoryLabel(rec.category)}
           {rec.targetRegion ? ` · ${rec.targetRegion}` : ""}
@@ -138,15 +150,16 @@ function RecommendationCard({
         <p className="advice-personal">{rec.personalizationReason}</p>
       ) : null}
       {rec.reason ? <p className="advice-reason hr-top3-t2">{rec.reason}</p> : null}
-      {instructions.length > 0 && (
+      {instructions.length > 0 && <>
+        <b className="hr-top3-label">이렇게 해봐요</b>
         <ol className="advice-steps">
           {instructions.map((s) => (
             <li key={s}>{s}</li>
           ))}
         </ol>
-      )}
+      </>}
       {rec.expectedVisualEffect ? (
-        <p className="advice-effect">{rec.expectedVisualEffect}</p>
+        <p className="advice-effect"><b>기대 효과</b> {rec.expectedVisualEffect}</p>
       ) : null}
       {swatches.length > 0 && (
         <div className="swatches" aria-label="추천 컬러">
@@ -192,11 +205,6 @@ function RecommendationCard({
           </div>
         ))}
       </div>
-      {rec.estimatedTimeSeconds != null && (
-        <span className="hr-top3-time">
-          {timeLabel(rec.estimatedTimeSeconds)}
-        </span>
-      )}
     </article>
   );
 }
@@ -285,13 +293,12 @@ export function AdvisorPanel({
           {fixes.length===0 && aiAnalysis && <p className="evidence">디테일이 잘 안 보여요. 빛이 얼굴에 고르게 닿을 때 다시 찍어봐요.</p>}
           {fixes.map((f, i) => (
             <article key={actionSignature(f.region, [f.title, ...f.steps].join(" "))} className="advice-rec hr-top3-item">
-              <span className="hr-top3-rank">{i + 1}</span>
+              <AdviceHeading rank={i + 1} title={f.title} seconds={f.estimatedSeconds} />
               <div className="hr-top3-txt">
-                <p className="hr-top3-t1">{f.title}</p>
-                <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
                 {f.observation?.trim() && <p className="advice-reason hr-top3-t2">{f.observation}</p>}
-                {f.expectedVisualEffect?.trim() && <p className="advice-effect">{f.expectedVisualEffect}</p>}
-                {timeLabel(f.estimatedSeconds) && <p className="advice-evidence-line">{timeLabel(f.estimatedSeconds)}</p>}
+                <b className="hr-top3-label">이렇게 해봐요</b>
+                <ol className="advice-steps">{f.steps.map((st) => <li key={st}>{st}</li>)}</ol>
+                {f.expectedVisualEffect?.trim() && <p className="advice-effect"><b>기대 효과</b> {f.expectedVisualEffect}</p>}
                 {isColorHex(f.colorHex) && <span aria-label="추천 색상"><i style={{ background: f.colorHex, width: 18, height: 18, display: "inline-block" }} /> {f.colorHex}</span>}
                 {onFeedback && feedbackCategoryFor(f) && <div className="row">
                   <button type="button" className="link-btn" onClick={() => void onFeedback(feedbackCategoryFor(f)!, "helpful")}>도움이 됐어요</button>
