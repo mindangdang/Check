@@ -203,6 +203,8 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   // 의미 계약 중심: JSX 줄바꿈·클래스 순서·구현 문자열 차이는 실패로 보지 않는다.
   { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: "hr-today-summary", count: 1, why: "오늘 상태 요약" },
+  { file: "App.tsx", source: app, needle: 'className="hr-hero-verdict">{verdictOf(display)}', count: 1, why: "Owner A — 점수 바로 아래 밈 문구" },
+  { file: "App.tsx", source: app, needle: "rubricLevelTo100(item.level)", count: 1, why: "Owner B — 실제 Luna 항목별 점수" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },
   { file: "App.tsx", source: app, needle: "무료 체험 동의 철회 및 임시 결과 삭제", count: 1, why: "Owner 요청으로 회원 기록과 분리된 체험 동의 철회" },
@@ -210,8 +212,10 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "Viral.tsx", source: viral, needle: "facialInsights?.map", count: 1, why: "Owner 요청으로 박스 3에 이목구비 분석 표시" },
   { file: "Viral.tsx", source: viral, needle: "봉인 해제하면 폼 미침", count: 1, why: "박스 3 숨은 느좋력 찾기 — 중복 선언 금지" },
   { file: "Advisor.tsx", source: advisor, needle: "지금 고칠 것 TOP 3", count: 1, why: "박스 4" },
-  { file: "Viral.tsx", source: viral, needle: "<b>{item.stylingMethod}</b>", count: 1, why: "Owner P1 Phase 7 — 박스 3 손질법 강조" },
-  { file: "Advisor.tsx", source: advisor, needle: "f.steps.map", count: 1, why: "Owner P1 Phase 7 — 박스 4 제목 다음에 실행 단계 표시" },
+  { file: "Viral.tsx", source: viral, needle: "<b>{item.recommendedStyle}</b>", count: 1, why: "Owner C-5 — 박스 3 추천 변화 강조" },
+  { file: "Viral.tsx", source: viral, needle: "<p>{item.stylingMethod}</p>", count: 1, why: "Owner C-5 — 추천 변화 아래에 구체적 손질법 표시" },
+  { file: "Advisor.tsx", source: advisor, needle: "f.steps.map", count: 1, why: "Owner D-1 — 박스 4 추천 이유 다음에 실행 단계 표시" },
+  { file: "Advisor.tsx", source: advisor, needle: 'className="hr-top3-time"', count: 1, why: "Owner D-1 — 두 추천 경로에서 제목 옆에 시간 표시" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "<ChallengeCard", count: 1, why: "친구 대결 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "외모정병러를 위한", count: 1, why: "홈 카피" },
@@ -304,6 +308,7 @@ describe("하네스: 삭제 확정 요소 부활 방지", () => {
 describe("하네스: 결과 화면 순서·간격 계약", () => {
   test("점수/팩폭 사진 → 박스1 → ViralPanel(3) → AdvisorPanel(4) → ChallengeCard 순서", () => {
     const order = [
+      'className="hr-hero-verdict"',
       "className=\"hr-verdict-photo\"",
       "어디서 점수가 오르고 내렸는지",
       "<ViralPanel",

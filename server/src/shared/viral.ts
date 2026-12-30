@@ -14,7 +14,7 @@ import {
 } from "./contentPolicy";
 
 export const CONTENT_SCHEMA_VERSION = "content-1.4.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.7.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-1.8.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -415,7 +415,7 @@ export interface ContentSemanticResult {
   analysis: ContentAnalysis;
 }
 
-const EXCLUDED_METHOD_TEXT = "제외한 영역이라 방법은 생략했어요.";
+export const EXCLUDED_METHOD_TEXT = "제외한 영역이라 방법은 생략했어요.";
 const DUPLICATE_METHOD_TEXT = "지금 고칠 것에서 같은 방법을 안내했어요.";
 
 type FixItem = ContentAnalysis["topFixes"][number];
@@ -1102,10 +1102,11 @@ export function buildContentPrompt(
     "관찰 후보 중 이 사진에서 가장 잘 보이는 연결만 고른다. 전체 균형·여백·윤곽 흐름·세로 인상, 중안부·하안부·인중·눈썹과 눈 사이 간격은 시각 인상으로만 다룬다.",
     "눈매 방향·눈꼬리·개방감·눈가 음영, 눈썹 모양·두께·밀도·꼬리와 눈매의 조화, 콧대·코끝 윤곽과 빛, 입술 윤곽·볼륨·색·입꼬리, 볼·광대 볼륨과 헤어 연결, 턱선 가시성과 하부 실루엣을 살핀다.",
     "피부의 붉은기·톤 균일성·표면 질감·광택·건조해 보이는 부분, 가르마·앞머리·헤어라인·옆머리·볼륨과 얼굴 프레이밍, 메이크업·의상 색·액세서리·분위기 일관성도 후보로 삼는다. 전부 나열하거나 예시를 복사하지 않는다.",
-    "facialInsights는 숨은 매력 찾기. 충분하면 3~5개, 부족하면 실제 개수만. 서로 다른 관찰을 우선하고 같은 부위도 독립적인 포인트면 살린다. 빈 칭찬·억지 약점·같은 행동의 말 바꾸기는 빼고 이미 좋은 점은 유지해도 된다.",
-    "각 항목은 region(eye·brow·nose·lip·contour·jaw·cheek·hair·skin·underEye 중 실제 부위), observation(보이는 디테일과 주변 연결), perceivedImpression(시각 인상만), recommendedStyle(살릴 매력), recommendationReason(지금 어떻게 살아나거나 가려지는지), stylingMethod(유지·강조할 구체적 방법), expectedVisualEffect(그 변화), confidence, limitations(촬영 한계), category(행동 종류). 추구미는 관련 있을 때만 연결한다.",
+    "facialInsights는 사진 속 특징을 살려 다른 인상을 만드는 개인별 스타일 제안이다. 눈썹·헤어·눈매 표현·립 컬러·메이크업·안경 등 조절 가능한 요소를 고른다. 칭찬·미용 상식만 나열하거나 결함을 단정하지 않는다. 보이지 않는 특징을 추측하거나 시술·선천적 구조 변경을 권하지 않는다.",
+    "각 항목은 observation(보이는 디테일과 주변 연결)과 perceivedImpression(현재 시각 인상) → recommendedStyle(바꿀 요소와 구체적 형태·방향) → stylingMethod(어디를 어떻게 연출할지) → expectedVisualEffect(예상되는 인상 변화) → recommendationReason(관찰한 특징에 그 변화가 어울리는 이유)를 하나의 제안으로 연결한다.",
+    "region(eye·brow·nose·lip·contour·jaw·cheek·hair·skin·underEye 중 관찰 부위), confidence, limitations(촬영 한계), category(행동 종류)도 쓴다. 추구미는 관련 있을 때만 연결한다. 서로 다른 관찰을 우선해 충분하면 3~5개, 부족하면 실제 개수만 쓴다.",
     "candidates는 서버 TOP3용 최대 6개. title(위치와 행동), observation(그 행동을 뒷받침하는 사진 근거), steps(1~2단계, 위치·방향·범위·방법), expectedVisualEffect(그 부위의 변화), estimatedSeconds(15~300), confidence, region, category, colorHex를 쓴다. 점수가 높아도 근거가 있으면 제안한다.",
-    "지금 손이나 흔한 도구로 할 수 있는 행동을 고른다. 제품은 있을 때만 조건부로 제안한다. 막연한 개선·장기 관리·얼굴 구조 변경·촬영 행동·관찰과 무관한 조언은 제외한다. 후보끼리나 facialInsights와 같은 방법을 반복하지 않는다.",
+    "외출 직전 사진에서 확인한 개선 기회 중 손이나 흔한 도구로 바로 실행할 행동을 고른다. 제품은 있을 때만 조건부로 제안한다. 막연한 개선·장기 관리·얼굴 구조 변경·촬영 행동·관찰과 무관한 조언은 제외한다. 같은 부위도 목적과 정보가 다르면 허용하되 후보끼리나 facialInsights와 같은 방법을 반복하지 않는다.",
     "colorHex는 사진 근거가 있는 립·메이크업·착장 추천 색상명을 title 또는 steps에 명시하고 대응하는 #RRGGBB를 알 때만 쓴다. 관찰된 색과 추천 색을 구분한다. 피부색 추정·모호한 색·색상 추천 없이는 null.",
     `립 팔레트 참고: ${lipSwatches.map(s => s.name + " " + s.hex).join(", ")}`,
     guest

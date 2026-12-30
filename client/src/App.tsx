@@ -1,4 +1,4 @@
-import { ruleOnlyScore, scoringIdentity, VLM_CATEGORY_LABELS, VLM_CATEGORY_WEIGHTS } from "../../server/src/shared/vlmEngine";
+import { rubricLevelTo100, ruleOnlyScore, scoringIdentity, VLM_CATEGORY_LABELS, VLM_CATEGORY_WEIGHTS } from "../../server/src/shared/vlmEngine";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
@@ -444,12 +444,13 @@ function CauseBar({
 }: {
   name: string;
   pctText: string;
-  widthPct: number;
-  evidence: string;
-  tone: number;
+  widthPct: number | null;
+  evidence?: string;
+  tone?: number;
 }) {
   const [width, setWidth] = useState(0);
   useEffect(() => {
+    if (widthPct == null) return;
     const raf = requestAnimationFrame(() => setWidth(clamp(widthPct, 0, 100)));
     return () => cancelAnimationFrame(raf);
   }, [widthPct]);
@@ -459,13 +460,14 @@ function CauseBar({
         <span className="cause-name">{name}</span>
         <span className="cause-pct">{pctText}</span>
       </div>
-      <div className="bar">
+      {widthPct != null && <div className="bar" role="progressbar" aria-label={name}
+        aria-valuenow={clamp(widthPct, 0, 100)} aria-valuetext={pctText}>
         <div
           className={"bar-fill" + (tone ? ` tone-${tone}` : "")}
           style={{ width: `${width}%` }}
         />
-      </div>
-      <p className="evidence">{evidence}</p>
+      </div>}
+      {evidence && <p className="evidence">{evidence}</p>}
     </div>
   );
 }
@@ -3051,8 +3053,9 @@ export function App() {
               <p className="hr-hero-num">
                 <CountUp target={display.score ?? 0} /><small>점</small>
               </p>
+              <p className="hr-hero-verdict">{verdictOf(display)}</p>
             </div>
-            {/* 팩폭 문구 자리 → 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
+            {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
             <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
               {verdictPhotoFor(display.score, display.measurementId, effectiveGender) ? (
                 <img
@@ -3114,11 +3117,15 @@ export function App() {
                 같아도 합치지 않는다. 알 수 없는 카테고리는 표시하지 않는다. */}
             {categoryEvidence && Object.entries(categoryEvidence)
               .filter(([key]) => key in VLM_CATEGORY_LABELS)
-              .map(([key, item]) => (
-              <p key={key} className="evidence">
-                {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {item.level == null ? "평가 불가" : item.level + "/10"}{item.evidence?.trim() && !excludedAdviceText(item.evidence, excluded) ? ` · ${item.evidence}` : ""}
-              </p>
-            ))}
+              .map(([key, item]) => {
+                const score = item.level == null ? null : rubricLevelTo100(item.level);
+                return <CauseBar key={key}
+                  name={VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]}
+                  pctText={score == null ? "평가 불가" : `${score}점 · ${item.level}/10`}
+                  widthPct={score}
+                  evidence={item.evidence?.trim() && !excludedAdviceText(item.evidence, excluded)
+                    ? item.evidence : undefined} />;
+              })}
             {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
             {display.scoreKind !== "basic" && display.evaluation?.scoring?.scoringMode !== "hybrid" && (
               <p className="verdict-sub hr-verdict-sub">
@@ -3150,7 +3157,7 @@ export function App() {
                           key={k}
                           name={NEUJOH_CATEGORY_LABELS[k]}
                           pctText="미포함"
-                          widthPct={0}
+                          widthPct={null}
                           evidence="측정 정보가 부족해요."
                           tone={i % 3}
                         />

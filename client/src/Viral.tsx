@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { api } from "./api";
 import { trackAnalytics } from "./analytics";
 import {
-  TAG_REGISTRY, pickPhrase, styleById, type ContentAnalysis,
+  EXCLUDED_METHOD_TEXT, TAG_REGISTRY, pickPhrase, styleById, type ContentAnalysis,
 } from "../../server/src/shared/viral";
 
 const regionLabels = {
@@ -100,13 +100,16 @@ export function ViralPanel({ measurementId, advice }: {
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} label="숨은 느좋력 찾기" />
         {analysis?.facialInsights?.map((item, i) => validInsights.has(item) && (
-          <div key={item.region + "-" + i}>
-            <strong>{regionLabels[item.region]} · {item.recommendedStyle}</strong>
-            <p>{[...new Set([item.observation, item.perceivedImpression, item.recommendationReason])]
-              .filter((text, index) => index === 0 || (text !== item.recommendedStyle && !item.observation.includes(text)))
-              .join(" ")}</p>
-            <p><b>{item.stylingMethod}</b>{item.expectedVisualEffect === item.recommendedStyle || item.stylingMethod.includes(item.expectedVisualEffect)
-              ? "" : ` ${item.expectedVisualEffect}`}</p>
+          <div key={item.region + "-" + i} className="hr-insight">
+            <strong>{regionLabels[item.region]}</strong>
+            <p>{item.observation}{item.perceivedImpression !== item.recommendedStyle &&
+              !item.observation.includes(item.perceivedImpression) && ` ${item.perceivedImpression}`}</p>
+            {item.stylingMethod !== EXCLUDED_METHOD_TEXT && <b>{item.recommendedStyle}</b>}
+            {item.stylingMethod !== item.recommendedStyle && <p>{item.stylingMethod}</p>}
+            {[...new Set([item.expectedVisualEffect, item.recommendationReason])]
+              .filter(text => text !== item.recommendedStyle && text !== item.perceivedImpression &&
+                !item.observation.includes(text) && !item.stylingMethod.includes(text))
+              .map(text => <p key={text}>{text}</p>)}
             <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]}{item.limitations?.trim() ? ` · ${item.limitations}` : ""}</p>
           </div>
         ))}
