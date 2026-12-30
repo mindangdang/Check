@@ -72,16 +72,15 @@ export function verdictPhotoTier(score: number): VerdictPhotoTier {
 
 /** 점수대 + 사용자 성별 풀에서 measurementId 해시로 결정론적으로 한 장 고른다.
  * 남 → 남자용+공통, 여·미설정 → 공통만 (여성 전용 문구 PENDING_OWNER).
- * 촬영 품질·관찰 근거가 부족하면 중간 구간을 사용한다. */
+ * 품질이 부족하거나 저점에 관찰 근거가 없으면 이미지 없이 안내한다. */
 export function verdictPhotoFor(
   score: number,
   measurementId?: string | null,
   gender?: "male" | "female" | null,
   context?: { reliableCapture: boolean; showLowMeme: boolean },
 ): string | null {
-  const requested = verdictPhotoTier(score);
-  const tier = !context?.reliableCapture || (requested === "low" && !context.showLowMeme)
-    ? "mid" : requested;
+  const tier = verdictPhotoTier(score);
+  if (!context?.reliableCapture || (tier === "low" && !context.showLowMeme)) return null;
   // 원본 분류는 유지하고 저점은 반응 짤만 허용한다. H4는 성별 비하로 제외한다.
   const reactions = ["L1", "L3", "L4", "L6", "L8"];
   const audience = gender === "male" ? "male" : "common";

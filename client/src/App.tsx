@@ -75,6 +75,7 @@ import { applyContentExclusions, projectContent } from "../../server/src/shared/
 import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
 import { AdvisorPanel } from "./Advisor";
 import {
+  reliableVerdictCapture,
   verdictTextFor,
   verdictState,
   type VerdictGender,
@@ -235,35 +236,18 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 }
 
 // 평가 직후와 저장 기록에서 같은 품질 지표로 표현 강도를 정한다.
-type VerdictResult = Pick<DisplayResult, "score" | "measurementId" | "confidence" | "lightingQuality" | "poseQuality">;
-
-function reliableCapture(r: VerdictResult): boolean {
-  return r.confidence >= CONFIG.confidence.normalMin &&
-    (r.lightingQuality ?? 0) >= 0.45 && (r.poseQuality ?? 0) >= 0.5;
-}
-
 function verdictFor(
-  r: VerdictResult,
+  r: DisplayResult,
   gender: VerdictGender | null,
   previousText?: string | null,
+  analysis?: SharedAdvice["analysis"],
 ): string {
   return verdictTextFor({
     score: r.score ?? 0,
-    reliableCapture: reliableCapture(r),
+    reliableCapture: reliableVerdictCapture(r, analysis),
     gender,
     measurementId: r.measurementId,
     previousText,
-  });
-}
-
-/** 지금 사진 찍으면 얼마나 잘 나올지 예상 (측정 근거 기반, 보장 아님) */
-function forecastFor(r: DisplayResult) {
-  return selfieForecast({
-    score: r.score,
-    conditionScore: r.conditionScore,
-    lightingQuality: r.lightingQuality,
-    poseQuality: r.poseQuality,
-    confidence: r.confidence,
   });
 }
 
@@ -772,11 +756,11 @@ export function App() {
       return null;
     }
   });
-  const effectiveGender: VerdictGender | null =
-    profile?.genderPreference === "male" ||
-    profile?.genderPreference === "female"
-      ? profile.genderPreference
-      : localGender;
+  const profileGender = profile?.genderPreference === "male" || profile?.genderPreference === "female"
+    ? profile.genderPreference : null;
+  const effectiveGender = profileGender ?? localGender;
+  // 회원 프로필을 확인할 수 없으면 기기에 남은 이전 선택으로 호칭을 정하지 않는다.
+  const verdictGender = guestSession ? localGender : profileGender;
   const genderRef = useRef<VerdictGender | null>(null);
   genderRef.current = effectiveGender;
   const [genderSheetOpen, setGenderSheetOpen] = useState(false);
@@ -804,23 +788,29 @@ export function App() {
       if (!c) return null;
       const prev =
         index + 1 < checks.length ? verdictForRecordAt(index + 1) : null;
-      return verdictFor(fromRecord(c), genderRef.current, prev);
+      return verdictFor(fromRecord(c), verdictGender, prev);
     },
-    [checks],
+    [checks, verdictGender],
   );
-  const verdictOf = useCallback(
-    (r: VerdictResult): string => {
-      const idx = r.measurementId
-        ? checks.findIndex((c) => c.measurementId === r.measurementId)
-        : -1;
-      const previousText =
-        idx >= 0
-          ? verdictForRecordAt(idx + 1)
-          : verdictForRecordAt(0);
-      return verdictFor(r, genderRef.current, previousText);
-    },
-    [checks, verdictForRecordAt],
-  );
+  // 결과·복사·공유에서 판독이 어려운 사진을 셀카 추천으로 표시하지 않는다.
+  function forecastFor(r: DisplayResult) {
+    if (!reliableVerdictCapture(r, r === display ? sharedAdvice.analysis : null)) return null;
+    return selfieForecast({
+      score: r.score,
+      conditionScore: r.conditionScore,
+      lightingQuality: r.lightingQuality,
+      poseQuality: r.poseQuality,
+      confidence: r.confidence,
+    });
+  }
+
+  function verdictOf(r: DisplayResult): string {
+    const idx = r.measurementId
+      ? checks.findIndex((c) => c.measurementId === r.measurementId)
+      : -1;
+    const previousText = verdictForRecordAt(idx >= 0 ? idx + 1 : 0);
+    return verdictFor(r, verdictGender, previousText, r === display ? sharedAdvice.analysis : null);
+  }
   const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
     emptyProfile(),
   );
@@ -2787,13 +2777,15 @@ export function App() {
       ? display.score - prevRecord.score
       : null;
   // 점수만으로 부위를 추측하지 않는다. 표시·복사에 동일한 제외 필터 적용 결과를 쓴다.
+  const reliableCapture = !!display && reliableVerdictCapture(display, sharedAdvice.analysis);
   const state = display?.score != null
-    ? verdictState(display.score, reliableCapture(display), sharedAdvice.analysis)
+    ? verdictState(display.score, reliableCapture, sharedAdvice.analysis, verdictGender)
     : null;
-  const impressionSummary = state?.reaction ? state.reaction + " " + state.summary : state?.summary ?? null;
+  const summaryText = state?.styleEvidence ? state.summary + " · 스타일 " + state.styleEvidence : state?.summary;
+  const impressionSummary = state?.reaction ? state.reaction + " " + summaryText : summaryText;
   const verdictPhoto = display?.score != null
-    ? verdictPhotoFor(display.score, display.measurementId, effectiveGender, {
-        reliableCapture: reliableCapture(display), showLowMeme: state?.showLowMeme ?? false,
+    ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
+        reliableCapture, showLowMeme: state?.showLowMeme ?? false,
       })
     : null;
 
@@ -3035,17 +3027,17 @@ export function App() {
               <p className="hr-hero-verdict">{verdictOf(display)}</p>
             </div>
             {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
-            <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
+            <figure className="hr-verdict-photo" aria-label={verdictPhoto ? "밈 사진" : "사진 안내"}>
               {verdictPhoto ? (
                 <img
                   src={verdictPhoto}
-                  alt="팩폭 사진"
+                  alt="밈 사진"
                 />
               ) : (
                 <span className="hr-verdict-photo-empty">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" /></svg>
-                  <b>팩폭 사진 자리</b>
-                  <small>점수 구간별 밈 사진이 들어감</small>
+                  <b>{reliableCapture ? "거울로도 한 번 봐봐" : "사진을 한 장 더 찍어볼까?"}</b>
+                  {!reliableCapture && <small>얼굴이 잘 보이게 빛과 각도를 맞춰 봐</small>}
                 </span>
               )}
             </figure>
@@ -3054,7 +3046,7 @@ export function App() {
             </p>}
             {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
             {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
-            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{state?.reaction ?? impressionSummary}</strong>{state?.reaction && " " + state.summary}</p>}
+            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{state?.reaction ?? impressionSummary}</strong>{state?.reaction && " " + summaryText}</p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 

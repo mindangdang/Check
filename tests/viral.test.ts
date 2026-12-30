@@ -7,7 +7,7 @@ import {
   validateContentAnalysis, validateContentSemantics,
   type AdviceMetricContext,
 } from "../server/src/shared/viral";
-import { verdictState } from "../server/src/shared/verdict";
+import { reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
 import { isUnsafeText } from "../server/src/shared/contentPolicy";
 import { SHARE_CARD_SPECS } from "../server/src/shared/production";
 
@@ -45,26 +45,32 @@ describe("canonical content analysis (content-1.4.0)", () => {
     limitations: [],
   };
   const clone = () => structuredClone(valid) as any;
+  const storedResult = (analysis: NonNullable<ReturnType<typeof validateContentAnalysis>>) => ({
+    analysis,
+    ranking: { generated: analysis.topFixes.length, rules: 0, selected: analysis.topFixes.length, removed: [] },
+    experimental: { categories: Object.fromEntries(["harmony", "skin", "styling", "vibe"]
+      .map(key => [key, { level: 5, evidence: "사진에서 보이는 상태" }])) },
+  });
 
   test("OD-02 관찰에 연결된 강한 한마디와 촬영 품질·신뢰도·점수 경계", () => {
-    for (const observation of [
-      "앞머리가 눈을 가려요", "앞머리가 한쪽으로 쏠려요", "안경이 눈을 가려요",
-      "안경에 빛이 반사돼요", "입술에 각질이 보여요", "립이 입술 밖으로 번져요", "파운데이션이 한쪽에 뭉쳐요",
+    for (const [observation, region] of [
+      ["앞머리가 눈을 가려요", "hair"], ["앞머리가 한쪽으로 쏠려요", "hair"], ["안경이 눈을 가려요", "eye"],
+      ["안경에 빛이 반사돼요", "eye"], ["입술에 각질이 보여요", "lip"], ["립이 입술 밖으로 번져요", "lip"],
+      ["파운데이션이 한쪽에 뭉쳐요", "skin"],
     ]) {
       const v = clone();
-      v.topFixes[0] = { ...fix(1), observation, confidence: "high" };
+      v.topFixes[0] = { ...fix(1), region, observation, confidence: "high" };
       const analysis = validateContentAnalysis(v)!;
       const strong = verdictState(39, true, analysis);
       expect(strong.showLowMeme).toBe(true);
-      expect(strong.summary).toBe("밝은 톤");
+      expect(strong.summary).toBe(observation!);
+      expect(strong.styleEvidence).toBe("밝은 톤");
       expect(strong.reaction).toBeTruthy();
+      expect(verdictState(39, true, analysis, "female")).toEqual(strong);
+      expect(strong.reaction).not.toMatch(/뭐노|찍혔노|젭알|헴|남친|개씹|ㅋㅋ/);
+      expect(verdictState(39, true, analysis, "male").reaction).toBeTruthy();
       expect(strong.reaction).not.toEqual(verdictState(40, true, analysis).reaction);
-      const stored = {
-        analysis,
-        ranking: { generated: 3, rules: 0, selected: 3, removed: [] },
-        experimental: { categories: Object.fromEntries(["harmony", "skin", "styling", "vibe"]
-          .map(key => [key, { level: 5, evidence: "사진에서 보이는 상태" }])) },
-      };
+      const stored = storedResult(analysis);
       expect(verdictState(39, true, readStoredContent(stored)?.analysis ?? null)).toEqual(strong);
       const legacy = { ...v, schemaVersion: "content-1.3.0" };
       expect(verdictState(39, true, readStoredContent(legacy)?.analysis ?? null)).toEqual(strong);
@@ -90,6 +96,91 @@ describe("canonical content analysis (content-1.4.0)", () => {
       v.topFixes[0] = { ...fix(1), observation, confidence: "high" };
       expect(verdictState(20, true, validateContentAnalysis(v)).showLowMeme).toBe(false);
     }
+  });
+
+  test("F01 여성·미설정은 공통 반응, 남성은 기존 반응을 유지한다", () => {
+    const v = clone();
+    v.topFixes[0] = { ...fix(1), region: "lip", observation: "입술에 각질이 보여요", confidence: "high" };
+    for (const count of [3, 1]) {
+      v.topFixes = v.topFixes.slice(0, count);
+      if (count === 1) v.status = v.topFixesStatus = "partial";
+      const analysis = validateContentAnalysis(v)!;
+      const common = verdictState(20, true, analysis, null);
+      expect(common.reaction).toContain("입술");
+      expect(common.reaction).not.toMatch(/뭐노|젭알|형|헴|남친/);
+      expect(verdictState(20, true, analysis, "female")).toEqual(common);
+      expect(verdictState(20, true, analysis)).toEqual(common);
+      expect(verdictState(40, true, analysis, "female")).toEqual(verdictState(40, true, analysis, null));
+      expect(verdictState(20, true, analysis, "male").reaction).toBe("입술 이거 뭐노;; 거울 한번 봐봐");
+      const restored = readStoredContent(storedResult(analysis));
+      expect(verdictState(20, true, restored?.analysis ?? null, "female")).toEqual(common);
+      expect(verdictState(20, true, restored?.analysis ?? null, "male")).toEqual(verdictState(20, true, analysis, "male"));
+    }
+  });
+
+  test("F02 관찰 주체와 판단을 함께 확인하고 선택한 근거를 그대로 요약한다", () => {
+    const v = clone();
+    const check = (observation: string, region = "hair") => {
+      v.topFixes[0] = { ...fix(1), observation, region, confidence: "high" };
+      return verdictState(20, true, validateContentAnalysis(v), "male");
+    };
+    for (const text of [
+      "앞머리는 단정하고 눈썹은 정리가 필요함", "앞머리는 단정하고 눈썹이 뭉쳐요",
+      "앞머리가 단정하고 눈썹이 조금 정리되지 않았어요", "앞머리", "머리 세팅",
+      "앞머리가 눈을 가려요 하지만 단정해요", "앞머리가 문제인지 모르겠어요",
+    ]) {
+      expect(check(text).reaction).toBeUndefined();
+    }
+    for (const text of ["안경 스타일이 자연스럽게 어울림", "안경에 빛이 자연스럽게 반사돼요",
+      "안경이 잘 어울리고 조명이 반사돼요", "안경에 반사광이 있어요"]) {
+      expect(check(text, "eye").reaction).toBeUndefined();
+    }
+    expect(check("앞머리가 눈을 가려요", "lip").reaction).toBeUndefined();
+    expect(check("사진에서 앞머리 세팅 문제가 명확함").reaction).toContain("머리");
+    const mixed = check("머리는 잘 정리됐지만 조명이 너무 밝음", "capture");
+    expect(mixed.reaction).toContain("조명");
+    expect(mixed.summary).toBe("조명이 너무 밝음");
+    expect(check("조명이 부드럽게 비쳐요", "capture").reaction).toBeUndefined();
+    expect(check("안경이 잘 어울리지만 조명이 너무 밝아요", "capture").summary).toBe("조명이 너무 밝아요");
+    expect(check("앞머리가 단정하지만 눈썹이 뭉쳐요").reaction).toBeUndefined();
+    expect(check("앞머리 세팅이 무너졌어요").reaction).toContain("머리");
+    v.topFixes[1] = { ...fix(2), observation: "립이 입술 밖으로 번져요", region: "lip", confidence: "high" };
+    const selected = check("앞머리가 단정해요");
+    expect(selected.reaction).toContain("립");
+    expect(selected.summary).toBe(v.topFixes[1].observation);
+    expect(selected.styleEvidence).toBe("밝은 톤");
+    expect(verdictState(20, true, null, "male").reaction).toBeUndefined();
+    v.topFixes[1].confidence = "medium";
+    v.cameraAnalysis = { ...v.cameraAnalysis, verdict: "camera_likely", observations: ["머리는 잘 정리됐지만 조명이 너무 밝음"] };
+    expect(check("앞머리가 단정해요").summary).toBe("조명이 너무 밝음");
+    v.cameraAnalysis.observations = ["조명이 부드럽게 비쳐요"];
+    expect(check("앞머리가 단정해요").reaction).toBeUndefined();
+  });
+
+  test("F03 Rule-only와 Partial은 품질을 따르고 판독 불가·재촬영은 중립으로 표시한다", () => {
+    const result = { score: 20, status: "provisional" as const, confidence: 0.85,
+      lightingQuality: 0.45, poseQuality: 0.5, evaluation: null };
+    expect(reliableVerdictCapture(result)).toBe(true);
+    const v = clone();
+    v.topFixes = [{ ...fix(1), observation: "앞머리가 눈을 가려요", confidence: "high" }];
+    v.status = v.topFixesStatus = "partial";
+    const partial = validateContentAnalysis(v)!;
+    expect(reliableVerdictCapture(result, partial)).toBe(true);
+    expect(verdictState(20, true, partial).showLowMeme).toBe(true);
+    for (const changes of [
+      { score: null }, { status: "retake" as const }, { confidence: 0.84 }, { lightingQuality: 0.44 },
+      { poseQuality: 0.49 }, { lightingQuality: null }, { poseQuality: null },
+      { evaluation: { scoring: { vlmStatus: "unassessable" } } },
+    ]) {
+      const reliable = reliableVerdictCapture({ ...result, ...changes }, partial);
+      expect(reliable).toBe(false);
+      expect(verdictState(20, reliable, partial).reaction).toBeUndefined();
+    }
+    const unavailable = { ...partial, status: "unassessable" as const, topFixesStatus: "unassessable" as const, topFixes: [] };
+    expect(reliableVerdictCapture(result, unavailable)).toBe(false);
+    expect(reliableVerdictCapture(result, { ...partial, topFixes: [],
+      cameraAnalysis: { ...partial.cameraAnalysis, verdict: "insufficient_evidence" } })).toBe(false);
+    expect(verdictState(20, true, unavailable).showLowMeme).toBe(false);
   });
 
   test("신규 분석의 구형 밈과 안전 위반은 항목 단위로 제거", () => {
@@ -221,7 +312,6 @@ describe("content semantic validation + trusted context", () => {
     topFixes: [fix(1), fix(2), fix(3)], limitations: [],
   };
   const clone = () => structuredClone(valid) as any;
-
   test("snapshot에 없는 ref는 ref만 제거", () => {
     expect(validateContentAnalysis(valid, context)).not.toBeNull();
     const badMetric = clone(); badMetric.topFixes[0].metricRefs = ["skin_finish"]; // 레지스트리엔 있으나 snapshot엔 없음

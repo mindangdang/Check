@@ -72,6 +72,12 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictPoolFor(55, "female")).toContain("응. 나가도 됨.");
     expect(verdictPoolFor(40, "male")).toContain("너 거울 진짜 좋아한다");
     expect(verdictPoolFor(30, "male")).toContain("한 장 더. 빨리.");
+    expect(verdictPoolFor(30, "male")).toContain("사진 다시 찍어봐 젭알");
+    for (const gender of ["female", null, undefined] as const) {
+      for (const band of VERDICT_BANDS) {
+        expect(verdictPoolFor(band.min, gender).join(" ")).not.toMatch(/형 |헴|남친|잘생겼|젭알/);
+      }
+    }
     for (const band of VERDICT_BANDS) {
       for (const phrase of verdictPoolFor(band.min, "male")) {
         expect(phrase).not.toMatch(/앞머리|립|입술|피부|안경|조명|시술|외출 포기|나가지 마/);

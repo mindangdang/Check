@@ -54,9 +54,12 @@ describe("팩폭 사진 9개 분류 (저/중/고 × 남자용/여자용/공통)"
 
   test("근거 부족·저품질·50~69점에서 저점 짤 차단", () => {
     for (const score of [0, 39, 40, 49, 50, 55, 64, 69, 85]) {
-      for (const gate of [undefined, { ...context, reliableCapture: false }, { ...context, showLowMeme: false }]) {
-        const photo = verdictPhotoFor(score, "m", null, gate);
-        if (score < 85 || !gate?.reliableCapture) expect(VERDICT_MID_PHOTOS).toContain(photo!);
+      for (const gender of ["male", "female", null] as const) {
+        expect(verdictPhotoFor(score, "m", gender)).toBeNull();
+        expect(verdictPhotoFor(score, "m", gender, { ...context, reliableCapture: false })).toBeNull();
+        const photo = verdictPhotoFor(score, "m", gender, { ...context, showLowMeme: false });
+        if (score < 50) expect(photo).toBeNull();
+        else expect(photo).toBe(verdictPhotoFor(score, "m", gender, context));
       }
       if (score >= 50 && score <= 69) expect(VERDICT_MID_PHOTOS).toContain(verdictPhotoFor(score, "m", null, context)!);
     }

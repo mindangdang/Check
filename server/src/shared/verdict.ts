@@ -1,6 +1,7 @@
-import { hasEvidenceText, type ContentAnalysis } from "./viral";
+import { hasEvidenceText, type ContentAnalysis, type ContentRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
+import { CONFIG } from "./scoring";
 
 // 표현 구간만 바꾼다. 점수와 채점 근거는 호출자가 그대로 유지한다.
 export type VerdictGender = "male" | "female";
@@ -130,14 +131,14 @@ export const VERDICT_POOLS: Record<string, VerdictPool> = {
       "한 번만 더 체크하고 출발",
       "이거 한 장만 찍었음?",
       "잠깐;; 사진 한 장 더",
-      "사진 다시 찍어봐 젭알",
+      "사진 다시 찍어봐. 빨리.",
       "일단 거울 앞으로 와봐",
       "거울 어딨음?",
       "딱 한 번만 더 보셈",
       "잠깐만. 딱 한 번 더.",
       "자, 이제 거울 차례",
     ],
-    male: ["형 잠깐만. 한 장 더 찍어봐."],
+    male: ["형 잠깐만. 한 장 더 찍어봐.", "사진 다시 찍어봐 젭알"],
     female: [],
   },
 };
@@ -153,7 +154,7 @@ export function verdictPoolFor(
   gender: VerdictGender | null | undefined,
 ): string[] {
   const pool = VERDICT_POOLS[verdictBandFor(score).key] as VerdictPool;
-  return gender ? [...pool.common, ...pool[gender]] : [...pool.common];
+  return gender === "male" || gender === "female" ? [...pool.common, ...pool[gender]] : [...pool.common];
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */
@@ -164,6 +165,27 @@ function hashIndex(seed: string, modulo: number): number {
     h = Math.imul(h, 0x01000193);
   }
   return (h >>> 0) % modulo;
+}
+
+// Rule-only의 provisional은 유효한 측정일 수 있다. 판독 불가와 촬영 품질은 별도로 확인한다.
+export function reliableVerdictCapture(
+  result: {
+    score: number | null;
+    status: "valid" | "provisional" | "retake";
+    confidence: number;
+    lightingQuality: number | null;
+    poseQuality: number | null;
+    evaluation: { scoring?: { vlmStatus: string } | null } | null;
+  },
+  analysis?: ContentAnalysis | null,
+): boolean {
+  if (result.score == null || result.status === "retake" ||
+      result.evaluation?.scoring?.vlmStatus === "unassessable" || analysis?.status === "unassessable") return false;
+  if (analysis?.cameraAnalysis.verdict === "insufficient_evidence" &&
+      !analysis.topFixes.some(f => f.confidence === "high" && hasEvidenceText(f.observation) &&
+        !isUnsafeText(f.observation))) return false;
+  return result.confidence >= CONFIG.confidence.normalMin &&
+    (result.lightingQuality ?? 0) >= 0.45 && (result.poseQuality ?? 0) >= 0.5;
 }
 
 export interface VerdictInput {
@@ -197,7 +219,7 @@ export function verdictTextFor(input: VerdictInput): string {
 
 // 단일 관찰 문장에서 조절 가능한 대상과 상태가 함께 확인되는 경우만 쓴다.
 // 문맥이 불확실하거나 여러 판단이 섞이면 원래 분석만 남긴다.
-function styleReaction(observation: string) {
+function styleReaction(observation: string, region?: ContentRegion) {
   if (!hasEvidenceText(observation) || isUnsafeText(observation)) return undefined;
   if (/[.!?。,\n;:]/.test(observation.trim().replace(/[.。]$/, ""))) return undefined;
   const text = normalizeActionText(observation);
@@ -205,28 +227,49 @@ function styleReaction(observation: string) {
   if (/줄어|해결|개선|사라|방지|막아|정돈|잘잡|벗어나|잡아|잡힌|반사광을|반사를|바로잡|가려주|가려줌|가려진|가려져/.test(text)) return undefined;
   if (/약간|살짝|미세|조금|거의|희미|일부러|의도|예시|가정|면|경우|듯|같|추정|불확실|가능|수있|보일|흐릿/.test(text)) return undefined;
   if (/추천|해봐|하세요|해야|때문|만들|걸까|건지|바르|바꿔|바꾸|정리해|고쳐/.test(text)) return undefined;
-  return STYLE_REACTIONS.find(reaction => reaction.match.test(text));
+  // 앞 절이 다른 대상의 긍정 평가로 끝날 때만 독립된 뒤 절을 검사한다.
+  const contrast = observation.trim().match(
+    /^(?:앞머리|머리|안경|눈썹|입술|화장)(?:는|가|은|이)?\s*(?:잘\s*|자연스럽게\s*)?(?:정리됐|정리되었|단정하|어울리|깔끔하)(?:지만|고)\s*((?:빛|조명).+)$/,
+  );
+  const evidence = contrast?.[1] ?? observation;
+  const clause = normalizeActionText(evidence).replace(/^사진에서/, "").replace(/(?:요|보입니다|보임|습니다)$/, "");
+  const reaction = STYLE_REACTIONS.find(({ regions, match }) =>
+    (!region || region === "overall" || regions.some(target => target === region)) && match.test(clause));
+  return reaction && { reaction, evidence };
 }
 
-// 목록·공유의 제목은 분석을 비동기로 읽기 전후에도 같은 측정 키와 촬영 품질로 고정한다.
+// 반응과 요약은 같은 관찰을 쓰고, 기존 스타일 근거도 별도로 보존한다.
 export function verdictState(
-  score: number, reliableCapture: boolean, analysis: ContentAnalysis | null,
-): { summary: string; reaction?: string; showLowMeme: boolean } {
+  score: number, reliableCapture: boolean, analysis: ContentAnalysis | null, gender?: VerdictGender | null,
+): { summary: string; reaction?: string; styleEvidence?: string; showLowMeme: boolean } {
   const observation = analysis?.currentStyle.evidence.find(text => hasEvidenceText(text) && !isUnsafeText(text));
+  if (!reliableCapture || analysis?.status === "unassessable") {
+    return {
+      summary: "사진으로는 잘 모르겠어. 빛이랑 각도부터 확인해 봐.",
+      styleEvidence: analysis?.status === "unassessable" ? undefined : observation,
+      showLowMeme: false,
+    };
+  }
   const neutral = { summary: observation ?? "오늘은 여기까지. 점수 상세도 봐봐.", showLowMeme: false };
   const band = verdictBandFor(score);
-  if (!reliableCapture || !analysis || analysis.status === "unassessable" || band.min >= 55) return neutral;
+  if (!analysis || band.min >= 55) return neutral;
 
   const camera = analysis.cameraAnalysis;
-  const observations = analysis.topFixes.filter(f => f.confidence === "high").map(f => f.observation);
+  const candidates = analysis.topFixes.filter(f => f.confidence === "high").map(f => ({
+    observation: f.observation, region: f.type === "capture" ? "capture" as const : f.region,
+  }));
   if (camera.verdict === "camera_likely") {
-    observations.push(...camera.observations.filter(text => /조명|빛|반사/.test(text)));
+    candidates.push(...camera.observations.map(observation => ({ observation, region: "capture" as const })));
   }
-  for (const text of observations) {
-    const reaction = styleReaction(text);
-    if (reaction) return {
-      summary: observation ?? text,
-      reaction: band.min === 0 ? reaction.strong : reaction.deadpan,
+  for (const candidate of candidates) {
+    const match = styleReaction(candidate.observation, candidate.region);
+    if (!match) continue;
+    const { reaction, evidence } = match;
+    const strong = gender === "male" && "maleStrong" in reaction ? reaction.maleStrong : reaction.strong;
+    return {
+      summary: evidence,
+      styleEvidence: observation === evidence ? undefined : observation,
+      reaction: band.min === 0 ? strong : reaction.deadpan,
       showLowMeme: Math.round(score) < 50,
     };
   }
