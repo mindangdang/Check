@@ -6,7 +6,6 @@ import { join } from "node:path";
 import {
   VERDICT_BANDS,
   VERDICT_POOLS,
-  MEME_VERDICTS,
   verdictBandFor,
   verdictPoolFor,
   verdictTextFor,
@@ -67,7 +66,17 @@ describe("점수별 한 문장 평가", () => {
   });
 
   test("교정 3회차의 주접과 데드팬, 근거 없는 부위 평가 차단", () => {
-    expect(verdictPoolFor(98, "female")).toContain("요이~ 친구 오늘 와꾸 개씹상타치");
+    // F01: 남성 전용 문구는 남성 풀에만 있고 여성·미설정 공통 풀에 없다.
+    for (const phrase of ["요이~ 친구 오늘 와꾸 개씹상타치", "넌 셀카 그만 찍어라.. 앨범 터지겠노", "앞카메라 오늘 계탔노"]) {
+      expect(verdictPoolFor(98, "male")).toContain(phrase);
+      expect(verdictPoolFor(98, "female")).not.toContain(phrase);
+      expect(verdictPoolFor(98, null)).not.toContain(phrase);
+    }
+    for (const phrase of ["오늘 셀카 쌉가능", "프사 건졌노"]) {
+      expect(verdictPoolFor(75, "male")).toContain(phrase);
+      expect(verdictPoolFor(75, "female")).not.toContain(phrase);
+      expect(verdictPoolFor(75, null)).not.toContain(phrase);
+    }
     expect(verdictPoolFor(88, "male")).toContain("오늘 좀 느좋인데?");
     expect(verdictPoolFor(55, "female")).toContain("응. 나가도 됨.");
     expect(verdictPoolFor(40, "male")).toContain("너 거울 진짜 좋아한다");
@@ -75,7 +84,7 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictPoolFor(30, "male")).toContain("사진 다시 찍어봐 젭알");
     for (const gender of ["female", null, undefined] as const) {
       for (const band of VERDICT_BANDS) {
-        expect(verdictPoolFor(band.min, gender).join(" ")).not.toMatch(/형 |헴|남친|잘생겼|젭알/);
+        expect(verdictPoolFor(band.min, gender).join(" ")).not.toMatch(/형 |헴|남친|잘생겼|젭알|개씹|와꾸|계탔노|쌉가능|건졌노|터지겠노/);
       }
     }
     for (const band of VERDICT_BANDS) {
@@ -94,7 +103,7 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictTextFor(input)).toBe(a);
     expect(verdictTextFor({ ...input, score: 90 })).toBe(a); // 같은 구간
     const otherBand = verdictTextFor({ ...input, score: 70 });
-    expect(MEME_VERDICTS["70-84"]).toContain(otherBand);
+    expect(verdictPoolFor(70, "male")).toContain(otherBand);
     expect(otherBand).not.toBe(a);
   });
 
