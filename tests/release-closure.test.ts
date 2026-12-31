@@ -25,6 +25,6 @@ describe("클라이언트 대표 점수/VLM 계약", () => {
     expect(toggle).toContain("cancelAdvice();");
     expect(toggle).not.toContain("cancelVisionAnalysis");
     expect(app).toContain("await api.cancelVisionAnalysis({ withdrawAll: true })");
-    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27
+    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"); // Owner 2026-12-27
   });
 });

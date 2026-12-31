@@ -34,7 +34,6 @@ const React = await import("react");
 const { act } = React;
 const { createRoot } = await import("react-dom/client");
 const { ViralPanel, ChallengeCard } = await import("../client/src/Viral");
-const { AdvisorPanel } = await import("../client/src/Advisor");
 type SharedAdvice = import("../client/src/Viral").SharedAdvice;
 
 const advice = (over: Partial<SharedAdvice> = {}): SharedAdvice => ({
@@ -44,7 +43,7 @@ const advice = (over: Partial<SharedAdvice> = {}): SharedAdvice => ({
 
 const analysis = {
   cameraAnalysis: { observations: ["관찰"], recommendations: [], limitations: [] },
-  styleRecommendations: [],
+  styleRecommendations: [], facialInsights: [], status: "partial", topFixesStatus: "partial",
   limitations: [],
   potentialUnlocks: [{
     feature: "눈매", hiddenPotential: "분위기", observation: "관찰",
@@ -57,10 +56,10 @@ const analysis = {
   }],
 } as unknown as SharedAdvice["analysis"];
 
-/** 실제 서비스 컴포넌트(ViralPanel/AdvisorPanel/ChallengeCard)를 마운트하되,
+/** 실제 서비스 컴포넌트(ViralPanel/ChallengeCard)를 마운트하되,
  *  형제 구조는 App.tsx 결과 화면을 재현한 것이다 — App.tsx 전체를 검증하는
  *  하네스가 아니다. App 쪽 단일 마운트·순서는 harness-contract가 담당한다.
- *  ViralPanel(viral- key) → AdvisorPanel → ChallengeCard(challenge- key, 저장 후 등장).
+ *  ViralPanel(viral- key) → ChallengeCard(challenge- key, 저장 후 등장).
  *  중복 key 사고는 저장 완료 전환에서 ChallengeCard가 등장할 때 발생했다. */
 function ResultScreen({ saved, guest = false, shared, measurementId = "m-1" }: {
   saved: boolean; guest?: boolean; shared: SharedAdvice; measurementId?: string;
@@ -68,9 +67,7 @@ function ResultScreen({ saved, guest = false, shared, measurementId = "m-1" }: {
   return (
     <section className="hr-result">
       <ViralPanel key={`viral-${measurementId}`} advice={shared}
-        measurementId={measurementId} />
-      <AdvisorPanel localAdvice={null} shared={shared}
-        rules={shared.analysis?.topFixes ?? null} stylingOnly={false} />
+        measurementId={measurementId} localAdvice={null} rules={null} stylingOnly={false} />
       {saved && !guest && (
         <ChallengeCard key={`challenge-${measurementId}`} score={80}
           measurementId={measurementId} onShare={() => {}} />
@@ -105,22 +102,20 @@ const titles = () =>
 
 function expectSingleCards(saved: boolean) {
   expect(count('[aria-label="바이럴 콘텐츠"]')).toBe(1);
-  expect(count('[aria-label="바로 바꿔볼 부분 TOP 3"]')).toBe(1);
+  expect(count('[aria-label="바로 바꿔볼 부분 TOP 3"]')).toBe(0);
   expect(count(".hr-challenge")).toBe(saved ? 1 : 0);
-  // 박스 3·4 각 정확히 1개, 순서 유지
-  expect(titles()).toEqual(["숨은 느좋력 찾기", "지금 고칠 것 TOP 3"]);
+  // 박스 3 각 정확히 1개, 순서 유지
+  expect(titles()).toEqual(["숨은 느좋력 찾기"]);
   // 가시성: 연결돼 있고 hidden 아님 (픽셀 간격은 NOT_VERIFIED, 상단 주석 참조)
   for (const el of Array.from(container.querySelectorAll(".hr-num-card"))) {
     expect(el.isConnected).toBe(true);
     expect(el.hasAttribute("hidden")).toBe(false);
   }
-  // DOM 순서: ViralPanel → AdvisorPanel → ChallengeCard
+  // DOM 순서: ViralPanel → ChallengeCard
   const viral = container.querySelector('[aria-label="바이럴 콘텐츠"]')!;
-  const advisor = container.querySelector('[aria-label="바로 바꿔볼 부분 TOP 3"]')!;
-  expect(viral.compareDocumentPosition(advisor) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   if (saved) {
     const challenge = container.querySelector(".hr-challenge")!;
-    expect(advisor.compareDocumentPosition(challenge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(viral.compareDocumentPosition(challenge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   }
 }
 
@@ -143,6 +138,47 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expectSingleCards(true);
   });
 
+  test("부분 분석과 구 기록을 하나의 카드에서 복원하고 시간·색상을 구분", async () => {
+    await render(<ResultScreen saved shared={advice({ analysis, historical: true })} />);
+    await act(async () => { (container.querySelector(".hr-num-head") as HTMLElement).click(); });
+    expect(container.textContent).toContain("앞머리 정리");
+    expect(container.textContent).toContain("가르마 벌리기");
+    expect(container.textContent).toContain("분위기");
+    const current = {
+      cameraAnalysis: analysis?.cameraAnalysis, limitations: [], schemaVersion: "content-1.5.0", status: "partial", recommendations: [
+        { title: "뮤트 로즈 립", category: "lip", region: "lip", observation: "입술 색이 연해.",
+          steps: ["중앙에 톡톡 찍어."], timing: "now", estimatedSeconds: 30, colorHex: "#B4656F",
+          recommendationReason: "셔츠와 잘 어울려.", expectedVisualEffect: "입술에 생기가 돌아." },
+        { title: "가로로 긴 테", category: "fashion", region: "glasses", observation: "안경테가 각져 있어.",
+          steps: ["둥근 테를 골라."], timing: "later", estimatedSeconds: null, colorHex: null,
+          recommendationReason: "각진 선을 줄여줘.", expectedVisualEffect: "인상이 부드러워 보여." },
+      ],
+    } as unknown as NonNullable<SharedAdvice["analysis"]>;
+    await render(<ResultScreen saved shared={advice({ analysis: current })} />);
+    expectSingleCards(true);
+    expect(count(".hr-advice-item")).toBe(2);
+    expect(count('[aria-label="추천 색상"]')).toBe(1);
+    expect(container.querySelector(".hr-advice-time")?.textContent).toBe("30초");
+    expect(container.textContent).toContain("평소 스타일링");
+    expect(container.textContent).toContain("셔츠와 잘 어울려.");
+    expect(container.textContent).not.toContain("앞머리 정리");
+    if (!("recommendations" in current)) throw new Error("expected unified");
+    const first = current.recommendations[0]!;
+    if ("source" in first) throw new Error("expected provider");
+    const raw = { ...first, observation: "입술 색이 연해. confidence=0.91" };
+    const injected = { ...first, steps: ["중앙에 톡톡 찍고 볼에 색을 입혀."] };
+    await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [raw, injected] } })} />);
+    expect(count(".hr-advice-item")).toBe(1);
+    expect(container.textContent).not.toContain("0.91");
+    expect(container.textContent).not.toContain("볼에 색을 입혀");
+    expect(container.querySelector(".hr-advice-time")?.textContent).toBe("30초");
+    const unknown = { ...first, estimatedSeconds: null };
+    await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [unknown] } })} />);
+    expect(count(".hr-advice-item")).toBe(1);
+    expect(count(".hr-advice-time")).toBe(0);
+    expect(container.textContent).not.toContain("0초");
+  });
+
   test("카드 열기/닫기 반복에도 개수 유지", async () => {
     await render(<ResultScreen saved shared={advice({ analysis })} />);
     const heads = container.querySelectorAll(".hr-num-head");
@@ -161,11 +197,11 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expectSingleCards(false);
   });
 
-  test("게스트: 대결 없음, 박스 3·4는 각 1개", async () => {
+  test("게스트: 대결 없음, 박스 3는 각 1개", async () => {
     await render(<ResultScreen saved guest shared={advice()} />);
     expect(count('[aria-label="바이럴 콘텐츠"]')).toBe(1);
     expect(count(".hr-challenge")).toBe(0);
-    expect(titles()).toEqual(["숨은 느좋력 찾기", "지금 고칠 것 TOP 3"]);
+    expect(titles()).toEqual(["숨은 느좋력 찾기"]);
   });
 
   test("에러 상태에서도 카드 개수 계약 유지", async () => {

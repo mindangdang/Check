@@ -6,7 +6,8 @@
   "git": {
     "deploymentEnabled": {
       "feat/w2-w5-tone": false,
-      "feat/peer-percentile": false
+      "feat/peer-percentile": false,
+      "feat/unified-style-insights": false
     }
   }
 }

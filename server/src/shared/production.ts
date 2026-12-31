@@ -229,8 +229,6 @@ export function resolveShareCardSpec(
 }
 
 export interface ShareCardInput {
-  peerPercent?: number | null;
-  peerHistory?: boolean;
   score: number;
   verdict: string;
   summary?: string | null;
@@ -265,8 +263,6 @@ export function normalizeShareCardInput(
       input.forecastHeadline,
       SHARE_CARD_TEXT_LIMITS.forecastHeadline,
     ),
-    ...(input.peerPercent != null && Number.isInteger(input.peerPercent) &&
-      input.peerPercent >= 5 && input.peerPercent <= 95 ? { peerPercent: input.peerPercent, peerHistory: input.peerHistory === true } : {}),
     includePhoto: input.includePhoto === true,
   };
 }

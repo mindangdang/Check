@@ -76,65 +76,6 @@ const jwtEnv = {
   SUPABASE_PUBLISHABLE_KEY: "sb_publishable_example",
 };
 
-test("회원 또래 통계 조회와 철회는 본인 RPC에만 전달하고 집계만 반환한다", async () => {
-  const app = createApp({
-    postgres: true,
-    env: {
-      STAGING_MODE: "1", STAGING_ACCESS_TOKEN: TOKEN, NODE_ENV: "test",
-      SUPABASE_URL: "https://example.supabase.co", SUPABASE_SECRET_KEY: "sb_secret_example",
-    },
-  });
-  const originalFetch = globalThis.fetch;
-  let band: string | null = "20-24";
-  let owner: string | null = null;
-  let peerSqlApplied = true;
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    const { p_principal, p_op, p } = JSON.parse(String(init.body));
-    if (url.endsWith("/check_transition") && p_op === "context") {
-      owner = p_principal;
-      return Response.json({ version: 0, epoch: 3 });
-    }
-    expect(url).toBe("https://example.supabase.co/rest/v1/rpc/check_peer");
-    if (!peerSqlApplied) {
-      return Response.json({ code: "PGRST202", message: "function not found" }, { status: 404 });
-    }
-    if (p_op === "set" && p.band === "25-29") {
-      return Response.json({ message: "PEER_BAND_LOCKED" }, { status: 400 });
-    }
-    expect(p_principal).toBe(owner);
-    expect(p.epoch).toBe(3);
-    if (p_op === "set") {
-      band = p.band;
-      return Response.json({ band });
-    }
-    return Response.json({ band, aggregate: band && p.measurementId
-      ? { score: 86, calculatedAt: 1700000000000, lower: 175, equal: 4, higher: 21 } : null });
-  }) as typeof fetch;
-  try {
-    const get = async (target: object | null) =>
-      (await app.handle(actionReq("getPeerComparison", { args: { target } })))!.json();
-    expect(await get(null)).toEqual({ result: { band, comparison: null } });
-    const target = { measurementId: "example-1", revision: 1 };
-    expect(await get(target)).toEqual({ result: { band, comparison: {
-      count: 200, topPercent: 12, score: 86, calculatedAt: 1700000000000, version: "peer-30d-v1",
-    } } });
-    const invalid = await app.handle(actionReq("setPeerPreference", { args: { band, consent: false } }));
-    expect(invalid?.status).toBe(400);
-    const revoked = await app.handle(actionReq("setPeerPreference", { args: { band: null, consent: false } }));
-    expect(revoked?.status).toBe(200);
-    expect(await get(target)).toEqual({ result: { band: null, comparison: null } });
-    // 서버의 30일 연령대 변경 제한은 클라이언트 제한과 별개로 그대로 전달된다.
-    const locked = await app.handle(actionReq("setPeerPreference", { args: { band: "25-29", consent: true } }));
-    expect(locked?.status).not.toBe(200);
-    expect(await locked!.text()).toContain("PEER_BAND_LOCKED");
-    // 003 미적용 환경에서는 비교만 비활성화되고 조회가 오류로 번지지 않는다.
-    peerSqlApplied = false;
-    expect(await get(target)).toEqual({ result: null });
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
 describe("SEC-04 body/rate limit", () => {
   test("액션별 본문 상한 초과는 413", async () => {
     const app = stagingApp();

@@ -121,7 +121,7 @@ export interface EvaluationSnapshot {
   calibrationChecksum: string | null;
   embeddingSha256: string | null;
   adviceMetrics: MetricEvaluation[];
-  rules: import("./viral").ContentAnalysis["topFixes"];
+  rules: import("./viral").StoredAnalysis["topFixes"];
   features: Record<string, { value: number | null; reliability: number; provenance: "client-observed" | "worker" }>;
   canonical: VNextAggregateResult | null;
   shadow: VNextAggregateResult | null;

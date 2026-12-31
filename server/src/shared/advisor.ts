@@ -1153,7 +1153,7 @@ export function buildLocalAdvice(
     if (makeupCategoryAllowed("makeup")) {
       candidates.push({
         category: "makeup",
-        observation: `사진 속 붉은 영역은 약 ${redPct}%, 색이 튀는 부분은 약 ${blemishPct}%야.`,
+        observation: (skinLocal.rednessAreaRatio ?? 0) >= 0.045 ? "사진 속 붉은 영역이 넓어." : "볼에 색 차이가 보여.",
         title: "붉은 경계에만 컨실러 톡",
         targetRegion: "볼·코 주변",
         reason: "붉은 경계만 살짝 잡으면 자연스러워.",
@@ -1176,7 +1176,7 @@ export function buildLocalAdvice(
     } else {
       candidates.push({
         category: "skin",
-        observation: `사진 속 붉은 영역은 약 ${redPct}%, 색이 튀는 부분은 약 ${blemishPct}%야.`,
+        observation: (skinLocal.rednessAreaRatio ?? 0) >= 0.045 ? "사진 속 붉은 영역이 넓어." : "볼에 색 차이가 보여.",
         title: "붉은 부분에만 시원한 물수건",
         targetRegion: "볼·코 주변",
         reason: "붉은 경계만 살짝 잡으면 자연스러워.",
