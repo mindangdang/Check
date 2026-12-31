@@ -1,3 +1,5 @@
+import { allowedStep } from "../../server/src/shared/styleActions";
+import { userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
 // 숨은 느좋력 카드의 추천과 로컬 폴백. 피드백은 기존 카테고리 기준으로 전송한다.
 import { useState } from "react";
 import {
@@ -11,7 +13,7 @@ import {
 } from "../../server/src/shared/contentPolicy";
 import type { SharedAdvice } from "./Viral";
 import {
-  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey,
+  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey, displayableCard,
   pickPhrase, recommendationsFor, sanitizeColorHex, type StoredAnalysis, type ContentRegion, type InsightRegion,
 } from "../../server/src/shared/viral";
 import {
@@ -148,7 +150,7 @@ function RecommendationCard({
       <AdviceHeading label={rec.targetRegion || recommendationCategoryLabel(rec.category)}
         title={rec.title} seconds={rec.estimatedTimeSeconds} later={later} />
       <div className="hr-advice-txt">
-      {rec.observation?.trim() && !rec.reason?.includes(rec.observation) && <p>{rec.observation}</p>}
+      {userEvidence(rec.observation) && !rec.reason?.includes(rec.observation!) && <p>{rec.observation}</p>}
       {rec.personalizationReason ? (
         <p className="advice-personal">{rec.personalizationReason}</p>
       ) : null}
@@ -240,18 +242,18 @@ export function StyleAdvice({
     const key = recommendationKey(f);
     const reason = "recommendationReason" in f ? f.recommendationReason : null;
     const limitations = "limitations" in f ? f.limitations : null;
-    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) ||
+    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) || !displayableCard(f, excluded) ||
         unsafeUnit([f.title, f.observation, ...steps, reason, f.expectedVisualEffect, limitations])) return [];
     seenFix.add(key);
     const colorHex = "timing" in f ? f.colorHex : sanitizeColorHex(f).colorHex;
-    return [{ ...f, steps, reason, limitations, colorHex, later: "timing" in f && f.timing === "later", key }];
+    return [{ ...f, observation: userEvidence(f.observation) ?? "", steps, reason, limitations: userLimitation(limitations), colorHex, later: "timing" in f && f.timing === "later", key }];
   });
   const insights = legacy?.facialInsights ?? [];
   const unlocks = insights.length ? [] : legacy?.potentialUnlocks ?? [];
   const shown = new Set(fixes.flatMap(f => [f.title, f.observation, ...f.steps, f.expectedVisualEffect])
     .map(normalizeActionText));
   const keepDetail = (text: string | null | undefined): text is string =>
-    !!text?.trim() && text !== "관찰만 남겼어요" && !shown.has(normalizeActionText(text));
+    !!text && !!userEvidence(text) && !shown.has(normalizeActionText(text));
   const local = !aiAnalysis && !rules?.length;
   const advice = localAdvice;
   const recommendations = ((advice?.recommendations ??
@@ -285,7 +287,7 @@ export function StyleAdvice({
         </p>
       )}
 
-      {reaction && <p className="hr-advice-reaction"><b>{reaction.text}</b> {reaction.evidence}</p>}
+      {reaction && <p className="hr-advice-reaction"><b>{reaction.text}</b> {userEvidence(reaction.evidence)}</p>}
       {fixes.map(f => {
         const seen = new Set([normalizeActionText(f.title)]);
         const unique = (value: string | null) => {
@@ -317,32 +319,32 @@ export function StyleAdvice({
         );
       })}
       {insights.map((item, i) => {
-        const excluded = item.stylingMethod === EXCLUDED_METHOD_TEXT;
+        const blocked = item.stylingMethod === EXCLUDED_METHOD_TEXT;
         const duplicate = item.stylingMethod === DUPLICATE_METHOD_TEXT;
         const { recommendedStyle } = item;
-        const title = !excluded && keepDetail(recommendedStyle) ? recommendedStyle : undefined;
-        const details = [item.observation, item.perceivedImpression, excluded || !duplicate ? item.stylingMethod : "",
+        const title = !blocked && allowedStep(recommendedStyle, excluded) ? recommendedStyle : undefined;
+        const details = [item.observation, item.perceivedImpression, blocked || !duplicate ? item.stylingMethod : "",
           item.recommendationReason, item.expectedVisualEffect];
         const visible = [...new Set(details)].filter(text => keepDetail(text) && text !== title &&
           (text === item.observation || !item.observation.includes(text)));
-        if (!visible.length && !title && !keepDetail(item.limitations)) return null;
+        if (!visible.length && !title && !userLimitation(item.limitations)) return null;
         return <article key={item.region + "-" + i} className="advice-rec hr-advice-item">
           <AdviceHeading label={regionLabels[item.region]} title={title} later={!!title && !duplicate} />
           <div className="hr-advice-txt">
             {visible.map(text => <p key={text}>{text}</p>)}
             <p className="evidence">신뢰도 {({ high: "높음", medium: "보통", low: "낮음" })[item.confidence]}
-              {keepDetail(item.limitations) && " · " + item.limitations}</p>
+              {userLimitation(item.limitations) && " · " + item.limitations}</p>
           </div>
         </article>;
       })}
       {unlocks.length > 0 && <p>{pickPhrase("potential", measurementId ?? "").text}</p>}
       {unlocks.map((u, i) => {
-        const title = seenFix.has(methodSignature(u.region, u.action)) || !keepDetail(u.action) ? undefined : u.action;
+        const title = seenFix.has(methodSignature(u.region, u.action)) || !allowedStep(u.action, excluded) ? undefined : u.action;
         const details = [...new Set([u.observation, u.hiddenPotential, u.limitingFactor, u.expectedVisualEffect])]
           .filter(keepDetail);
         if (!title && !details.length) return null;
         return <article key={u.feature + "-" + i} className="advice-rec hr-advice-item">
-          <AdviceHeading label={u.feature} title={title} seconds={u.estimatedSeconds} />
+          <AdviceHeading label={u.region ? regionLabels[u.region] : "스타일"} title={title} seconds={title ? u.estimatedSeconds : null} />
           <div className="hr-advice-txt">
             {details.map(text => <p key={text}>{text}</p>)}
           </div>
@@ -382,11 +384,11 @@ export function StyleAdvice({
         </details>
       )}
 
-      {aiAnalysis && aiAnalysis.cameraAnalysis.recommendations.length > 0 && <div className="advice-context">
+      {aiAnalysis && aiAnalysis.cameraAnalysis.recommendations.some(t => captureTips.includes(t)) && <div className="advice-context">
         <b>촬영 조건 개선</b>
-        {[...new Set(aiAnalysis.cameraAnalysis.recommendations.map(t => t.trim()).filter(Boolean))].map(t => <p key={t}>{t}</p>)}
+        {[...new Set(aiAnalysis.cameraAnalysis.recommendations.filter(t => captureTips.includes(t)))].map(t => <p key={t}>{t}</p>)}
       </div>}
-      {[...new Set((aiAnalysis?.limitations ?? []).map(t => t.trim()).filter(Boolean))].map(t => <p className="evidence" key={t}>{t}</p>)}
+      {[...new Set((aiAnalysis?.limitations ?? []).filter(userLimitation))].map(t => <p className="evidence" key={t}>{t}</p>)}
       {onRecapture && (
         <button className="hr-recheck" type="button" disabled={recaptureBusy} onClick={onRecapture}>
           {recaptureBusy ? "카메라 권한 확인 중…" : "다시 찍어보기"}

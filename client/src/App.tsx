@@ -71,8 +71,10 @@ import {
   buildLocalAdvice,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
-import { applyContentExclusions, projectContent, recommendationsFor, isValidScoringEvidence } from "../../server/src/shared/viral";
-import { excludedAction, excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
+import { userAnalysis, projectContent, recommendationsFor, isValidScoringEvidence } from "../../server/src/shared/viral";
+import { userEvidence, userLimitation } from "../../server/src/shared/userEvidence";
+import { allowedImprovement } from "../../server/src/shared/styleActions";
+import { excludedActionCategories } from "../../server/src/shared/contentPolicy";
 import {
   reliableVerdictCapture,
   verdictTextFor,
@@ -380,9 +382,10 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
         <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
         {catScore != null && <ScoreBar score={catScore} />}
         {value.evaluations.filter(e => e.categoryId === cat && e.status === "available").map((e, i) => {
-          const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label ?? e.metricId;
-          const evidence = [...new Set([...e.observations, ...e.limitations]
-            .map(t => t.trim()).filter(Boolean))].join(" · ");
+          const def = METRIC_REGISTRY.find(m => m.metricId === e.metricId && m.categoryId === cat);
+          if (!def || (e.score != null && (!isNum(e.score) || e.score < 0 || e.score > 100))) return null;
+          const label = def.label;
+          const evidence = [...new Set([...e.observations.filter(userEvidence), ...e.limitations.filter(userLimitation)])].join(" · ");
           return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움{evidence ? ` · ${evidence}` : ""}</p>
             : <CauseBar key={e.metricId} name={label}
               pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
@@ -402,17 +405,19 @@ const ruleTopics: Record<string, string> = {
   skin_texture_presentation: "피부 질감과 부분적인 색 차이",
 };
 
-function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey) {
+function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey, technical = false) {
   if (display.evaluation?.engine !== "basic" || (key !== "harmony" && key !== "skin")) return null;
   const category = key === "harmony" ? "face" : "skin";
   const metrics = (display.evaluation.adviceMetrics ?? []).filter(metric =>
-    metric.categoryId === category && isNum(metric.score) &&
+    metric.categoryId === category && isNum(metric.score) && metric.score >= 0 && metric.score <= 100 &&
+    isNum(metric.reliability) && metric.reliability >= 0 && metric.reliability <= 1 &&
     METRIC_REGISTRY.some(def => def.metricId === metric.metricId && def.categoryId === category &&
       def.source === metric.source && def.status === "available" && metric.visibility === "observed" && metric.featureRefs?.length &&
       metric.featureRefs.every(ref => def.requiredFeatures.includes(ref))));
   return metrics.map(metric => {
     const label = ruleTopics[metric.metricId] ?? METRIC_REGISTRY.find(def => def.metricId === metric.metricId)!.label;
-    const reliable = metric.reliability >= 0.5 && metric.score! >= 0 && metric.score! <= 100;
+    if (technical) return <p key={metric.metricId} className="evidence">{label} {Math.round(metric.score!)}점</p>;
+    const reliable = metric.reliability >= 0.5;
     const point = metric.score! > VNEXT_REFERENCE_SCORE ? "잘된 점" :
       metric.score! < VNEXT_REFERENCE_SCORE ? "개선 여지" : null;
     return <p key={metric.metricId} className="evidence">
@@ -2202,9 +2207,8 @@ export function App() {
         score: session.result.score,
         featureValues: session.featureValues,
         adviceSummary: (content?.analysis &&
-          recommendationsFor(applyContentExclusions(content.analysis, profile))[0]?.title) ??
-          (session.advice?.summary && !excludedAdviceText(session.advice.summary, excludedActionCategories(profile))
-            ? session.advice.summary : null),
+          recommendationsFor(userAnalysis(content.analysis, profile))[0]?.title) ??
+          userEvidence(session.advice?.summary) ?? null,
       });
     }
     pendingStylingRef.current = true;
@@ -2584,7 +2588,7 @@ export function App() {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: visibleAnalysis ? applyContentExclusions(visibleAnalysis, profile) : null,
+    analysis: visibleAnalysis ? userAnalysis(visibleAnalysis, profile) : null,
     busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
     error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
@@ -3130,11 +3134,10 @@ export function App() {
                   name={VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]}
                   pctText={score == null ? "평가 불가" : `${score}점 · ${item.level}/10`}
                   widthPct={score}
-                  evidence={hasCategoryEvidence(key, item) && !excludedAdviceText(item.evidence, excluded)
-                    ? item.evidence : undefined}>
+                  evidence={hasCategoryEvidence(key, item) ? userEvidence(item.evidence) : undefined}>
                   {item.level != null && isValidScoringEvidence(item.evidence) && item.improvement &&
                     hasCategoryEvidence(key, item) &&
-                    !excludedAdviceText(item.evidence, excluded) && !excludedAction(excluded, undefined, [item.improvement], []) &&
+                    userEvidence(item.evidence) && allowedImprovement(item.improvement, excluded) &&
                     <p className="evidence"><b className="hr-point" data-point="개선 여지">개선 여지</b>{item.improvement}</p>}
                 </CauseBar>;
               })}
@@ -3151,7 +3154,7 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-            {[...new Set((display.evaluation?.limitations ?? []).map(t => t.trim()).filter(Boolean))]
+            {[...new Set((display.evaluation?.limitations ?? []).filter(userLimitation))]
               .map(t => <p key={t} className="evidence">{t}</p>)}
             {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
             {display.scoreKind !== "learned" && display.categoryScores && (
@@ -3235,13 +3238,19 @@ export function App() {
               <details className="hr-score-technical">
                 <summary>평가 기술 정보</summary>
                 {Object.entries(categoryEvidence ?? {}).map(([key, item]) => {
-                  const texts = [item.evidence, item.improvement].filter((text): text is string =>
-                    !!text && !hasCategoryEvidence(key, item) && !excludedAdviceText(text, excluded));
+                  const texts = [userEvidence(item.evidence),
+                    item.level != null && userEvidence(item.evidence) && item.improvement &&
+                      allowedImprovement(item.improvement, excluded) ? item.improvement : null]
+                    .filter((text): text is string => !!text && !hasCategoryEvidence(key, item));
                   return texts.length > 0 && <p key={key} className="evidence">
                     {texts.join(" · ")}
                   </p>;
                 })}
-                {[...new Set((display.evaluation?.explanation ?? []).map(t => t.trim()).filter(Boolean))]
+                {display.evaluation?.explanation?.length ? <>
+                  {ruleEvidence(display, "harmony", true)}
+                  {ruleEvidence(display, "skin", true)}
+                </> : null}
+                {[...new Set((display.evaluation?.explanation ?? []).filter(userEvidence))]
                   .map(t => <p key={t} className="evidence">{t}</p>)}
                 {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
                 {viewingRecord && display.evaluation?.shadow && <>

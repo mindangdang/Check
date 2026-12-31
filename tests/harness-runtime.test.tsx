@@ -165,6 +165,13 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     if (!("recommendations" in current)) throw new Error("expected unified");
     const first = current.recommendations[0]!;
     if ("source" in first) throw new Error("expected provider");
+    const raw = { ...first, observation: "입술 색이 연해. confidence=0.91" };
+    const injected = { ...first, steps: ["중앙에 톡톡 찍고 볼에 색을 입혀."] };
+    await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [raw, injected] } })} />);
+    expect(count(".hr-advice-item")).toBe(1);
+    expect(container.textContent).not.toContain("0.91");
+    expect(container.textContent).not.toContain("볼에 색을 입혀");
+    expect(container.querySelector(".hr-advice-time")?.textContent).toBe("30초");
     const unknown = { ...first, estimatedSeconds: null };
     await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [unknown] } })} />);
     expect(count(".hr-advice-item")).toBe(1);

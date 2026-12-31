@@ -88,11 +88,11 @@ import {
 } from "./shared/longTerm";
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
-  contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateContentSemantics,
+  contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateNewContent, validateContentSemantics,
   readStoredContent, projectContent, hasContent, finalizeRecommendations,
   adviceContext, ruleFixes, contentResultSchema,
-  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
-  salvageLunaContent, applyContentExclusions, sanitizeExperimentalEvidence,
+  scoreContent, lunaContentSchema, lunaProviderSchema, materializeContent, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
+  salvageProviderContent, userAnalysis, sanitizeExperimentalEvidence,
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
@@ -3797,9 +3797,10 @@ export const Actions = {
         let raw: z.infer<typeof lunaContentSchema>;
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
-          raw = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaContentSchema, salvage: raw => salvageLunaContent(raw, profile),
+          const provider = await ctx.inference.complete(prompt, {
+            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile),
           });
+          raw = materializeContent(provider);
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -3819,7 +3820,7 @@ export const Actions = {
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        const analysis = applyContentExclusions(semantic.analysis, profile);
+        const analysis = userAnalysis(semantic.analysis, profile);
         if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
@@ -3829,9 +3830,10 @@ export const Actions = {
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };
         // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
-        finalizeRecommendations(analysis, snapshot.rules, trusted, profile, removed);
+        // 이전 snapshot의 미분류 Rule 후보를 신규 canonical 결과에 섞지 않는다.
+        finalizeRecommendations(analysis, snapshot.rules.filter(rule => rule.actions), trusted, profile, removed);
         const issues: { code: string; path: string }[] = [];
-        const result = validateContentResult({
+        const result = validateNewContent({
           experimental, analysis, usage,
           ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.recommendations.length },
         }, trusted, issues, profile);

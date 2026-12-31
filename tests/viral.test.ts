@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   LEGACY_CONTENT_SCHEMA_VERSION, PHRASE_REGISTRY, STYLE_REGISTRY, TAG_REGISTRY,
-  adviceMetricContextHash, buildContentPrompt,
+  adviceContext, adviceMetricContextHash, buildContentPrompt,
   canonicalAdviceMetricContext, challengeComparable, contentCacheKeyMaterial,
   deriveTopFixesStatus, monthlyWrapped, pickPhrase, selfGap, readStoredContent,
   validateContentAnalysis, validateContentSemantics, CONTENT_SCHEMA_VERSION, lunaContentSchema,
   salvageLunaContent, validateContentResult, projectContent, finalizeRecommendations, recommendationsFor,
   type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
+  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema,
 } from "../server/src/shared/viral";
 import { reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
 import { isUnsafeText } from "../server/src/shared/contentPolicy";
@@ -433,6 +434,104 @@ describe("content-1.5.0 통합 추천", () => {
     genderPreference: "unspecified" as const, preferredVibes: [], preferredCategories: [],
     excludedCategories: ["brow"], makeupPreference: "none" as const, availableTimeSeconds: 20,
   };
+  test("신규 행동은 원문 전체를 검증하고 복원 시에도 현재 제외 정책을 다시 적용한다", () => {
+    const prefs = { ...profile, excludedCategories: [], availableTimeSeconds: null };
+    const context = { snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [] };
+    type ProviderCard = ReturnType<typeof lunaProviderSchema.parse>["analysis"]["recommendations"][number];
+    const card: ProviderCard = {
+      region: "hair", category: "hair", observation: hair.observation, timing: "now",
+      estimatedSeconds: 30, confidence: "high", colorHex: null, limitations: null,
+      actions: [{ type: "sweepBangs", category: "hair" }],
+    };
+    const lift: ProviderCard = { ...card, actions: [{ type: "liftBangs", category: "hair" }] };
+    const mixed = { ...card, actions: [...card.actions, { type: "fillBrow", category: "brow" }] };
+    const blocked = { ...input, analysis: { ...input.analysis, recommendations: [
+      { ...card, recommendationReason: "앞머리를 넘긴 다음 그 자리에 색을 입혀." },
+      { ...card, actions: [{ type: "roseLip", category: "hair" }] },
+      { ...card, observation: "앞머리가 눈썹을 덮고 있어. 이어 볼에 색을 입혀." },
+      { ...card, actions: [...card.actions, ...lift.actions, ...mixed.actions.slice(1)] },
+      mixed, card, lift,
+    ] } };
+    expect(lunaProviderSchema.safeParse(blocked).success).toBe(false);
+    const rescued = salvageProviderContent(blocked, prefs)!;
+    expect(rescued.analysis.recommendations).toEqual([card, lift]);
+    const raw = materializeContent(rescued);
+    const analysis = applyContentExclusions(validateContentSemantics({ ...raw.analysis, status: "partial" }).analysis, prefs);
+    if (!("recommendations" in analysis)) throw new Error("expected unified");
+    finalizeRecommendations(analysis, [], context, prefs, []);
+    const envelope = { ...raw, analysis, ranking: { generated: 2, selected: 2, rules: 0, removed: [] } };
+    const saved = validateNewContent(envelope, context, [], prefs)!;
+    expect(saved.analysis.status).toBe("partial");
+    expect(recommendationsFor(saved.analysis).map(item => item.steps)).toEqual([hair.steps, ["앞머리를 눈썹 위로 올려봐."]]);
+    for (const extra of [{ steps: ["앞머리를 넘기며 볼에 색을 입혀."] }, { actions: undefined },
+      { expectedVisualEffect: "차분해 보이도록 볼에 색을 입혀." }, { observation: "눈썹 산이 높아 보여. confidence=0.91" }]) {
+      expect(validateNewContent({ ...envelope, analysis: { ...analysis,
+        recommendations: [{ ...analysis.recommendations[0], ...extra }, analysis.recommendations[1]] } }, context, [], prefs)).toBeNull();
+    }
+    for (const guest of [false, true]) {
+      const visible = projectContent(readStoredContent(saved, context)!, { ...prefs, excludedCategories: ["hair"] }, guest);
+      expect(recommendationsFor(visible.analysis)).toHaveLength(0);
+      expect(visible.analysis.currentStyle.evidence).toContain(hair.observation);
+      expect(visible.experimental?.categories.skin.level).toBe(9);
+    }
+  });
+
+  test("원시 근거는 신규 level을 구제하지 않으며 저장된 점수와 원본은 보존한다", () => {
+    const evidence = "양 볼의 피부 톤이 고르게 보여. rednessAreaRatio=0.27";
+    const raw = { ...input, analysis: { ...input.analysis, recommendations: [] },
+      experimental: { categories: { ...input.experimental.categories, skin: { level: 9, scope: "skin", evidence } } } };
+    expect(lunaProviderSchema.safeParse(raw).success).toBe(false);
+    const rescued = salvageProviderContent(raw, null)!;
+    expect(rescued.experimental.categories.skin.level).toBeNull();
+    expect(rescued.experimental.categories.harmony.level).toBe(7);
+    const saved = readStoredContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } })!;
+    for (const guest of [false, true]) {
+      const visible = projectContent(saved, null, guest);
+      expect(contentResultSchema.safeParse(visible).success).toBe(true);
+      expect(visible.experimental?.categories.skin).toMatchObject({ level: 9, evidence: "판단 근거가 부족해요." });
+      expect(visible.experimental?.categories.harmony.evidence).toBe(score.evidence);
+    }
+    expect(saved.experimental?.categories.skin.evidence).toBe(evidence);
+  });
+
+  test("Rule 측정 근거는 확인한 지표로 설명하고 실행 시간은 보존한다", () => {
+    const metric = { score: 60, reliability: 0.9, status: "available", visibility: "observed" };
+    const snapshot = {
+      measurementId: "snap", modelVersion: "test", engine: "basic", limitations: [],
+      adviceMetrics: [
+        { ...metric, metricId: "skin_tone_presentation", featureRefs: ["rednessAreaRatio"] },
+        { ...metric, metricId: "skin_texture_presentation", featureRefs: ["blemishAreaRatio"] },
+      ],
+      features: { rednessAreaRatio: { value: 0.13, reliability: 0.9 }, blemishAreaRatio: { value: 0.05, reliability: 0.9 } },
+    } as unknown as Parameters<typeof ruleFixes>[0];
+    const rules = ruleFixes(snapshot, { ...profile, availableTimeSeconds: null }, 0.9);
+    expect(rules[0]?.observation).toBe("사진 속 붉은 영역이 넓어.");
+    expect(rules[0]?.steps[0]).toContain("30초");
+    expect(rules[0]?.actions?.map(action => action.category)).toEqual(["skin", "skin", "skin"]);
+    const prefs = { ...profile, availableTimeSeconds: null, excludedCategories: ["skin"] };
+    expect(allowedRecommendation(rules[0]!, prefs)).toBe(false);
+    const context = adviceContext(snapshot);
+    const provider = lunaProviderSchema.parse({ ...input, analysis: { ...input.analysis, recommendations: [{
+      region: "hair", category: "hair", observation: hair.observation, timing: "now",
+      estimatedSeconds: 30, confidence: "high", colorHex: null, limitations: null,
+      actions: [{ type: "sweepBangs", category: "hair" }],
+    }] } });
+    const raw = materializeContent(provider);
+    const analysis = applyContentExclusions(validateContentSemantics({ ...raw.analysis, status: "partial" }).analysis, prefs);
+    if (!("recommendations" in analysis)) throw new Error("expected unified");
+    const removed: string[] = [];
+    finalizeRecommendations(analysis, rules, context, prefs, removed);
+    expect(analysis.recommendations.map(item => item.category)).toEqual(["hair"]);
+    const envelope = { ...raw, analysis, ranking: { generated: 1, selected: 1, rules: 1, removed } };
+    expect(validateNewContent(envelope, context, [], prefs)).not.toBeNull();
+    finalizeRecommendations(analysis, rules, context, { ...prefs, excludedCategories: [] }, []);
+    expect(analysis.recommendations.map(item => item.category).sort()).toEqual(["hair", "skin"]);
+    const combined = { ...envelope, ranking: { ...envelope.ranking, selected: 2 } };
+    expect(validateNewContent(combined, context, [], prefs)).toBeNull();
+    expect(validateNewContent(combined, context, [], { ...prefs, excludedCategories: [] })).not.toBeNull();
+  });
+
   test("단일 provider 배열 → 우선순위 → 저장·복원 → 표시용 필터", () => {
     const raw = lunaContentSchema.parse(input);
     expect(lunaContentSchema.safeParse({ ...input, analysis: { ...input.analysis, topFixes: [] } }).success).toBe(false);
