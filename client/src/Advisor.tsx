@@ -11,7 +11,7 @@ import {
 } from "../../server/src/shared/contentPolicy";
 import type { SharedAdvice } from "./Viral";
 import {
-  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature,
+  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey,
   pickPhrase, recommendationsFor, sanitizeColorHex, type StoredAnalysis, type ContentRegion, type InsightRegion,
 } from "../../server/src/shared/viral";
 import {
@@ -98,8 +98,8 @@ function AdviceHeading({ label, title, seconds, later }: {
   return <header className="hr-advice-head">
     <div className="hr-advice-meta">
       <span>{label}</span>
-      {later ? <span>평소 스타일링</span> : title &&
-        <span className="hr-advice-time">{timeLabel(seconds) || "지금 바로"}</span>}
+      {later ? <span>평소 스타일링</span> : title && seconds != null &&
+        <span className="hr-advice-time">{timeLabel(seconds)}</span>}
     </div>
     {title && <h4>{title}</h4>}
   </header>;
@@ -236,12 +236,11 @@ export function StyleAdvice({
   const fixes = (aiAnalysis ? recommendationsFor(aiAnalysis) : rules ?? []).flatMap(f => {
     const steps = [...new Set(f.steps.map(step => step.trim()).filter(Boolean))];
     if (!f.title?.trim() || !steps.length) return [];
-    const key = methodSignature(f.region, steps.join(" "));
+    const key = recommendationKey(f);
     const reason = "recommendationReason" in f ? f.recommendationReason : null;
     const limitations = "limitations" in f ? f.limitations : null;
-    if (seenFix.has(key) || (f.estimatedSeconds ?? 0) > (profile?.availableTimeSeconds ?? Infinity) ||
-        unsafeUnit([f.title, f.observation, ...steps, reason, f.expectedVisualEffect, limitations]) ||
-        !allowed([f.title, ...steps], [f.observation, reason ?? "", f.expectedVisualEffect, limitations ?? ""], f.category)) return [];
+    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) ||
+        unsafeUnit([f.title, f.observation, ...steps, reason, f.expectedVisualEffect, limitations])) return [];
     seenFix.add(key);
     const colorHex = "timing" in f ? f.colorHex : sanitizeColorHex(f).colorHex;
     return [{ ...f, steps, reason, limitations, colorHex, later: "timing" in f && f.timing === "later", key }];

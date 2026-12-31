@@ -3552,7 +3552,7 @@ export const Actions = {
     description: "저장된 측정의 분석만 조회한다. 사진이나 모델 호출은 사용하지 않는다.",
     request: z.object({ measurementId: z.string().min(8).max(80), revision: z.number().int().positive() }).strict(),
     response: z.object({ analysis: contentAnalysisSchema.nullable(),
-      categories: lunaContentSchema.shape.experimental.shape.categories.nullable() }),
+      categories: contentResultSchema.shape.experimental.unwrap().shape.categories.nullable() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();

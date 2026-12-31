@@ -162,6 +162,14 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expect(container.textContent).toContain("평소 스타일링");
     expect(container.textContent).toContain("셔츠와 잘 어울려.");
     expect(container.textContent).not.toContain("앞머리 정리");
+    if (!("recommendations" in current)) throw new Error("expected unified");
+    const first = current.recommendations[0]!;
+    if ("source" in first) throw new Error("expected provider");
+    const unknown = { ...first, estimatedSeconds: null };
+    await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [unknown] } })} />);
+    expect(count(".hr-advice-item")).toBe(1);
+    expect(count(".hr-advice-time")).toBe(0);
+    expect(container.textContent).not.toContain("0초");
   });
 
   test("카드 열기/닫기 반복에도 개수 유지", async () => {

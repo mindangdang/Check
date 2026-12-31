@@ -409,7 +409,9 @@ function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey) {
   const category = key === "harmony" ? "face" : "skin";
   const metrics = (display.evaluation.adviceMetrics ?? []).filter(metric =>
     metric.categoryId === category && isNum(metric.score) &&
-    METRIC_REGISTRY.some(def => def.metricId === metric.metricId && def.categoryId === category));
+    METRIC_REGISTRY.some(def => def.metricId === metric.metricId && def.categoryId === category &&
+      def.source === metric.source && metric.visibility === "observed" && metric.featureRefs?.length &&
+      metric.featureRefs.every(ref => def.requiredFeatures.includes(ref))));
   return metrics.map(metric => {
     const label = ruleTopics[metric.metricId] ?? METRIC_REGISTRY.find(def => def.metricId === metric.metricId)!.label;
     const reliable = metric.reliability >= 0.5 && metric.score! >= 0 && metric.score! <= 100;
@@ -423,10 +425,9 @@ function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey) {
   });
 }
 
-// 과거 기록의 원시 수치나 항목이 섞인 근거는 원문을 기술 정보에 보존한다.
-function needsTechnicalView(key: string, evidence: string) {
-  return /신뢰도|기여도|가중치|비중|기기 측정|\d[.,]\d|\d\s*%|\d\s*(?:mm|cm|px)|\d\s*[:：]\s*\d/i.test(evidence) ||
-    (key === "vibe" && /피부|붉은기|잡티|윤곽|이목구비|턱선|얼굴 배치/.test(evidence));
+// 과거 기록과 혼합 근거는 항목에 재귀속하지 않고 원문을 따로 보여준다.
+function hasCategoryEvidence(key: string, item: { scope?: string }) {
+  return item.scope === key;
 }
 
 function CauseBar({
@@ -3128,10 +3129,10 @@ export function App() {
                   name={VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]}
                   pctText={score == null ? "평가 불가" : `${score}점 · ${item.level}/10`}
                   widthPct={score}
-                  evidence={!needsTechnicalView(key, item.evidence) && !excludedAdviceText(item.evidence, excluded)
+                  evidence={hasCategoryEvidence(key, item) && !excludedAdviceText(item.evidence, excluded)
                     ? item.evidence : undefined}>
                   {item.level != null && isValidScoringEvidence(item.evidence) && item.improvement &&
-                    !needsTechnicalView(key, item.evidence) && !needsTechnicalView(key, item.improvement) &&
+                    hasCategoryEvidence(key, item) &&
                     !excludedAdviceText(item.evidence, excluded) && !excludedAdviceText(item.improvement, excluded) &&
                     <p className="evidence"><b className="hr-point" data-point="개선 여지">개선 여지</b>{item.improvement}</p>}
                 </CauseBar>;
@@ -3229,15 +3230,14 @@ export function App() {
             </p>
             {(display.evaluation?.explanation?.length || display.evaluation?.canonical ||
               (viewingRecord && display.evaluation?.shadow) || Object.entries(categoryEvidence ?? {}).some(
-                ([key, item]) => needsTechnicalView(key, item.evidence) ||
-                  (item.improvement && needsTechnicalView(key, item.improvement)))) ? (
+                ([key, item]) => !hasCategoryEvidence(key, item))) ? (
               <details className="hr-score-technical">
                 <summary>평가 기술 정보</summary>
                 {Object.entries(categoryEvidence ?? {}).map(([key, item]) => {
                   const texts = [item.evidence, item.improvement].filter((text): text is string =>
-                    !!text && needsTechnicalView(key, text) && !excludedAdviceText(text, excluded));
+                    !!text && !hasCategoryEvidence(key, item) && !excludedAdviceText(text, excluded));
                   return texts.length > 0 && <p key={key} className="evidence">
-                    {VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]} · {texts.join(" · ")}
+                    {texts.join(" · ")}
                   </p>;
                 })}
                 {[...new Set((display.evaluation?.explanation ?? []).map(t => t.trim()).filter(Boolean))]
