@@ -33,7 +33,7 @@ describe("홈 목업 구조", () => {
     expect(app.match(/\{aiToggle\}/g)?.length).toBe(1);
     expect(app).toContain('role="switch"');
     expect(app).toContain("aria-checked={aiOn}");
-    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27
+    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"); // Owner 2026-12-27
     expect(app).toContain("AI 맞춤 없이 점수만 빠르게 확인해요");
     expect(css).toContain('.hr-ai-toggle[aria-checked="true"]{background:var(--hr-ink)');
   });
@@ -66,7 +66,7 @@ describe("결과 목업 구조", () => {
     expect(app).not.toContain("밀어서 보기");
     // 오늘의 인상/오늘 상태 중복 제거, 회색 notes 박스 삭제
     expect(app).not.toContain("오늘의 인상");
-    expect(app).toContain("오늘 상태:");
+    expect(app).not.toContain("오늘 상태:");
     expect(app).toContain("실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요.");
     const idx = order.map((t) => result.indexOf(t));
     expect(idx.every((v) => v >= 0)).toBe(true);
@@ -85,10 +85,10 @@ describe("결과 목업 구조", () => {
     expect(app).not.toContain("평소 72");
   });
 
-  test("TOP 3 제목·rank·시간 chip", () => {
-    expect(advisor).toContain("지금 고칠 것 TOP 3");
-    expect(advisor).toContain("hr-top3-rank");
-    expect(advisor).toContain("hr-top3-time");
+  test("통합 조언 제목·부위·시간 chip", () => {
+    expect(advisor).toContain("recommendationsFor(aiAnalysis)");
+    expect(advisor).toContain("hr-advice-meta");
+    expect(advisor).toContain("hr-advice-time");
   });
 });
 
@@ -154,7 +154,7 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     expect(app).toContain("<ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`}");
   });
 
-  test("점수 상세 텍스트는 박스 1 안에만, 메인엔 점수+팩폭+오늘 상태만", () => {
+  test("점수 상세 텍스트는 박스 1 안에만, 메인엔 점수+팩폭만", () => {
     const result = app.slice(app.indexOf("const resultSection"));
     const box1 = result.indexOf("점수 상세보기");
     const viralPanel = result.indexOf("<ViralPanel");
@@ -174,10 +174,10 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       expect(i).toBeGreaterThan(box1);
       expect(i).toBeLessThan(viralPanel);
     }
-    // 메인 히어로: 점수·팩폭 사진·오늘 상태 요약만
+    // 메인 히어로: 점수·팩폭 사진만
     const main = result.slice(0, box1);
     expect(main).toContain("hr-verdict-photo");
-    expect(main).toContain("hr-today-summary");
+    expect(main).not.toContain("hr-today-summary");
     expect(main).not.toContain("explanation");
     // 오늘 상태 요약이 상세 explanation을 재사용하지 않음
     expect(app).not.toContain("r.evaluation.explanation[0]");

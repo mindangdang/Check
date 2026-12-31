@@ -88,11 +88,11 @@ import {
 } from "./shared/longTerm";
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
-  contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateContentSemantics,
-  readStoredContent, projectContent, hasContent, deriveTopFixesStatus,
-  adviceContext, rankFixes, ruleFixes, contentResultSchema,
-  scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
-  salvageLunaContent, applyContentExclusions, sanitizeExperimentalEvidence,
+  contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateNewContent, validateContentSemantics,
+  readStoredContent, projectContent, hasContent, finalizeRecommendations,
+  adviceContext, ruleFixes, contentResultSchema,
+  scoreContent, lunaContentSchema, lunaProviderSchema, materializeContent, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
+  salvageProviderContent, userAnalysis, sanitizeExperimentalEvidence,
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
@@ -3552,7 +3552,7 @@ export const Actions = {
     description: "저장된 측정의 분석만 조회한다. 사진이나 모델 호출은 사용하지 않는다.",
     request: z.object({ measurementId: z.string().min(8).max(80), revision: z.number().int().positive() }).strict(),
     response: z.object({ analysis: contentAnalysisSchema.nullable(),
-      categories: lunaContentSchema.shape.experimental.shape.categories.nullable() }),
+      categories: contentResultSchema.shape.experimental.unwrap().shape.categories.nullable() }),
     async handler(ctx, args) {
       requireOwner(ctx);
       const db = ctx.db<typeof schema>();
@@ -3797,9 +3797,10 @@ export const Actions = {
         let raw: z.infer<typeof lunaContentSchema>;
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
-          raw = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaContentSchema, salvage: salvageLunaContent,
+          const provider = await ctx.inference.complete(prompt, {
+            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile),
           });
+          raw = materializeContent(provider);
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -3810,52 +3811,32 @@ export const Actions = {
             })),
           } };
         }
-        const { candidates, status, ...content } = raw.analysis;
-        const generated = candidates.length;
+        const generated = raw.analysis.recommendations.length;
         const semantic = validateContentSemantics({
-          ...content, status: status === "unassessable" ? status : "partial",
-          topFixes: candidates, topFixesStatus: deriveTopFixesStatus(candidates), potentialUnlocks: [],
-        }, trusted, true);
+          ...raw.analysis, status: raw.analysis.status === "unassessable" ? "unassessable" : "partial",
+        }, trusted);
         if (!semantic.ok) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        let analysis = semantic.analysis;
+        const analysis = userAnalysis(semantic.analysis, profile);
+        if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
-        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
+        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^recommendations\[\d+\]$/.test(i.path)).map(i => i.code);
         if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };
-        if (analysis.status !== "unassessable") {
-          const capture = applyContentExclusions({
-            ...analysis, topFixes: analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture"),
-          }, profile).topFixes;
-          analysis.cameraAnalysis.recommendations = [...new Set([
-            ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
-          ])].slice(0, 6);
-          // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
-          const otherEvidence = applyContentExclusions({ ...analysis, topFixes: [] }, profile);
-          const requiredCandidates = hasContent(otherEvidence, experimental)
-            ? undefined : analysis.topFixes;
-          analysis.topFixes = rankFixes(
-            [...snapshot.rules, ...analysis.topFixes], trusted, profile, removed, requiredCandidates,
-          );
-          // region이 아닌 행동 category 기준 제외 필터(라벨 위장 포함).
-          // potentialUnlocks 입력은 위에서 []로 고정돼 신규 결과에 없다.
-          const beforeExclusions = analysis.topFixes.length;
-          analysis = applyContentExclusions(analysis, profile);
-          for (let i = analysis.topFixes.length; i < beforeExclusions; i++) {
-            removed.push("excluded_category");
-          }
-        }
+        // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
+        // 이전 snapshot의 미분류 Rule 후보를 신규 canonical 결과에 섞지 않는다.
+        finalizeRecommendations(analysis, snapshot.rules.filter(rule => rule.actions), trusted, profile, removed);
         const issues: { code: string; path: string }[] = [];
-        const result = validateContentResult({
+        const result = validateNewContent({
           experimental, analysis, usage,
-          ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.topFixes.length },
-        }, trusted, issues);
+          ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.recommendations.length },
+        }, trusted, issues, profile);
         if (!result) return { result: null, cached: false, usage, failure: {
           stage: "final_validation", code: "VISION_INVALID_OUTPUT",
           providerStatus: usage?.providerStatus ?? null, issues,

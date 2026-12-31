@@ -71,9 +71,10 @@ import {
   buildLocalAdvice,
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
-import { applyContentExclusions, projectContent } from "../../server/src/shared/viral";
-import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
-import { AdvisorPanel } from "./Advisor";
+import { userAnalysis, projectContent, recommendationsFor, isValidScoringEvidence } from "../../server/src/shared/viral";
+import { userEvidence, userLimitation } from "../../server/src/shared/userEvidence";
+import { allowedImprovement } from "../../server/src/shared/styleActions";
+import { excludedActionCategories } from "../../server/src/shared/contentPolicy";
 import {
   reliableVerdictCapture,
   verdictTextFor,
@@ -81,7 +82,7 @@ import {
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
-import { CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY, type VNextAggregateResult } from "../../server/src/shared/scoringVNext";
+import { CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY, VNEXT_REFERENCE_SCORE, type VNextAggregateResult } from "../../server/src/shared/scoringVNext";
 import {
   isGuestSession,
 } from "../../server/src/shared/production";
@@ -275,7 +276,6 @@ function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResu
 
 function statusLabel(r: DisplayResult): string {
   const scoring = r.evaluation?.scoring;
-  if (scoring?.scoringMode === "hybrid") return "규칙 30% + AI 70%로 계산했어요.";
   if (scoring) return "규칙 기반 점수 · " + (scoring.vlmStatus === "partial" || scoring.vlmStatus === "unassessable"
     ? "AI가 다 확인하기 어려워 기본 점수를 유지했어요." : "기존 평가 방식으로 산정했어요.");
   const kind =
@@ -381,16 +381,15 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
         <b>{CATEGORY_LABELS[cat]} · {Math.round(CATEGORY_WEIGHTS[cat] * 100)}%</b>
         <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
         {catScore != null && <ScoreBar score={catScore} />}
-        {value.evaluations.filter(e => e.categoryId === cat).map((e, i) => {
-          const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label ?? e.metricId;
-          const evidence = [...new Set([...e.observations, ...e.limitations]
-            .map(t => t.trim()).filter(Boolean))].join(" · ");
+        {value.evaluations.filter(e => e.categoryId === cat && e.status === "available").map((e, i) => {
+          const def = METRIC_REGISTRY.find(m => m.metricId === e.metricId && m.categoryId === cat);
+          if (!def || (e.score != null && (!isNum(e.score) || e.score < 0 || e.score > 100))) return null;
+          const label = def.label;
+          const evidence = [...new Set([...e.observations.filter(userEvidence), ...e.limitations.filter(userLimitation)])].join(" · ");
           return e.score == null ? <p key={e.metricId} className="evidence">{label} · 평가 어려움{evidence ? ` · ${evidence}` : ""}</p>
             : <CauseBar key={e.metricId} name={label}
               pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
               evidence={[e.provenance === "worker" ? "학습형 추정" : "기기 측정",
-                ...(Number.isFinite(e.reliability)
-                  ? [`신뢰도 ${Math.round(e.reliability * 100)}%`] : []),
                 ...(evidence ? [evidence] : [])].join(" · ")} />;
         })}
       </div>;
@@ -398,17 +397,55 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
   </div>;
 }
 
+// 기본 Rule의 face/skin만 대응한다. VNext의 다른 지표와 AI 항목은 합산하지 않는다.
+const ruleTopics: Record<string, string> = {
+  facial_balance: "눈꼬리·볼·턱의 좌우 배치",
+  contour_harmony: "턱선과 배경의 밝기 차이",
+  skin_tone_presentation: "양 볼의 색 균일도와 붉은 영역",
+  skin_texture_presentation: "피부 질감과 부분적인 색 차이",
+};
+
+function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey, technical = false) {
+  if (display.evaluation?.engine !== "basic" || (key !== "harmony" && key !== "skin")) return null;
+  const category = key === "harmony" ? "face" : "skin";
+  const metrics = (display.evaluation.adviceMetrics ?? []).filter(metric =>
+    metric.categoryId === category && isNum(metric.score) && metric.score >= 0 && metric.score <= 100 &&
+    isNum(metric.reliability) && metric.reliability >= 0 && metric.reliability <= 1 &&
+    METRIC_REGISTRY.some(def => def.metricId === metric.metricId && def.categoryId === category &&
+      def.source === metric.source && def.status === "available" && metric.visibility === "observed" && metric.featureRefs?.length &&
+      metric.featureRefs.every(ref => def.requiredFeatures.includes(ref))));
+  return metrics.map(metric => {
+    const label = ruleTopics[metric.metricId] ?? METRIC_REGISTRY.find(def => def.metricId === metric.metricId)!.label;
+    if (technical) return <p key={metric.metricId} className="evidence">{label} {Math.round(metric.score!)}점</p>;
+    const reliable = metric.reliability >= 0.5;
+    const point = metric.score! > VNEXT_REFERENCE_SCORE ? "잘된 점" :
+      metric.score! < VNEXT_REFERENCE_SCORE ? "개선 여지" : null;
+    return <p key={metric.metricId} className="evidence">
+      {reliable && point && <b className="hr-point" data-point={point}>{point}</b>}
+      {label}{!reliable ? " · 측정이 불확실해 참고만 해줘." :
+        point === "개선 여지" ? "에서 점수가 낮았어." : point === "잘된 점" ? "에서 점수가 높았어." : ""}
+    </p>;
+  });
+}
+
+// 과거 기록과 혼합 근거는 항목에 재귀속하지 않고 원문을 따로 보여준다.
+function hasCategoryEvidence(key: string, item: { scope?: string }) {
+  return item.scope === key;
+}
+
 function CauseBar({
   name,
   pctText,
   widthPct,
   evidence,
+  children,
   tone,
 }: {
   name: string;
   pctText: string;
   widthPct: number | null;
   evidence?: string;
+  children?: React.ReactNode;
   tone?: number;
 }) {
   const [width, setWidth] = useState(0);
@@ -431,6 +468,7 @@ function CauseBar({
         />
       </div>}
       {evidence && <p className="evidence">{evidence}</p>}
+      {children}
     </div>
   );
 }
@@ -2168,12 +2206,14 @@ export function App() {
         imgUrl: session.imgUrl,
         score: session.result.score,
         featureValues: session.featureValues,
-        adviceSummary: content?.analysis?.topFixes[0]?.title ?? session.advice?.summary ?? null,
+        adviceSummary: (content?.analysis &&
+          recommendationsFor(userAnalysis(content.analysis, profile))[0]?.title) ??
+          userEvidence(session.advice?.summary) ?? null,
       });
     }
     pendingStylingRef.current = true;
     void openCamera();
-  }, [session, content, openCamera]);
+  }, [session, content, openCamera, profile]);
 
   const exportingRef = useRef(false);
   const exportRecords = async (format: "json" | "csv") => {
@@ -2548,7 +2588,7 @@ export function App() {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: visibleAnalysis ? applyContentExclusions(visibleAnalysis, profile) : null,
+    analysis: visibleAnalysis ? userAnalysis(visibleAnalysis, profile) : null,
     busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
     error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
@@ -2711,7 +2751,7 @@ export function App() {
           : trial.data ? "규칙 점수는 언제든 무료예요. 새 AI 분석은 로그인 후 이용할 수 있어요."
             : "무료 체험 상태를 확인해주세요. 규칙 점수는 언제든 무료예요."
       : aiOn
-        ? "켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"
+        ? "켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
   const aiToggle = (
     <button
@@ -2731,7 +2771,7 @@ export function App() {
     <details className="fold">
       <summary>AI 맞춤 자세히 보기</summary>
       <p>
-        AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력, TOP 3를 분석하는 데 동의한 것으로 봐요.
+        AI 맞춤을 켜면 외부 AI에 사진 한 장을 보내 점수와 숨은 느좋력을 분석하는 데 동의한 것으로 봐요.
         {guestSession ? "무료 AI 결과는 최대 15분 동안 다시 볼 수 있어요." : "끄면 새 분석만 중단되고 저장된 기록과 점수는 유지돼요."}
         동의 철회는 MY의 내 데이터에서 할 수 있어요.
       </p>
@@ -3046,7 +3086,6 @@ export function App() {
             </p>}
             {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
             {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
-            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{state?.reaction ?? impressionSummary}</strong>{state?.reaction && " " + summaryText}</p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 
@@ -3086,6 +3125,7 @@ export function App() {
             )}
             {/* 카테고리별 level·근거는 서로 다른 항목이라 근거 문구가
                 같아도 합치지 않는다. 알 수 없는 카테고리는 표시하지 않는다. */}
+            {categoryEvidence && <p className="hr-score-source">AI 평가</p>}
             {categoryEvidence && Object.entries(categoryEvidence)
               .filter(([key]) => key in VLM_CATEGORY_LABELS)
               .map(([key, item]) => {
@@ -3094,14 +3134,19 @@ export function App() {
                   name={VLM_CATEGORY_LABELS[key as keyof typeof VLM_CATEGORY_LABELS]}
                   pctText={score == null ? "평가 불가" : `${score}점 · ${item.level}/10`}
                   widthPct={score}
-                  evidence={item.evidence?.trim() && !excludedAdviceText(item.evidence, excluded)
-                    ? item.evidence : undefined} />;
+                  evidence={hasCategoryEvidence(key, item) ? userEvidence(item.evidence) : undefined}>
+                  {item.level != null && isValidScoringEvidence(item.evidence) && item.improvement &&
+                    hasCategoryEvidence(key, item) &&
+                    userEvidence(item.evidence) && allowedImprovement(item.improvement, excluded) &&
+                    <p className="evidence"><b className="hr-point" data-point="개선 여지">개선 여지</b>{item.improvement}</p>}
+                </CauseBar>;
               })}
-            {display.evaluation?.scoring?.scoringMode === "hybrid" && <p className="evidence">아래 항목은 규칙 기반 점수의 세부 근거예요.</p>}
+            {display.evaluation?.scoring?.scoringMode === "hybrid" && display.categoryScores &&
+              <p className="hr-score-source">규칙 기반 평가</p>}
             {display.scoreKind !== "basic" && display.evaluation?.scoring?.scoringMode !== "hybrid" && (
               <p className="verdict-sub hr-verdict-sub">
                 {display.evaluation?.engine === "vnext"
-                  ? "VNext · 얼굴, 피부, 헤어, 스타일링, 분위기를 함께 평가했어요."
+                  ? "얼굴, 피부, 헤어, 스타일링, 분위기를 함께 평가했어요."
                   : display.scoreKind === "learned"
                   ? "검증된 학습형 모델이 산정한 느좋력이에요."
                   : display.scoreKind === "enhanced"
@@ -3109,11 +3154,9 @@ export function App() {
                     : "이전 방식으로 계산된 기록이라 지금 점수와 직접 비교하기 어려워요."}
               </p>
             )}
-            {[...new Set([...(display.evaluation?.explanation ?? []),
-              ...(display.evaluation?.limitations ?? [])].map(t => t.trim()).filter(Boolean))]
+            {[...new Set((display.evaluation?.limitations ?? []).filter(userLimitation))]
               .map(t => <p key={t} className="evidence">{t}</p>)}
             {!display.evaluation && !viewingRecord && <p className="evidence">기기에서 측정한 기본 분석 결과예요.</p>}
-            {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
             {display.scoreKind !== "learned" && display.categoryScores && (
               <div aria-label="느좋력 항목별 점수" style={{ marginTop: 8 }}>
                 {(Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[]).map(
@@ -3140,24 +3183,18 @@ export function App() {
                         name={NEUJOH_CATEGORY_LABELS[k]}
                         pctText={`${Math.round(v)}점`}
                         widthPct={v}
-                        evidence={
-                          k === "skin"
-                            ? "피부톤 균일함과 붉은기·잡티를 함께 봤어요."
-                            : k === "harmony"
-                              ? "이목구비의 시각적 균형을 봤어요."
-                              : display.evaluation?.scoring?.scoringMode === "hybrid"
-                                ? "AI가 사진에서 짚은 포인트예요."
-                                : "규칙 기반으로 확인한 항목이에요."
-                        }
                         tone={i % 3}
-                      />
+                      >
+                        {ruleEvidence(display, k)}
+                      </CauseBar>
                     );
                   },
                 )}
               </div>
             )}
-            {display.scoreKind !== "learned" && display.skinSubScores && (
-              <div style={{ marginTop: 6 }}>
+            {display.scoreKind !== "learned" && display.skinSubScores && Object.values(display.skinSubScores).some(isNum) && (
+              <details className="hr-score-technical">
+                <summary>피부 표현 세부 점수</summary>
                 {(
                   [
                     ["uniformity", "피부톤 균일함"],
@@ -3175,17 +3212,16 @@ export function App() {
                       name={label}
                       pctText={`${Math.round(v)}점`}
                       widthPct={v}
-                      evidence="사진 속 표현 기준이에요."
                       tone={i % 3}
                     />
                   );
                 })}
-              </div>
+              </details>
             )}
             {display.scoreKind === "learned" && !display.evaluation?.canonical &&
               <p className="evidence">학습형 총점의 항목별 기여도는 확인하기 어려워요.</p>}
             <p className="evidence" style={{ marginTop: 8 }}>
-              {statusLabel(display)}
+              {display.evaluation?.scoring?.scoringMode !== "hybrid" && statusLabel(display)}
               {!viewingRecord && session?.saved
                 ? " · 기록 저장 완료"
                 : !viewingRecord && session?.pendingSave
@@ -3196,10 +3232,33 @@ export function App() {
                 : ""}
               {" · 실험 지표라 외모 등급·호감 보장 아님, 의학적 진단도 아니에요."}
             </p>
-            {viewingRecord && display.evaluation?.shadow && <>
-              <p className="evidence" style={{ marginTop: 12 }}><b>실험 평가 · VNext</b></p>
-              <EvaluationDetails value={display.evaluation.shadow} />
-            </>}
+            {(display.evaluation?.explanation?.length || display.evaluation?.canonical ||
+              (viewingRecord && display.evaluation?.shadow) || Object.entries(categoryEvidence ?? {}).some(
+                ([key, item]) => !hasCategoryEvidence(key, item))) ? (
+              <details className="hr-score-technical">
+                <summary>평가 기술 정보</summary>
+                {Object.entries(categoryEvidence ?? {}).map(([key, item]) => {
+                  const texts = [userEvidence(item.evidence),
+                    item.level != null && userEvidence(item.evidence) && item.improvement &&
+                      allowedImprovement(item.improvement, excluded) ? item.improvement : null]
+                    .filter((text): text is string => !!text && !hasCategoryEvidence(key, item));
+                  return texts.length > 0 && <p key={key} className="evidence">
+                    {texts.join(" · ")}
+                  </p>;
+                })}
+                {display.evaluation?.explanation?.length ? <>
+                  {ruleEvidence(display, "harmony", true)}
+                  {ruleEvidence(display, "skin", true)}
+                </> : null}
+                {[...new Set((display.evaluation?.explanation ?? []).filter(userEvidence))]
+                  .map(t => <p key={t} className="evidence">{t}</p>)}
+                {display.evaluation?.canonical && <EvaluationDetails value={display.evaluation.canonical} />}
+                {viewingRecord && display.evaluation?.shadow && <>
+                  <p className="evidence"><b>실험 평가 · VNext</b></p>
+                  <EvaluationDetails value={display.evaluation.shadow} />
+                </>}
+              </details>
+            ) : null}
           </details>
 
           {/* key 접두사 필수: 같은 Fragment 형제인 ChallengeCard와 key가
@@ -3208,21 +3267,18 @@ export function App() {
             Orphan DOM으로 누적된다 (2026-12-27 실측 재현). */}
           {guestSession && recovered && !restored && <button type="button" className="link-btn"
             onClick={restoreTrial}>무료 AI 결과 다시 보기</button>}
-          <ViralPanel key={`viral-${display.measurementId}-${display.revision}`} advice={sharedAdvice} measurementId={display.measurementId} />
-          {/* 5. 바로 바꿔볼 부분 TOP 3 */}
-          {/* L3 TOP 3 + 피드백 (AdvisorPanel) */}
-          {(guestSession || viewingRecord || display.evaluation || session?.advice) && (
-            <AdvisorPanel
-              localAdvice={viewingRecord ? null : session?.advice ?? null}
-              shared={sharedAdvice}
-              profile={profile}
-              rules={display.evaluation?.rules ?? null}
-              stylingOnly={!viewingRecord && !!session?.stylingOnly}
-              onFeedback={guestSession || restored || viewingRecord ? undefined : submitFeedback}
-              recaptureBusy={busy || cameraOpening}
-              onRecapture={viewingRecord ? undefined : () => requireGender(() => recaptureAfterFix())}
-            />
-          )}
+          <ViralPanel key={`viral-${display.measurementId}-${display.revision}`}
+            advice={sharedAdvice} measurementId={display.measurementId}
+            reaction={state?.reaction ? { text: state.reaction, evidence: state.summary } : undefined}
+            localAdvice={viewingRecord ? null : session?.advice ?? null}
+            profile={profile}
+            rules={display.evaluation?.rules ?? null}
+            stylingOnly={!viewingRecord && !!session?.stylingOnly}
+            onFeedback={guestSession || restored || viewingRecord ? undefined : submitFeedback}
+            recaptureBusy={busy || cameraOpening}
+            onRecapture={viewingRecord || !(guestSession || display.evaluation || session?.advice)
+              ? undefined : () => requireGender(() => recaptureAfterFix())}
+          />
           {viewingRecord && (
             <p className="evidence" style={{ marginTop: 12 }}>
               저장된 기록에서 새 심화 분석을 요청하려면 사진을 다시 찍어주세요.

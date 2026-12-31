@@ -119,7 +119,7 @@ export function selfieForecast(
   } else if (conf != null && conf < 0.55) {
     tip = "얼굴이 화면에 또렷하게 들어오게 조금 가까이서 찍어보세요.";
   } else if (grade === "reset" || grade === "touchup") {
-    tip = "스타일링 TOP 3이 보이면 하나만 골라서 찍어보세요.";
+    tip = "숨은 느좋력에서 추천이 보이면 하나만 골라서 찍어보세요.";
   } else {
     tip = "지금 조명과 각도 그대로, 연속으로 몇 장 찍어 골라보세요.";
   }

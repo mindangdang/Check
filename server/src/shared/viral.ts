@@ -1,3 +1,6 @@
+import { actionGuide, actionList, actionForStep, allowedImprovement, allowedStep, describeActions,
+  legacyActions, legacyDisplay, validActions } from "./styleActions";
+import { captureTips, observationGuide, userEvidence, userLimitation } from "./userEvidence";
 import { CHECK_TONE, STYLE_OBSERVATION_TONE } from "./tone";
 // Viral Content & Social Growth — deterministic content layer + registries.
 // VLM의 시각 관찰과 평가 수준을 검증하고 추천 후보를 정렬한다.
@@ -13,8 +16,9 @@ import {
   normalizeActionText, unsafeInPreviousStorage, unsafeUnit, type ActionCategory,
 } from "./contentPolicy";
 
-export const CONTENT_SCHEMA_VERSION = "content-1.4.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-1.9.0";
+export const LEGACY_CONTENT_SCHEMA_VERSION = "content-1.4.0";
+export const CONTENT_SCHEMA_VERSION = "content-1.5.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-2.3.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -83,13 +87,7 @@ export function selfGap(selfEstimate: number | null, canonicalScore: number, see
   return { selfEstimate: est, canonicalScore, gap, phrase: pickPhrase("selfGap", seed + gap).text };
 }
 
-/* ---------- Content Analysis strict schema (content-1.4.0) ---------- */
-// 신규 계약: expectedScoreGain/totalExpectedScoreGain 제거 (근거 없는 점수
-// 상승 예측 금지). TOP3는 정확히 3개 강제 대신 상태 계약을 따른다:
-//   complete = 3개, partial = 1~2개, unassessable = 0개.
-// 현재 버전의 topFixesStatus와 facialInsights는 필수다. 1.3 저장본의
-// 생략 필드는 readStoredContent에서만 복원한다. 전체 상태는 TOP3 3개면
-// success, 0~2개면 partial, 얼굴을 평가할 수 없으면 unassessable이다.
+// 1.3/1.4 저장본의 별도 추천과 상태 계약은 읽기 호환용으로 유지한다.
 export const CONTENT_REGION_IDS = [
   "hair", "brow", "eye", "underEye", "cheek", "nose", "lip", "jaw",
   "contour", "skin", "neck", "outfit", "overall", "capture",
@@ -133,8 +131,8 @@ const facialInsights = z.array(z.object({
   category: actionCategorySchema.optional(),
 }).strict()).max(5);
 
-export const contentAnalysisSchema = z.object({
-  schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
+const storedFields = z.object({
+  schemaVersion: z.literal(LEGACY_CONTENT_SCHEMA_VERSION),
   status: z.enum(["success", "partial", "unassessable"]),
   topFixesStatus: z.enum(["complete", "partial", "unassessable"]),
   currentStyle: z.object({
@@ -167,6 +165,7 @@ export const contentAnalysisSchema = z.object({
   topFixes: z.array(z.object({
     title: text(80), observation: text(300),
     steps: z.array(text(200)).min(1).max(4),
+    actions: actionList.optional(),
     expectedVisualEffect: text(300),
     estimatedSeconds: estimatedSecondsSchema,
     confidence: conf,
@@ -179,7 +178,8 @@ export const contentAnalysisSchema = z.object({
     type: z.enum(["styling", "capture"]).optional(),
   }).strict()).max(3),
   limitations: z.array(text(200)).max(5),
-}).strict().superRefine((v, ctx) => {
+}).strict();
+const storedAnalysis = storedFields.superRefine((v, ctx) => {
   const derived = deriveTopFixesStatus(v.topFixes);
   if (v.topFixesStatus !== derived) {
     ctx.addIssue({
@@ -213,15 +213,77 @@ export const contentAnalysisSchema = z.object({
     }
   }
 });
-export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
+export type StoredAnalysis = z.infer<typeof storedAnalysis>;
+export const INSIGHT_REGIONS = [
+  ...CONTENT_REGION_IDS.filter(region => region !== "capture"),
+  "forehead", "upperFace", "midface", "lowerFace", "glasses",
+] as const;
+export type InsightRegion = typeof INSIGHT_REGIONS[number];
 
-export const LUNA_CONTENT_VERSION = "luna-content-5:" + VLM_RUBRIC_VERSION;
+// timing과 시간은 별도 정보다. 즉시 행동도 시간을 추정할 근거가 없으면 null이다.
+const stepCategoriesSchema = z.array(z.array(actionCategorySchema).min(1).max(ACTION_CATEGORIES.length)
+  .refine(group => new Set(group).size === group.length));
+const recommendationFields = z.object({
+  region: z.enum(INSIGHT_REGIONS),
+  category: actionCategorySchema,
+  title: text(60), observation: text(100),
+  steps: z.array(text(100)).min(1).max(2),
+  // 구 저장본에는 actions가 없다. 신규 provider 경계에서는 필수다.
+  actions: actionList.optional(),
+  stepCategories: stepCategoriesSchema.optional(),
+  recommendationReason: text(100), expectedVisualEffect: text(80),
+  timing: z.enum(["now", "later"]), estimatedSeconds: estimatedSecondsSchema.nullable(),
+  confidence: conf, limitations: text(80).nullable(), colorHex: colorHexSchema.nullable(),
+}).strict();
+const recommendation = recommendationFields.refine(({ category, steps, stepCategories }) => !stepCategories || (
+  steps.length === stepCategories.length && stepCategories.some(group => group.includes(category))
+), { path: ["stepCategories"], message: "categories must cover each step and the primary action" })
+  .refine(item => item.timing === "now" || item.estimatedSeconds === null,
+  { path: ["estimatedSeconds"], message: "later cannot have a duration" });
+
+// Rule 근거는 원래의 측정 참조와 실행 단계를 보존한다.
+const ruleRecommendation = storedAnalysis.shape.topFixes.element.extend({
+  source: z.literal("rule"), region: z.literal("skin"), timing: z.literal("now"),
+  type: z.literal("styling"),
+});
+const unifiedFields = storedFields.pick({
+  currentStyle: true, tags: true, styleRecommendations: true, cameraAnalysis: true, limitations: true,
+}).extend({
+  schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
+  status: storedAnalysis.shape.status,
+  recommendations: z.array(z.union([recommendation, ruleRecommendation])).max(5),
+});
+const unifiedAnalysis = unifiedFields.superRefine((value, ctx) => {
+  const count = value.recommendations.length;
+  const invalid = value.status === "unassessable"
+    ? count || value.tags.length || value.currentStyle.styleIds.length ||
+      value.currentStyle.evidence.length || value.styleRecommendations.length
+    : (value.status === "success") !== (count >= 3);
+  if (invalid) ctx.addIssue({ code: "custom", path: ["status"], message: "inconsistent recommendations" });
+});
+export const contentAnalysisSchema = z.union([unifiedAnalysis, storedAnalysis]);
+export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
+export type StyleRecommendation = z.infer<typeof unifiedAnalysis>["recommendations"][number];
+
+export function recommendationsFor(analysis: ContentAnalysis) {
+  return "recommendations" in analysis ? analysis.recommendations : analysis.topFixes;
+}
+
+export const LUNA_CONTENT_VERSION = "luna-content-6:" + VLM_RUBRIC_VERSION;
+const evidenceScope = z.enum(["harmony", "skin", "styling", "vibe", "mixed", "technical"]);
 const assessment = z.object({
+  // 구 저장본에는 분류 근거가 없으므로 조회 시 임의로 재분류하지 않는다.
+  scope: evidenceScope.optional(),
   level: z.number().int().min(0).max(10).nullable(),
   evidence: text(100),
+  improvement: text(80).nullable().optional(),
 }).strict();
+const storedCategories = z.object({
+  harmony: assessment, skin: assessment, styling: assessment, vibe: assessment,
+}).strict();
+const providerAssessment = assessment.extend({ scope: evidenceScope });
 const observation = text(80).nullable();
-const sharedContent = z.object(contentAnalysisSchema.shape).pick({
+const sharedContent = unifiedFields.pick({
   schemaVersion: true, currentStyle: true, tags: true, styleRecommendations: true,
   cameraAnalysis: true, limitations: true,
 }).shape;
@@ -229,21 +291,17 @@ export const lunaContentSchema = z.object({
   analysis: z.object({
     ...sharedContent,
     status: z.enum(["assessable", "unassessable"]),
-    facialInsights,
-    candidates: z.array(contentAnalysisSchema.shape.topFixes.element.pick({
-      title: true, observation: true, steps: true, expectedVisualEffect: true,
-      estimatedSeconds: true, confidence: true, colorHex: true, category: true,
-    }).extend({ region: regionSchema })).max(6),
+    recommendations: z.array(recommendation).max(5),
   }).strict(),
   experimental: z.object({
     categories: z.object({
-      harmony: assessment, skin: assessment, styling: assessment, vibe: assessment,
+      harmony: providerAssessment, skin: providerAssessment, styling: providerAssessment, vibe: providerAssessment,
     }).strict(),
   }).strict(),
 }).strict().superRefine(({ analysis, experimental }, ctx) => {
-  if (analysis.status === "unassessable" && (analysis.candidates.length || analysis.facialInsights.length ||
+  if (analysis.status === "unassessable" && (analysis.recommendations.length ||
       analysis.tags.length || analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
-    ctx.addIssue({ code: "custom", path: ["analysis", "candidates"], message: "unassessable requires empty recommendations" });
+    ctx.addIssue({ code: "custom", path: ["analysis", "recommendations"], message: "unassessable requires empty recommendations" });
   }
   if (analysis.status === "unassessable" &&
       Object.values(experimental.categories).some(c => c.level !== null)) {
@@ -251,6 +309,42 @@ export const lunaContentSchema = z.object({
       message: "unassessable requires null levels" });
   }
 });
+
+// 모델은 실행 문구를 작성하지 않는다. 저장용 문구는 검증한 행동에서만 구성한다.
+const providerRecommendation = recommendationFields.pick({
+  region: true, category: true, observation: true, timing: true,
+  estimatedSeconds: true, confidence: true, limitations: true, colorHex: true,
+}).extend({ actions: actionList.max(2) }).strict();
+
+const providerAnalysis = lunaContentSchema.shape.analysis.extend({
+  recommendations: z.array(providerRecommendation).max(5),
+});
+export const lunaProviderSchema = z.object({
+  analysis: providerAnalysis,
+  experimental: lunaContentSchema.shape.experimental,
+}).strict().superRefine(({ analysis, experimental }, ctx) => {
+  const reject = (path: string) => ctx.addIssue({ code: "custom", path: [path], message: "unverified content" });
+  if (analysis.status === "unassessable" && (analysis.recommendations.length || analysis.tags.length ||
+      analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
+    reject("analysis");
+  }
+  for (const item of analysis.recommendations) {
+    if (!item.actions.length || item.category !== item.actions[0]!.category ||
+        !userEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
+        (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
+  }
+  for (const c of Object.values(experimental.categories)) {
+    if (c.level !== null && (analysis.status === "unassessable" || !userEvidence(c.evidence) ||
+        !isValidScoringEvidence(c.evidence))) reject("categories");
+    if (c.level === null && !userEvidence(c.evidence) && !userLimitation(c.evidence)) reject("categories");
+  }
+});
+
+type ProviderResult = z.infer<typeof lunaProviderSchema>;
+export function materializeContent(raw: ProviderResult): z.infer<typeof lunaContentSchema> {
+  return { ...raw, analysis: { ...raw.analysis, recommendations: raw.analysis.recommendations.map(item =>
+    ({ ...item, ...describeActions(item.actions) })) } };
+}
 
 export const visionUsageSchema = z.object({
   providerStatus: z.number().int().min(100).max(599).optional(),
@@ -266,20 +360,21 @@ export const visionUsageSchema = z.object({
 export type VisionUsage = z.infer<typeof visionUsageSchema>;
 
 export const rankingSchema = z.object({
-  generated: z.number().int().min(0).max(6), rules: z.number().int().min(0).max(3), selected: z.number().int().min(0).max(3),
+  generated: z.number().int().min(0).max(10), rules: z.number().int().min(0).max(3), selected: z.number().int().min(0).max(5),
   removed: z.array(z.string()),
 }).strict();
 export const contentResultSchema = z.object({
   ranking: rankingSchema.optional(),
   analysis: contentAnalysisSchema,
   experimental: lunaContentSchema.shape.experimental.extend({
+    categories: storedCategories,
     // 이전 저장본만 사용하는 필드
     observations: z.object({
       eye: observation, brow: observation, nose: observation, lip: observation,
       contour: observation, skin: observation, hair: observation,
       styling: observation, vibe: observation,
     }).strict().optional(),
-    topFixes: contentAnalysisSchema.shape.topFixes.optional(),
+    topFixes: storedAnalysis.shape.topFixes.optional(),
   }).optional(),
   usage: visionUsageSchema.optional(),
 }).strict();
@@ -416,9 +511,9 @@ export interface ContentSemanticResult {
 }
 
 export const EXCLUDED_METHOD_TEXT = "제외한 영역이라 방법은 생략했어요.";
-const DUPLICATE_METHOD_TEXT = "지금 고칠 것에서 같은 방법을 안내했어요.";
+export const DUPLICATE_METHOD_TEXT = "지금 고칠 것에서 같은 방법을 안내했어요.";
 
-type FixItem = ContentAnalysis["topFixes"][number];
+type FixItem = StoredAnalysis["topFixes"][number];
 
 // 1.4 저장본의 기존 근거 검사는 유지하고 표시용 색만 다시 판정한다.
 function previouslyGroundedColor(fix: FixItem): boolean {
@@ -447,7 +542,7 @@ const colorFamilies = [
 
 // 관찰·효과에 나온 색은 추천 색의 근거가 아니다. 복합 팔레트 이름을
 // 먼저 소비하고, 여러 색이 섞이거나 대응표에 없으면 문구만 남긴다.
-function matchesRecommendedColor(fix: FixItem): boolean {
+function matchesRecommendedColor(fix: Pick<FixItem, "title" | "steps" | "colorHex">): boolean {
   const hex = fix.colorHex?.toUpperCase();
   let text = [fix.title, ...fix.steps].join(" ").normalize("NFKC");
   if (!hex || !/^#[0-9A-F]{6}$/.test(hex)) return false;
@@ -474,7 +569,7 @@ export function sanitizeColorHex(fix: FixItem): FixItem {
   return rest;
 }
 
-function uniqueInsights(insights: ContentAnalysis["facialInsights"], onDuplicate?: (i: number) => void, previous = false) {
+function uniqueInsights(insights: StoredAnalysis["facialInsights"], onDuplicate?: (i: number) => void, previous = false) {
   const seenInsights = new Set<string>();
   return insights.filter((insight, i) => {
     const key = JSON.stringify(Object.entries(insight).sort().map(([k, v]) =>
@@ -491,14 +586,13 @@ function uniqueInsights(insights: ContentAnalysis["facialInsights"], onDuplicate
 export function validateContentSemantics(
   input: ContentAnalysis,
   context?: AdviceMetricContext | null,
-  providerCandidates = false,
 ): ContentSemanticResult {
-  return checkSemantics(input, context, providerCandidates, false);
+  return checkSemantics(input, context, false);
 }
 
 function checkSemantics(
   input: ContentAnalysis, context: AdviceMetricContext | null | undefined,
-  providerCandidates: boolean, previous: boolean,
+  previous: boolean,
 ): ContentSemanticResult {
   const issues: ContentSemanticIssue[] = [];
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
@@ -531,8 +625,10 @@ function checkSemantics(
       if (!holder.featureRefs.length) delete holder.featureRefs;
     }
   };
-  analysis.topFixes.forEach((f, i) => stripRefs(f, `topFixes[${i}]`));
-  analysis.potentialUnlocks.forEach((f, i) => stripRefs(f, `potentialUnlocks[${i}]`));
+  if ("topFixes" in analysis) {
+    analysis.topFixes.forEach((f, i) => stripRefs(f, `topFixes[${i}]`));
+    analysis.potentialUnlocks.forEach((f, i) => stripRefs(f, `potentialUnlocks[${i}]`));
+  }
 
   // 2) 안전정책: 위반 단위만 제거한다 (부정문은 정책 모듈이 구분).
   analysis.currentStyle.evidence = analysis.currentStyle.evidence
@@ -545,14 +641,16 @@ function checkSemantics(
     if (unsafe(`styleRecommendations[${i}]`, r.reason, ...actions)) return [];
     return [{ ...r, actions }];
   });
-  analysis.potentialUnlocks = analysis.potentialUnlocks.filter((u, i) =>
-    !unsafe(`potentialUnlocks[${i}]`, u.feature, u.observation, u.action,
-      u.expectedVisualEffect, u.hiddenPotential, u.limitingFactor));
-  if (analysis.facialInsights) {
-    analysis.facialInsights = analysis.facialInsights.filter((insight, i) =>
-      !unsafe(`facialInsights[${i}]`, insight.observation, insight.perceivedImpression,
-        insight.recommendedStyle, insight.recommendationReason, insight.stylingMethod,
-        insight.expectedVisualEffect, insight.limitations));
+  if ("topFixes" in analysis) {
+    analysis.potentialUnlocks = analysis.potentialUnlocks.filter((u, i) =>
+      !unsafe(`potentialUnlocks[${i}]`, u.feature, u.observation, u.action,
+        u.expectedVisualEffect, u.hiddenPotential, u.limitingFactor));
+    if (analysis.facialInsights) {
+      analysis.facialInsights = analysis.facialInsights.filter((insight, i) =>
+        !unsafe(`facialInsights[${i}]`, insight.observation, insight.perceivedImpression,
+          insight.recommendedStyle, insight.recommendationReason, insight.stylingMethod,
+          insight.expectedVisualEffect, insight.limitations));
+    }
   }
   analysis.cameraAnalysis.observations = analysis.cameraAnalysis.observations
     .filter((v, i) => !unsafe(`cameraAnalysis.observations[${i}]`, v));
@@ -560,10 +658,40 @@ function checkSemantics(
     .filter((v, i) => !unsafe(`cameraAnalysis.recommendations[${i}]`, v));
   analysis.cameraAnalysis.limitations = analysis.cameraAnalysis.limitations
     .filter((v, i) => !unsafe(`cameraAnalysis.limitations[${i}]`, v));
+  analysis.limitations = analysis.limitations.filter((v, i) => !unsafe(`limitations[${i}]`, v));
+  if ("recommendations" in analysis) {
+    if (analysis.status === "unassessable") {
+      analysis.recommendations = [];
+      analysis.styleRecommendations = [];
+      analysis.tags = [];
+      analysis.currentStyle = { styleIds: [], evidence: [] };
+    }
+    // 후보 검증에서는 순서와 중복을 유지한다. 제외·시간 조건을 통과한 후보만 비교한다.
+    analysis.recommendations = analysis.recommendations.flatMap((item, i) => {
+      const path = `recommendations[${i}]`;
+      if ("source" in item) stripRefs(item, path);
+      const reason = "recommendationReason" in item ? item.recommendationReason : undefined;
+      const limitations = "limitations" in item ? item.limitations : undefined;
+      if (unsafe(path, item.title, item.observation, ...item.steps, reason, item.expectedVisualEffect, limitations)) return [];
+      if (!validRecommendation(item)) {
+        warn("FIELD_SALVAGED", path, "missing or inconsistent evidence");
+        return [];
+      }
+      const groups = "stepCategories" in item ? item.stepCategories : undefined;
+      const keys = item.steps.map((step, i) =>
+        JSON.stringify([methodKey(step), groups?.[i]?.slice().sort()]));
+      const keep = keys.map((key, index) => keys.indexOf(key) === index);
+      item.steps = item.steps.filter((_, index) => keep[index]);
+      if (groups && "stepCategories" in item) item.stepCategories = groups.filter((_, index) => keep[index]);
+      if (item.colorHex && (!matchesRecommendedColor(item) ||
+          !["lip", "makeup", "fashion"].includes(item.category ?? ""))) item.colorHex = null;
+      return [item];
+    });
+    updateStatus(analysis);
+    return { ok: true, issues, analysis };
+  }
   analysis.topFixes = analysis.topFixes.filter((f, i) =>
     !unsafe(`topFixes[${i}]`, f.title, f.observation, ...f.steps, f.expectedVisualEffect));
-  analysis.limitations = analysis.limitations
-    .filter((v, i) => !unsafe(`limitations[${i}]`, v));
 
   // 같은 부위의 서로 다른 관찰, 일부 단계만 겹치는 행동은 보존한다.
   const seenFix = new Set<string>();
@@ -580,7 +708,7 @@ function checkSemantics(
     });
     if (!fix.steps.length) return false;
     const key = actionSignature(fix.region, [fix.title, ...fix.steps].join(" "));
-    if (!providerCandidates && seenFix.has(key)) {
+    if (seenFix.has(key)) {
       warn("DUPLICATE_ACTION_REMOVED", `topFixes[${i}]`, "duplicate action removed");
       return false;
     }
@@ -628,75 +756,13 @@ const salvageEnum = <T extends string>(v: unknown, ids: readonly T[]): T | null 
   const wanted = v.trim().toLowerCase();
   return ids.find((id) => id.toLowerCase() === wanted) ?? null;
 };
-const salvageSeconds = (v: unknown): number | null => {
-  const n = typeof v === "number" ? v
-    : typeof v === "string" && /^\d+$/.test(v.trim()) ? Number(v.trim()) : NaN;
-  return Number.isInteger(n) && n >= 15 && n <= 300 ? n : null;
-};
 const salvageEnumArray = <T extends string>(v: unknown, ids: readonly T[], count: number): T[] =>
   Array.isArray(v)
     ? [...new Set(v.map((item) => salvageEnum(item, ids)).filter((item): item is T => item !== null))].slice(0, count)
     : [];
-const salvageRefs = (v: unknown, ids: readonly string[]): string[] | undefined => {
-  const refs = salvageEnumArray(v, ids, 5);
-  return refs.length ? refs : undefined;
-};
-
-function salvageFix(raw: unknown): FixItem | null {
-  if (!isRecord(raw)) return null;
-  const title = salvageText(raw.title, 80);
-  const observation = salvageText(raw.observation, 300);
-  const steps = salvageTextArray(raw.steps, 200, 4);
-  const expectedVisualEffect = salvageText(raw.expectedVisualEffect, 300);
-  const confidence = salvageEnum(raw.confidence, ["low", "medium", "high"] as const);
-  const estimatedSeconds = salvageSeconds(raw.estimatedSeconds);
-  if (!title || !observation || !steps.length || !expectedVisualEffect || !confidence ||
-      estimatedSeconds === null) return null;
-  const fix: FixItem = { title, observation, steps, expectedVisualEffect, estimatedSeconds, confidence };
-  const region = salvageEnum(raw.region, CONTENT_REGION_IDS);
-  if (region) fix.region = region;
-  const category = salvageEnum(raw.category, ACTION_CATEGORIES);
-  if (category) fix.category = category;
-  const metricRefs = salvageRefs(raw.metricRefs, METRIC_IDS);
-  if (metricRefs) fix.metricRefs = metricRefs;
-  const featureRefs = salvageRefs(raw.featureRefs, FEATURE_REF_IDS);
-  if (featureRefs) fix.featureRefs = featureRefs;
-  const actionability = salvageEnum(raw.actionability, ["low", "medium", "high"] as const);
-  if (actionability) fix.actionability = actionability;
-  if (typeof raw.colorHex === "string" && /^#?[0-9a-fA-F]{6}$/.test(raw.colorHex.trim())) {
-    const hex = raw.colorHex.trim();
-    fix.colorHex = hex.startsWith("#") ? hex : `#${hex}`;
-  }
-  const type = salvageEnum(raw.type, ["styling", "capture"] as const);
-  if (type) fix.type = type;
-  return sanitizeColorHex(fix);
-}
-
-function salvageInsight(raw: unknown) {
-  if (!isRecord(raw)) return null;
-  const region = salvageEnum(raw.region,
-    ["eye", "brow", "nose", "lip", "contour", "jaw", "cheek", "hair", "skin", "underEye"] as const);
-  const observation = salvageText(raw.observation, 100);
-  const perceivedImpression = salvageText(raw.perceivedImpression, 80);
-  const recommendedStyle = salvageText(raw.recommendedStyle, 80);
-  const recommendationReason = salvageText(raw.recommendationReason, 100);
-  const stylingMethod = salvageText(raw.stylingMethod, 100);
-  const expectedVisualEffect = salvageText(raw.expectedVisualEffect, 80);
-  const confidence = salvageEnum(raw.confidence, ["low", "medium", "high"] as const);
-  const limitations = salvageText(raw.limitations, 80);
-  if (!region || !observation || !perceivedImpression || !recommendedStyle ||
-      !recommendationReason || !stylingMethod || !expectedVisualEffect ||
-      !confidence || !limitations) return null;
-  const category = salvageEnum(raw.category, ACTION_CATEGORIES);
-  return {
-    region, observation, perceivedImpression, recommendedStyle,
-    recommendationReason, stylingMethod, expectedVisualEffect, confidence,
-    limitations, ...(category ? { category } : {}),
-  };
-}
-
 /** 파싱된 Luna 분석에서만 단위별로 구조를 복구한다. */
-function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean): ContentAnalysis {
+function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean, profile: StylingProfile | null) {
+  const excluded = excludedActionCategories(profile);
   const currentStyle = isRecord(raw.currentStyle) ? raw.currentStyle : {};
   const camera = isRecord(raw.cameraAnalysis) ? raw.cameraAnalysis : {};
   // 캡은 의미검증(안전·중복 제거) 뒤에 적용한다. 먼저 자르면 앞쪽
@@ -713,41 +779,79 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
         return styleId && reason && actions.length && confidence
           ? [{ styleId, reason, actions, confidence }] : [];
       }).slice(0, 6);
-  const insightsFull = unassessable || !Array.isArray(raw.facialInsights) ? []
-    : raw.facialInsights.map(salvageInsight)
-        .filter((i): i is NonNullable<typeof i> => i !== null).slice(0, 10);
+  const recommendations = unassessable || !Array.isArray(raw.recommendations) ? []
+    : raw.recommendations.flatMap(item => {
+      if (!isRecord(item)) return [];
+      const clip = (v: unknown, max: number) =>
+        typeof v === "string" ? v.trim().slice(0, max) : v;
+      const steps = Array.isArray(item.steps) ? item.steps : [];
+      const groups = item.stepCategories === undefined ? undefined : stepCategoriesSchema.safeParse(item.stepCategories);
+      if (groups && (!groups.success || groups.data.length !== steps.length ||
+          steps.some(step => typeof step !== "string" || !step.trim()))) return [];
+      const parsed = recommendation.safeParse({
+        ...item,
+        stepCategories: groups?.data.slice(0, 2),
+        title: clip(item.title, 60), observation: clip(item.observation, 100),
+        steps: Array.isArray(item.steps)
+          ? item.steps.filter((x): x is string => typeof x === "string" && /\S/.test(x))
+              .map(x => x.trim().slice(0, 100)).slice(0, 2) : item.steps,
+        recommendationReason: clip(item.recommendationReason, 100),
+        expectedVisualEffect: clip(item.expectedVisualEffect, 80),
+        limitations: typeof item.limitations === "string" ? clip(item.limitations, 80) : null,
+        // later+시간은 의미 모순이라 항목을 버리고, now의 범위 밖 값만 조정한다.
+        estimatedSeconds: typeof item.estimatedSeconds === "number" &&
+          Number.isFinite(item.estimatedSeconds)
+          ? item.timing === "now"
+            ? Math.max(15, Math.min(300, Math.round(item.estimatedSeconds)))
+            : item.estimatedSeconds
+          : null,
+        colorHex: colorHexSchema.safeParse(item.colorHex).success ? item.colorHex : null,
+      });
+      if (!parsed.success) return [];
+      // 원문에 있던 세 번째 단계나 잘린 문장 끝의 행동도 먼저 판정한다.
+      const original = [item.title, ...steps]
+        .filter((text): text is string => typeof text === "string" && !!text.trim());
+      const descriptions = [item.observation, item.recommendationReason, item.expectedVisualEffect, item.limitations]
+        .filter((text): text is string => typeof text === "string");
+      if (parsed.data.actions ? !validActions(parsed.data, excluded) :
+        excludedAction(excluded, parsed.data.category, original, descriptions, { stepCategories: groups?.data })) {
+        const observation = parsed.data.observation;
+        if (hasEvidenceText(observation) && (userEvidence(observation) || !excludedAdviceText(observation, excluded)) &&
+            !evidenceFull.includes(observation)) evidenceFull.push(observation);
+        return [];
+      }
+      return [parsed.data];
+    });
   const cameraFull = {
     observations: salvageTextArray(camera.observations, 200, 12),
     recommendations: salvageTextArray(camera.recommendations, 200, 12),
     limitations: salvageTextArray(camera.limitations, 200, 8),
   };
   const limitationsFull = salvageTextArray(raw.limitations, 200, 10);
-  const candidate: ContentAnalysis = {
+  const candidate: z.infer<typeof unifiedAnalysis> = {
     schemaVersion: CONTENT_SCHEMA_VERSION,
     status: unassessable ? "unassessable" : "partial",
-    topFixesStatus: "unassessable",
     currentStyle: unassessable ? { styleIds: [], evidence: [] } : {
       styleIds: salvageEnumArray(currentStyle.styleIds, STYLE_IDS, 3) as ContentAnalysis["currentStyle"]["styleIds"],
       evidence: evidenceFull,
     },
     tags: unassessable ? [] : salvageEnumArray(raw.tags, TAG_IDS, 4) as ContentAnalysis["tags"],
     styleRecommendations: styleRecsFull,
-    facialInsights: insightsFull,
-    potentialUnlocks: [],
+    recommendations,
     cameraAnalysis: {
       verdict: salvageEnum(camera.verdict,
         ["camera_likely", "mixed_factors", "no_major_issue", "insufficient_evidence"] as const)
         ?? "insufficient_evidence",
       ...cameraFull,
     },
-    topFixes: [],
     limitations: limitationsFull,
   };
   const { analysis } = validateContentSemantics(candidate);
   analysis.currentStyle.evidence = analysis.currentStyle.evidence.slice(0, 5);
   analysis.styleRecommendations = analysis.styleRecommendations
     .filter((r, i, arr) => arr.findIndex((x) => x.styleId === r.styleId) === i).slice(0, 3);
-  analysis.facialInsights = analysis.facialInsights.slice(0, 5);
+  if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
+  analysis.recommendations = analysis.recommendations.slice(0, 5);
   analysis.cameraAnalysis.observations = analysis.cameraAnalysis.observations.slice(0, 6);
   analysis.cameraAnalysis.recommendations = analysis.cameraAnalysis.recommendations.slice(0, 6);
   analysis.cameraAnalysis.limitations = analysis.cameraAnalysis.limitations.slice(0, 4);
@@ -772,14 +876,25 @@ export function hasContent(analysis: ContentAnalysis, experimental?: ContentResu
     return !!(analysis.limitations.length || camera.limitations.length ||
       camera.observations.length || camera.recommendations.length);
   }
+  if ("recommendations" in analysis) {
+    // 관찰·카메라 안내만으로는 성공 저장하지 않는다. 유효한 추천이나
+    // 근거 있는 채점 level 중 하나는 있어야 게스트 실행권을 소모한다.
+    return analysis.recommendations.some(item => !("source" in item) && validRecommendation(item)) ||
+      Object.entries(experimental?.categories ?? {}).some(([key, c]) =>
+        c.level !== null && Number.isInteger(c.level) && c.level >= 0 && c.level <= 10 &&
+        isValidScoringEvidence(c.evidence) && c.scope === key);
+  }
   return analysis.currentStyle.evidence.some(hasEvidenceText) ||
     analysis.styleRecommendations.some(r => hasEvidenceText(r.reason) && r.actions.some(hasEvidenceText)) ||
+    (false ? false :
     analysis.facialInsights.some(i => hasEvidenceText(i.observation)) ||
     analysis.potentialUnlocks.some(u => hasEvidenceText(u.observation) && hasEvidenceText(u.action)) ||
-    analysis.topFixes.some(f => hasEvidenceText(f.observation) && f.steps.some(hasEvidenceText)) ||
+    analysis.topFixes.some(f => hasEvidenceText(f.observation) && f.steps.some(hasEvidenceText))) ||
     camera.observations.some(hasEvidenceText) || camera.recommendations.some(hasEvidenceText) ||
-    Object.values(experimental?.categories ?? {}).some(c =>
-      c.level !== null && Number.isInteger(c.level) && c.level >= 0 && c.level <= 10 && isValidScoringEvidence(c.evidence));
+    Object.entries(experimental?.categories ?? {}).some(([key, c]) =>
+      isValidScoringEvidence(c.evidence) && (c.level !== null
+        ? Number.isInteger(c.level) && c.level >= 0 && c.level <= 10
+        : "recommendations" in analysis && c.scope === key));
 }
 
 /** 확정본은 구조와 의미를 모두 검사하고, 정제 과정에서 바뀌는 입력은 거부한다. */
@@ -801,6 +916,19 @@ export function validateContentAnalysis(
     failureIssues?.push({ code: "invalid_semantics", path: "analysis" });
     return null;
   }
+  if ("recommendations" in parsed.data) {
+    const seen = new Set<string>();
+    const modelMethods = new Set(parsed.data.recommendations.filter(item => !("source" in item))
+      .map(item => methodSignature(item.region, item.steps.join(" "))));
+    let later = false;
+    for (const item of parsed.data.recommendations) {
+      const key = recommendationKey(item);
+      if (seen.has(key) || (later && item.timing === "now") ||
+          ("source" in item && modelMethods.has(key))) return null;
+      later = item.timing === "later";
+      seen.add(key);
+    }
+  }
   if (!hasContent(parsed.data, experimental)) {
     failureIssues?.push({ code: "empty_content", path: "analysis" });
     return null;
@@ -819,18 +947,54 @@ function validScoreText(evidence: unknown, unsafe: (value: string) => boolean): 
   return typeof evidence === "string" && evidence.length <= 100 && evidence.replace(/[\s\p{P}\p{S}\p{Cf}]/gu, "").length >= 4 &&
     !MISSING_EVIDENCE.test(evidence) && !/보이지\s*않/.test(evidence) && !unsafe(evidence);
 }
+// 채점은 기존 level과 evidence로만 결정한다. 선택적인 개선 문구는 별도 검증한다.
+// 모델이 신고한 scope를 신뢰하지 않는다: 근거 문구의 주제가 다른 항목에만
+// 속하면 mixed로 강등하고, 개선 문구가 다른 항목 주제만 다루면 버린다.
+const CATEGORY_TOPICS: Record<string, RegExp> = {
+  harmony: /조화|균형|비율|배치|윤곽|얼굴형|광대|턱|코|눈매|눈썹|이목구비|중안부|상안부|하안부|여백/,
+  skin: /피부|붉은|건조|푸석|각질|잡티|유분|광택|톤|결|모공|칙칙|번들/,
+  styling: /헤어|머리|앞머리|가르마|안경|메이크업|화장|립|입술|착장|상의|옷|스타일링|눈썹|수염/,
+  vibe: /분위기|인상|무드|느낌|전체|조합|조화|스타일/,
+};
+function topicsOf(text: string): string[] {
+  return Object.entries(CATEGORY_TOPICS).filter(([, re]) => re.test(text)).map(([k]) => k);
+}
+function scopeConsistent(key: string, evidence: string): boolean {
+  const topics = topicsOf(evidence);
+  return !topics.length || topics.includes(key);
+}
+function validImprovement(value: unknown, evidence: string, excluded: Set<string>, key?: string): value is string {
+  if (!(typeof value === "string" && value.length <= 80 && isValidScoringEvidence(value) &&
+    normalizeActionText(evidence) !== normalizeActionText(value) && !GENERIC_ACTION.test(methodKey(value)) &&
+    !unsafeUnit([evidence, value]) && !excludedAction(excluded, undefined, [value], []))) return false;
+  if (!key) return true;
+  const topics = topicsOf(value);
+  if (!topics.length || topics.includes(key)) return true;
+  // 항목 주제와 달라도 근거와 같은 대상을 직접 언급하면 연결된 것으로 본다.
+  const targets = ["앞머리","옆머리","머리","피부","입술","눈썹","안경","턱","광대","윤곽","착장","상의"];
+  return targets.some(t => evidence.includes(t) && value.includes(t));
+}
+
 export function sanitizeExperimentalEvidence<T extends {
-  categories: Record<string, { level: number | null; evidence: string }>;
+  categories: Record<string, { level: number | null; evidence: string; improvement?: string | null }>;
   observations?: Record<string, string | null> | null;
   topFixes?: FixItem[] | null;
 }>(experimental: T, profile: StylingProfile | null = null): T {
   const excluded = excludedActionCategories(profile);
   const categories = Object.fromEntries(Object.entries(experimental.categories).map(([key, value]) => {
-    if (excludedAdviceText(value.evidence, excluded)) {
+    if (!userEvidence(value.evidence) && excludedAdviceText(value.evidence, excluded)) {
       return [key, { level: null, evidence: "제외한 영역의 조언은 생략했어요." }];
     }
-    if (isValidScoringEvidence(value.evidence)) return [key, value];
-    return [key, { ...value, level: null, evidence: value.level === null && !isUnsafeText(value.evidence)
+    if (isValidScoringEvidence(value.evidence) && value.level !== null) {
+      const scoped = "scope" in value && value.scope === key && !scopeConsistent(key, value.evidence)
+        ? { ...value, scope: "mixed" as const } : value;
+      if (scoped.improvement != null && (!validImprovement(scoped.improvement, scoped.evidence, excluded, key) ||
+          !allowedImprovement(scoped.improvement, excluded))) {
+        return [key, { ...scoped, improvement: null }];
+      }
+      return [key, scoped];
+    }
+    return [key, { ...value, ...(value.improvement ? { improvement: null } : {}), level: null, evidence: value.level === null && !isUnsafeText(value.evidence)
       ? value.evidence : "판단 근거가 부족해요." }];
   }));
   const out: Record<string, unknown> = { ...experimental, categories };
@@ -851,7 +1015,7 @@ export function sanitizeExperimentalEvidence<T extends {
  * 두어 기존 규칙 점수 fallback을 유지하고, 분석 콘텐츠가 깨지면 그
  * 단위만 버린다. 둘 다 객체가 아니면 null(기존 실패 경로).
  */
-export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSchema> | null {
+export function salvageLunaContent(raw: unknown, profile: StylingProfile | null = null): z.infer<typeof lunaContentSchema> | null {
   if (!isRecord(raw)) return null;
   const rawAnalysis = isRecord(raw.analysis) ? raw.analysis : null;
   const rawExperimental = isRecord(raw.experimental) ? raw.experimental : null;
@@ -864,17 +1028,7 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
     return null;
   }
   const unassessable = statusRaw === "unassessable";
-  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable);
-  // 캡(6) 전에 안전 위반 후보를 뺀다. 행동 중복은 랭킹 뒤에 처리한다.
-  const candidates = unassessable || !Array.isArray(rawAnalysis.candidates) ? []
-    : rawAnalysis.candidates.map(salvageFix)
-        .filter((f): f is FixItem & { region: ContentRegion } => f !== null && !!f.region)
-        .filter((f) => {
-          if (unsafeUnit([f.title, f.observation, ...f.steps, f.expectedVisualEffect])) return false;
-          return true;
-        })
-        .slice(0, 6)
-        .map(({ metricRefs: _m, featureRefs: _f, actionability: _a, type: _t, ...candidate }) => candidate);
+  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable, profile);
   const rawCategories = isRecord(rawExperimental?.categories) ? rawExperimental.categories : {};
   const category = (key: string) => {
     const value = isRecord(rawCategories[key]) ? rawCategories[key] : {};
@@ -882,8 +1036,15 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
     const level = !unassessable && Number.isInteger(rawLevel) &&
       rawLevel >= 0 && rawLevel <= 10 ? rawLevel : null;
     const evidence = salvageText(value.evidence, 100);
-    if (isValidScoringEvidence(evidence)) return { level, evidence };
-    return { level: null, evidence: evidence && !isUnsafeText(evidence)
+    const scope = evidenceScope.safeParse(value.scope);
+    if (isValidScoringEvidence(evidence)) {
+      const improvement = level !== null && validImprovement(value.improvement, evidence, new Set(), key)
+        ? value.improvement : null;
+      const claimed = scope.success ? scope.data : "mixed" as const;
+      return { level, evidence, improvement,
+        scope: claimed === key && !scopeConsistent(key, evidence) ? "mixed" as const : claimed };
+    }
+    return { level: null, scope: "mixed" as const, evidence: evidence && !isUnsafeText(evidence)
       ? evidence : "판단 근거가 부족해요." };
   };
   const result = {
@@ -893,10 +1054,9 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
       currentStyle: salvaged.currentStyle,
       tags: salvaged.tags,
       styleRecommendations: salvaged.styleRecommendations,
-      facialInsights: salvaged.facialInsights,
+      recommendations: salvaged.recommendations,
       cameraAnalysis: salvaged.cameraAnalysis,
       limitations: salvaged.limitations,
-      candidates,
     },
     experimental: {
       categories: {
@@ -907,8 +1067,49 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
   };
   const parsed = lunaContentSchema.safeParse(result);
   if (!parsed.success) return null;
-  if (!candidates.length && !hasContent(salvaged, result.experimental)) return null;
+  if (!hasContent(salvaged, result.experimental)) return null;
   return parsed.data;
+}
+
+// 구제 전에 전체 원문을 검사한다. 잘린 문구나 누락된 행동이 정상 후보로 바뀌지 않는다.
+export function salvageProviderContent(raw: unknown, profile: StylingProfile | null): ProviderResult | null {
+  if (!isRecord(raw) || !isRecord(raw.analysis)) return null;
+  const input = raw.analysis;
+  const evidence: string[] = [];
+  const recommendations = Array.isArray(input.recommendations) ? input.recommendations.flatMap(item => {
+    if (!isRecord(item)) return [];
+    const observation = userEvidence(item.observation);
+    if (!observation) return [];
+    const parsed = providerRecommendation.safeParse({
+      ...item, estimatedSeconds: item.timing === "now" && typeof item.estimatedSeconds === "number" &&
+        Number.isFinite(item.estimatedSeconds) ? Math.min(300, Math.max(15, Math.round(item.estimatedSeconds))) :
+        item.estimatedSeconds,
+    });
+    if (parsed.success && (!parsed.data.limitations || userLimitation(parsed.data.limitations))) {
+      const candidate = { ...parsed.data, ...describeActions(parsed.data.actions) };
+      if (validActions(candidate) && (item.timing !== "later" || item.estimatedSeconds === null)) return [candidate];
+    }
+    evidence.push(observation);
+    return [];
+  }) : [];
+  const current = isRecord(input.currentStyle) ? input.currentStyle : {};
+  const original = Array.isArray(current.evidence) ? current.evidence.filter(userEvidence) : [];
+  const categories = isRecord(raw.experimental) && isRecord(raw.experimental.categories)
+    ? Object.fromEntries(Object.entries(raw.experimental.categories).map(([key, item]) =>
+        [key, isRecord(item) && (userEvidence(item.evidence) ||
+          (item.level === null && userLimitation(item.evidence))) ? item : null])) : {};
+  const rescued = salvageLunaContent({
+    analysis: { ...input, recommendations, currentStyle: { ...current, evidence: [...new Set([...original, ...evidence])] } },
+    experimental: { categories },
+  }, profile);
+  if (!rescued) return null;
+  const result = lunaProviderSchema.safeParse({
+    ...rescued, analysis: { ...rescued.analysis, recommendations: rescued.analysis.recommendations.map(item => {
+      const { title, steps, recommendationReason, expectedVisualEffect, ...wire } = item;
+      return wire;
+    }) },
+  });
+  return result.success ? result.data : null;
 }
 
 /**
@@ -917,20 +1118,57 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
  * 행동만 제거하고 부위 관찰(facialInsights)과 촬영 조언(cameraAnalysis)은
  * 유지한다. TOP3와 같은 방법의 insight는 관찰만 남기고 방법을 생략한다.
  */
+function updateStatus(analysis: z.infer<typeof unifiedAnalysis>) {
+  if (analysis.status !== "unassessable") {
+    analysis.status = analysis.recommendations.length >= 3 ? "success" : "partial";
+  }
+}
+
+export function allowedRecommendation(item: StyleRecommendation | Fix, profile: StylingProfile | null) {
+  const limit = profile?.availableTimeSeconds;
+  if (limit != null && (!("timing" in item) || item.timing === "now") &&
+      (item.estimatedSeconds === null || item.estimatedSeconds > limit)) return false;
+  const excluded = excludedActionCategories(profile);
+  if (item.actions !== undefined) return validActions(item, excluded) && !!userEvidence(item.observation) &&
+    (!("limitations" in item) || !item.limitations || !!userLimitation(item.limitations));
+  if (excluded.size && !legacyActions(item, excluded)) return false;
+  return !excludedAction(excluded, item.category, [item.title, ...item.steps], [
+    item.observation, "recommendationReason" in item ? item.recommendationReason : undefined,
+    item.expectedVisualEffect, "limitations" in item ? item.limitations : undefined,
+  ], { stepCategories: "stepCategories" in item ? item.stepCategories : undefined });
+}
+
 export function applyContentExclusions(
   input: ContentAnalysis,
   profile: StylingProfile | null,
 ): ContentAnalysis {
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
   const excluded = excludedActionCategories(profile);
-  // 명시 category 라벨을 신뢰하지 않고 텍스트 분류와 합집합으로 본다.
-  const isExcludedAction = (text: string) => excludedAction(excluded, undefined, [text], []);
-  analysis.topFixes = analysis.topFixes.filter((fix) =>
-    fix.estimatedSeconds <= (profile?.availableTimeSeconds ?? Infinity) &&
-    !excludedAction(excluded, fix.category, [fix.title, ...fix.steps],
-      [fix.observation, fix.expectedVisualEffect])).map(sanitizeColorHex);
+  // 보조 스타일 제안도 등록된 실행 단계만 허용한다.
+  const isExcludedAction = (text: string) => !allowedStep(text, excluded);
+  if ("recommendations" in analysis) {
+    const kept: typeof analysis.recommendations = [];
+    for (const item of analysis.recommendations) {
+      if (allowedRecommendation(item, profile)) { kept.push(item); continue; }
+      // 제외된 행동의 부위 관찰은 버리지 않고 근거 목록에 보존한다.
+      const observation = item.observation?.trim();
+      if (observation && hasEvidenceText(observation) &&
+          (userEvidence(observation) || !excludedAdviceText(observation, excluded)) &&
+          analysis.currentStyle.evidence.length < 5 &&
+          !analysis.currentStyle.evidence.includes(observation)) {
+        analysis.currentStyle.evidence.push(observation.slice(0, 200));
+      }
+    }
+    analysis.recommendations = kept;
+    updateStatus(analysis);
+  } else {
+    const seen = new Set<string>();
+    analysis.topFixes = analysis.topFixes.filter(f => allowedRecommendation(f, profile))
+      .filter(f => { const k = recommendationKey(f); if (seen.has(k)) return false; seen.add(k); return true; })
+      .map(sanitizeColorHex);
+  }
   if (excluded.size) {
-    analysis.potentialUnlocks = analysis.potentialUnlocks.filter((u) =>
+    if ("potentialUnlocks" in analysis) analysis.potentialUnlocks = analysis.potentialUnlocks.filter((u) =>
       !excludedAction(excluded, u.category, [u.action],
         [u.feature, u.observation, u.expectedVisualEffect, u.hiddenPotential, u.limitingFactor]));
     analysis.styleRecommendations = analysis.styleRecommendations.flatMap((r) => {
@@ -938,14 +1176,16 @@ export function applyContentExclusions(
       const actions = r.actions.filter((action) => !isExcludedAction(action));
       return actions.length ? [{ ...r, actions }] : [];
     });
-    const keepObservation = (text: string) => !excludedAdviceText(text, excluded);
+    const keepObservation = (text: string) => userEvidence(text) || !excludedAdviceText(text, excluded);
     analysis.currentStyle.evidence = analysis.currentStyle.evidence.filter(keepObservation);
     analysis.limitations = analysis.limitations.filter(keepObservation);
     const camera = analysis.cameraAnalysis;
     camera.observations = camera.observations.filter(keepObservation);
     camera.limitations = camera.limitations.filter(keepObservation);
-    camera.recommendations = camera.recommendations.filter((rec) => !isExcludedAction(rec));
-    analysis.facialInsights = analysis.facialInsights.flatMap((insight) => {
+    // 촬영 조언은 스타일링 분류 밖이다. 명시된 제외 행동만 제거한다.
+    camera.recommendations = camera.recommendations.filter(rec =>
+      !excludedAction(excluded, undefined, [rec], [], { allowUnclassified: true }));
+    if ("facialInsights" in analysis) analysis.facialInsights = analysis.facialInsights.flatMap((insight) => {
       if (!keepObservation(insight.observation)) return [];
       const { category, recommendedStyle, stylingMethod, recommendationReason, expectedVisualEffect } = insight;
       const observation = {
@@ -967,6 +1207,7 @@ export function applyContentExclusions(
       }];
     });
   }
+  if ("recommendations" in analysis) return analysis;
   // 위치·방향·도구를 포함한 전체 방법이 일치할 때만 안내를 한 번으로 줄인다.
   const methods = new Set(analysis.topFixes.map(fix =>
     methodSignature(fix.region, fix.steps.join(" "))));
@@ -988,9 +1229,15 @@ export function applyContentExclusions(
 function validEnvelope(result: ContentResult, previous: boolean): boolean {
   const { analysis, experimental, ranking } = result;
   const unsafe = previous ? unsafeInPreviousStorage : isUnsafeText;
-  return !!experimental && !!ranking && ranking.selected === analysis.topFixes.length &&
+  if (ranking && "recommendations" in analysis) {
+    const rules = analysis.recommendations.filter(item => "source" in item).length;
+    if (ranking.generated > 10 || ranking.rules < rules || ranking.generated < ranking.selected - rules) return false;
+  }
+  return !!experimental && !!ranking && ranking.selected === recommendationsFor(analysis).length &&
     ranking.selected <= ranking.generated + ranking.rules && !experimental.observations && !experimental.topFixes &&
-    Object.values(experimental.categories).every(c => !unsafe(c.evidence) &&
+    Object.entries(experimental.categories).every(([key, c]) => !unsafe(c.evidence) &&
+      (c.improvement == null || ("recommendations" in analysis && c.level !== null &&
+        validImprovement(c.improvement, c.evidence, new Set(), key))) &&
       (c.level === null || (analysis.status !== "unassessable" &&
         (previous ? validScoreText(c.evidence, unsafe) : isValidScoringEvidence(c.evidence)))));
 }
@@ -998,22 +1245,46 @@ function validEnvelope(result: ContentResult, previous: boolean): boolean {
 /** 저장·캐시 경계에서는 현재 버전의 완전한 봉투만 허용한다. */
 export function validateContentResult(
   raw: unknown, context?: AdviceMetricContext | null, issues?: { code: string; path: string }[],
+  profile?: StylingProfile | null,
 ): ContentResult | null {
   const parsed = contentResultSchema.safeParse(raw);
   if (!parsed.success || !validEnvelope(parsed.data, false)) return null;
   const { analysis, experimental } = parsed.data;
-  return validateContentAnalysis(analysis, context, issues, experimental) ? parsed.data : null;
+  if (!validateContentAnalysis(analysis, context, issues, experimental)) return null;
+  // 새 결과는 저장 직전에도 제외 적용이 아무것도 바꾸지 않아야 한다.
+  // 과거 기록은 원본을 검증한 뒤 현재 프로필로 별도 투영한다.
+  if (profile !== undefined) {
+    const projected = projectContent(parsed.data, profile);
+    if (JSON.stringify(projected.analysis) !== JSON.stringify(analysis) ||
+        JSON.stringify(projected.experimental) !== JSON.stringify(experimental)) {
+      issues?.push({ code: "excluded_action", path: "analysis" });
+      return null;
+    }
+  }
+  return parsed.data;
+}
+
+// 신규 저장 경계에서는 구 저장본의 무분류 행동 복원 경로를 사용하지 않는다.
+export function validateNewContent(raw: unknown, context: AdviceMetricContext,
+  issues: { code: string; path: string }[], profile: StylingProfile | null): ContentResult | null {
+  const result = validateContentResult(raw, context, issues, profile);
+  if (!result || !("recommendations" in result.analysis)) return null;
+  if (result.analysis.recommendations.some(item => !item.actions)) {
+    issues.push({ code: "missing_action", path: "analysis.recommendations" });
+    return null;
+  }
+  return result;
 }
 
 // 1.3 저장본은 두 필드가 선택적이었다. 버전과 전체 구조를 먼저 검사한 뒤
 // 조회용 복사본에서만 상태를 변환한다. 저장된 평가 점수는 별도 snapshot에 있다.
 const legacyAnalysis = z.object({
-  ...contentAnalysisSchema.shape,
+  ...storedAnalysis.shape,
   schemaVersion: z.literal("content-1.3.0"),
-  topFixesStatus: contentAnalysisSchema.shape.topFixesStatus.optional(),
+  topFixesStatus: storedAnalysis.shape.topFixesStatus.optional(),
   facialInsights: z.array(facialInsights.element.omit({ category: true })).max(5).optional(),
-  potentialUnlocks: z.array(contentAnalysisSchema.shape.potentialUnlocks.element.omit({ category: true })).max(3),
-  topFixes: z.array(contentAnalysisSchema.shape.topFixes.element.omit({ category: true })).max(3),
+  potentialUnlocks: z.array(storedAnalysis.shape.potentialUnlocks.element.omit({ category: true })).max(3),
+  topFixes: z.array(storedAnalysis.shape.topFixes.element.omit({ category: true })).max(3),
 }).strict();
 const legacyResult = contentResultSchema.extend({ analysis: legacyAnalysis });
 
@@ -1023,16 +1294,16 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
   // 같은 1.4 버전의 정책 변경분만 변환한다. 기존 계약에서 이미 잘못된
   // 참조·중복·색상·상태·근거는 복구 대상으로 삼지 않는다.
   const stored = contentResultSchema.safeParse(raw);
-  if (stored.success) {
+  if (stored.success && "topFixes" in stored.data.analysis) {
     const { analysis, experimental, ranking } = stored.data;
     if (!experimental || !ranking || !validEnvelope(stored.data, true) ||
         analysis.topFixes.some(f => f.colorHex && !previouslyGroundedColor(f))) return null;
-    const previous = checkSemantics(analysis, context, false, true);
+    const previous = checkSemantics(analysis, context, true);
     if (!previous.ok || JSON.stringify(previous.analysis) !== JSON.stringify(analysis)) return null;
     const cleaned = validateContentSemantics(analysis, context).analysis;
     return validateContentResult({
       ...stored.data, analysis: cleaned, experimental: sanitizeExperimentalEvidence(experimental),
-      ranking: { ...ranking, selected: cleaned.topFixes.length },
+      ranking: { ...ranking, selected: recommendationsFor(cleaned).length },
     }, context);
   }
   const legacy = legacyResult.safeParse(isRecord(raw) && "analysis" in raw ? raw : { analysis: raw });
@@ -1040,8 +1311,8 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
   const { analysis: previous, experimental, ranking, usage } = legacy.data;
   const derived = deriveTopFixesStatus(previous.topFixes);
   if (previous.topFixesStatus && previous.topFixesStatus !== derived) return null;
-  const converted = contentAnalysisSchema.safeParse({
-    ...previous, schemaVersion: CONTENT_SCHEMA_VERSION,
+  const converted = storedAnalysis.safeParse({
+    ...previous, schemaVersion: LEGACY_CONTENT_SCHEMA_VERSION,
     status: previous.status === "partial" && derived === "complete" ? "success" : previous.status,
     topFixesStatus: derived, facialInsights: previous.facialInsights ?? [],
   });
@@ -1053,31 +1324,96 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
   const analysis = validateContentAnalysis(cleaned, context, undefined, evidence);
   if (!analysis) return null;
   return { analysis, experimental: evidence, usage,
-    ranking: ranking && { ...ranking, selected: analysis.topFixes.length } };
+    ranking: ranking && { ...ranking, selected: recommendationsFor(analysis).length } };
+}
+
+export function displayableCard(item: StyleRecommendation | Fix, excluded: Set<string>) {
+  return item.actions !== undefined ? validActions(item, excluded) && !!userEvidence(item.observation) : legacyDisplay(item, excluded);
+}
+
+// UI와 저장 검증이 공유하는 표시 계약. 원본의 측정값은 복사본에만 변환한다.
+function displayObservation<T extends StyleRecommendation | Fix>(item: T): T {
+  return { ...item, observation: userEvidence(item.observation) ?? "판단 근거가 부족해요." };
+}
+
+export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | null): ContentAnalysis {
+  const excluded = excludedActionCategories(profile);
+  const currentStyle = { ...input.currentStyle, evidence: input.currentStyle.evidence.filter(userEvidence) };
+  // 구 기록도 미검증 후보가 중복 판정에서 정상 후보를 가리지 않도록 먼저 거른다.
+  const analysis = applyContentExclusions("topFixes" in input
+    ? { ...input, currentStyle, topFixes: input.topFixes.filter(item => displayableCard(item, excluded)) }
+    : { ...input, currentStyle }, profile);
+  const camera = analysis.cameraAnalysis;
+  camera.observations = camera.observations.filter(userEvidence);
+  camera.limitations = camera.limitations.filter(userLimitation);
+  camera.recommendations = camera.recommendations.filter(t => captureTips.includes(t));
+  analysis.limitations = analysis.limitations.filter(userLimitation);
+  analysis.currentStyle.evidence = analysis.currentStyle.evidence.filter(userEvidence);
+  analysis.styleRecommendations = analysis.styleRecommendations.filter(r =>
+    userEvidence(r.reason) && r.actions.every(step => allowedStep(step, excluded)));
+  if ("recommendations" in analysis) {
+    analysis.recommendations = analysis.recommendations.filter(item => {
+      if (displayableCard(item, excluded)) return true;
+      const observation = userEvidence(item.observation);
+      if (observation && analysis.currentStyle.evidence.length < 5 && !analysis.currentStyle.evidence.includes(observation)) {
+        analysis.currentStyle.evidence.push(observation);
+      }
+      return false;
+    }).map(displayObservation);
+    updateStatus(analysis);
+  } else {
+    analysis.topFixes = analysis.topFixes.map(displayObservation);
+    analysis.potentialUnlocks = analysis.potentialUnlocks.filter(item => userEvidence(item.observation) &&
+      allowedStep(item.action, excluded) && (!item.category || item.category === actionForStep(item.action)?.category))
+      .map(item => ({
+        ...item, feature: "스타일", expectedVisualEffect: userEvidence(item.expectedVisualEffect) ?? "관찰만 남겼어요",
+        hiddenPotential: userEvidence(item.hiddenPotential), limitingFactor: userEvidence(item.limitingFactor) ?? null,
+      }));
+    analysis.facialInsights = analysis.facialInsights.filter(item => userEvidence(item.observation)).map(item => ({
+      ...item,
+      perceivedImpression: userEvidence(item.perceivedImpression) ?? "관찰만 남겼어요",
+      limitations: userLimitation(item.limitations) ?? "관찰만 남겼어요",
+      stylingMethod: item.stylingMethod === DUPLICATE_METHOD_TEXT ? DUPLICATE_METHOD_TEXT : EXCLUDED_METHOD_TEXT,
+      recommendedStyle: "관찰만 남겼어요",
+      recommendationReason: userEvidence(item.recommendationReason) ?? "관찰만 남겼어요",
+      expectedVisualEffect: userEvidence(item.expectedVisualEffect) ?? "관찰만 남겼어요",
+    }));
+  }
+  return analysis;
 }
 
 /** 프로필 변경은 표시용 복사본에만 적용한다. */
 export function projectContent(result: ContentResult, profile: StylingProfile | null, guest = false): ContentResult {
-  const analysis = applyContentExclusions(result.analysis, profile);
+  const analysis = userAnalysis(result.analysis, profile);
   if (guest) analysis.styleRecommendations = [];
   const experimental = result.experimental && structuredClone(result.experimental);
   const excluded = excludedActionCategories(profile);
   if (experimental) {
-    for (const category of Object.values(experimental.categories)) {
-      if (excludedAdviceText(category.evidence, excluded)) category.evidence = "제외한 영역의 조언은 생략했어요.";
+    for (const [key, category] of Object.entries(experimental.categories)) {
+      if (category.scope === key && !scopeConsistent(key, category.evidence)) {
+        category.scope = "mixed";
+      }
+      if (!userEvidence(category.evidence) && !(category.level === null && userLimitation(category.evidence))) {
+        category.evidence = "판단 근거가 부족해요.";
+      }
+      if (category.improvement && !allowedImprovement(category.improvement, excluded)) category.improvement = null;
+      if (category.improvement && !validImprovement(category.improvement, category.evidence, excluded, key)) {
+        category.improvement = null;
+      }
     }
     if (experimental.observations) {
       for (const key of Object.keys(experimental.observations) as (keyof typeof experimental.observations)[]) {
         const value = experimental.observations[key];
-        if (value && excludedAdviceText(value, excluded)) experimental.observations[key] = null;
+        if (value && !userEvidence(value)) experimental.observations[key] = null;
       }
     }
     if (experimental.topFixes) {
-      experimental.topFixes = applyContentExclusions({ ...analysis, topFixes: experimental.topFixes }, profile).topFixes;
+      experimental.topFixes = experimental.topFixes.filter(f => allowedRecommendation(f, profile) && displayableCard(f, excluded))
+        .map(sanitizeColorHex).map(displayObservation);
     }
   }
   return { ...result, analysis, experimental,
-    ranking: result.ranking && { ...result.ranking, selected: analysis.topFixes.length } };
+    ranking: result.ranking && { ...result.ranking, selected: recommendationsFor(analysis).length } };
 }
 
 export function buildContentPrompt(
@@ -1096,27 +1432,31 @@ export function buildContentPrompt(
     CONTENT_SAFETY_PROMPT,
     CHECK_TONE, STYLE_OBSERVATION_TONE, VLM_RUBRIC, VLM_RUBRIC_RULES,
     "experimental.categories(harmony·skin·styling·vibe)는 사진만 평가하며 선호, 측정값, 추구미와 무관하다. 각 level(0~10)의 관찰 근거를 evidence에 쓰고, 판단 불가면 level은 null, evidence에 이유를 쓴다.",
-    "analysis.status는 assessable 또는 unassessable. 얼굴을 판단할 수 없으면 모든 level은 null, candidates·facialInsights·tags·styleRecommendations·currentStyle.styleIds와 evidence는 비우고 cameraAnalysis와 limitations에만 촬영 안내와 한계를 쓴다.",
+    "각 평가의 scope는 근거와 개선 문구가 해당 항목에만 속하면 그 항목 ID(harmony·skin·styling·vibe)를 써. 다른 항목이 섞이거나 귀속이 불명확하면 mixed, 측정 설명이면 technical로 표시해.",
+    "evidence는 그 항목에만 해당하는 사진 속 특징을 한 문장으로 써. vibe는 전체 스타일 조합과 분위기만 다뤄. improvement는 그 관찰에서 조정할 부분이 명확할 때만 짧게 쓰고, 없거나 판단 불가면 null. 측정값·내부 신뢰도·가중치는 쓰지 마.",
+    "analysis.status는 assessable 또는 unassessable. 얼굴을 판단할 수 없으면 모든 level은 null, recommendations·tags·styleRecommendations·currentStyle.styleIds와 evidence는 비우고 cameraAnalysis와 limitations에만 촬영 안내와 한계를 쓴다.",
     "currentStyle.styleIds는 보이는 스타일 최대 3개, currentStyle.evidence는 그 근거 관찰 최대 5개. tags는 근거 있는 키워드만 최대 4개.",
     "근거 구분: 측정은 아래 snapshot의 유효한 값만 해석에 쓴다. 사진에서 직접 보이는 형태·위치·방향·색·질감과 이들이 만드는 인상을 구분한다. 수치·비율·백분위·평균 비교·뼈 구조를 추정하지 않는다. 빛·표정·각도·가림에 따라 관찰 범위를 좁히거나 생략한다.",
-    "관찰 후보 중 이 사진에서 가장 잘 보이는 연결만 고른다. 전체 균형·여백·윤곽 흐름·세로 인상, 중안부·하안부·인중·눈썹과 눈 사이 간격은 시각 인상으로만 다룬다.",
-    "눈매 방향·눈꼬리·개방감·눈가 음영, 눈썹 모양·두께·밀도·꼬리와 눈매의 조화, 콧대·코끝 윤곽과 빛, 입술 윤곽·볼륨·색·입꼬리, 볼·광대 볼륨과 헤어 연결, 턱선 가시성과 하부 실루엣을 살핀다.",
-    "피부의 붉은기·톤 균일성·표면 질감·광택·건조해 보이는 부분, 가르마·앞머리·헤어라인·옆머리·볼륨과 얼굴 프레이밍, 메이크업·의상 색·액세서리·분위기 일관성도 후보로 삼는다. 전부 나열하거나 예시를 복사하지 않는다.",
-    "facialInsights는 사진 속 특징을 살려 다른 인상을 만드는 개인별 스타일 제안이다. 눈썹·헤어·눈매 표현·립 컬러·메이크업·안경 등 조절 가능한 요소를 고른다. 칭찬·미용 상식만 나열하거나 결함을 단정하지 않는다. 보이지 않는 특징을 추측하거나 시술·선천적 구조 변경을 권하지 않는다.",
-    "각 항목은 observation(보이는 디테일과 주변 연결)과 perceivedImpression(현재 시각 인상) → recommendedStyle(바꿀 요소와 구체적 형태·방향) → stylingMethod(어디를 어떻게 연출할지) → expectedVisualEffect(예상되는 인상 변화) → recommendationReason(관찰한 특징에 그 변화가 어울리는 이유)를 하나의 제안으로 연결한다.",
-    "region(eye·brow·nose·lip·contour·jaw·cheek·hair·skin·underEye 중 관찰 부위), confidence, limitations(촬영 한계), category(행동 종류)도 쓴다. 추구미는 관련 있을 때만 연결한다. 서로 다른 관찰을 우선해 충분하면 3~5개, 부족하면 실제 개수만 쓴다.",
-    "candidates는 서버 TOP3용 최대 6개. title(위치와 행동), observation(그 행동을 뒷받침하는 사진 근거), steps(1~2단계, 위치·방향·범위·방법), expectedVisualEffect(그 부위의 변화), estimatedSeconds(15~300), confidence, region, category, colorHex를 쓴다. 점수가 높아도 근거가 있으면 제안한다.",
-    "외출 직전 사진에서 확인한 개선 기회 중 손이나 흔한 도구로 바로 실행할 행동을 고른다. 제품은 있을 때만 조건부로 제안한다. 막연한 개선·장기 관리·얼굴 구조 변경·촬영 행동·관찰과 무관한 조언은 제외한다. 같은 부위도 목적과 정보가 다르면 허용하되 후보끼리나 facialInsights와 같은 방법을 반복하지 않는다.",
-    "colorHex는 사진 근거가 있는 립·메이크업·착장 추천 색상명을 title 또는 steps에 명시하고 대응하는 #RRGGBB를 알 때만 쓴다. 관찰된 색과 추천 색을 구분한다. 피부색 추정·모호한 색·색상 추천 없이는 null.",
+    "상안부·중안부·하안부의 상대적 길이감은 눈썹·눈·코·입·턱·헤어라인 등 보이는 기준점과 비교 근거를 함께 쓸 때만 시각 인상으로 다뤄. 얼굴형은 가로·세로 인상과 윤곽 흐름을 봐. 이상적 비율, 타인 비교, 선천적 결함 판단은 금지.",
+    "눈썹의 일자·아치, 산 위치·굵기·길이, 눈매 방향과 눈썹 사이 거리, 이마 노출과 앞머리, 코 주변의 빛, 광대·턱선과 옆머리, 입술 형태·색·건조해 보이는 부분을 살펴.",
+    "피부 톤 균일도·붉은기·표현, 헤어 길이·가르마·볼륨 위치와 얼굴형, 안경 프레임 형태·크기·착용 위치, 의상·메이크업 조합도 봐. 잘 보이고 바꿔볼 만한 부위만 골라.",
+    "recommendations 한 배열에 지금 할 손질과 평소 스타일링을 함께 담아. 가능하면 즉시 행동부터, 서로 다른 부위와 방법으로 3~5개. 근거가 적으면 실제 개수만. 같은 행동, 상식, 칭찬만 반복하지 마.",
+    observationGuide,
+    "region은 관찰 부위, category는 첫 행동의 분류야. actions는 아래 목록에서 골라 {type,category} 객체를 순서대로 1~2개 넣어. 실행 문구, 이유와 효과는 앱에서 구성해. 관찰과 어울리는 행동만 골라.",
+    actionGuide,
+    "timing은 손이나 흔한 도구로 바로 가능한 now 또는 평소 스타일링 later. estimatedSeconds는 now에서 근거가 있을 때만 15~300 정수, 나머지는 null. 제품은 있을 때만 조건부로 제안해. 촬영·장기 관리·구조 변경은 제외해.",
+    "confidence는 low·medium·high. 각도·빛·가림에 민감하면 confidence를 낮추고 limitations에는 위 관찰 문구 중 해당하는 한계를 써. 한계가 없으면 null. 관찰할 수 없으면 제안을 빼.",
+    "colorHex는 사진 근거가 있는 립·메이크업·착장 추천 색상명에 대응하는 #RRGGBB를 알 때만 쓴다. 관찰된 색과 추천 색을 구분한다. 피부색 추정·모호한 색·색상 추천 없이는 null.",
     `립 팔레트 참고: ${lipSwatches.map(s => s.name + " " + s.hex).join(", ")}`,
     guest
       ? "styleRecommendations는 빈 배열로 둔다."
       : "styleRecommendations는 최대 1개. styleId, 추구미와 어울리는 이유(reason), actions, confidence를 짧게 쓴다.",
     "cameraAnalysis는 verdict(camera_likely·mixed_factors·no_major_issue·insufficient_evidence), observations, recommendations, limitations를 쓴다. 촬영 조언은 cameraAnalysis.recommendations에만 둔다.",
-    "limitations는 사진 한 장의 한계만 최대 5개. potentialUnlocks와 topFixes는 서버가 만들므로 출력하지 않는다.",
-    "선호·제외·시간은 추천에만 반영한다. availableTimeSeconds가 있으면 그 안에 끝낼 수 있는 행동만 제안한다. 명시 선호가 기본 카테고리보다 우선한다. makeupPreference가 none이면 makeup·lip 모두 제외한다. 제외 행동은 모든 필드에서 빼되 부위 관찰과 촬영 조언은 유지한다. region은 관찰 부위, category는 실제 행동 종류다.",
-    "2000 토큰 안에 완결된 JSON 한 개만 쓴다. 채점과 필수 구조 → 구체적 facialInsights → 실행 후보 → 부가 설명 순으로 분량을 배정한다. 각 문구는 20자 안팎, confidence는 low·medium·high. 반복을 줄이고 선택 항목 수를 조절한다.",
-    `schemaVersion: ${CONTENT_SCHEMA_VERSION}, styleId: ${STYLE_IDS.join(", ")}, tagId: ${TAG_IDS.join(", ")}, region: ${CONTENT_REGION_IDS.join(", ")}, category: ${ACTION_CATEGORIES.join(", ")}`,
+    "limitations는 사진 한 장의 한계만 최대 5개. improvement는 행동 목록의 단계 문구 그대로 또는 null. styleRecommendations의 actions도 단계 문구 그대로 쓰고 reason은 관찰 문구로 써.",
+    `촬영 안내는 다음 중에서만 골라: ${captureTips.join(" ")}`,
+    "선호·제외·시간은 추천에만 반영한다. availableTimeSeconds가 있으면 now는 그 안에 끝낼 수 있는 행동만 제안한다. 명시 선호가 기본 카테고리보다 우선한다. makeupPreference가 none이면 makeup·lip 모두 제외한다. 제외 행동은 모든 필드에서 빼되 부위 관찰과 촬영 조언은 유지한다. region은 관찰 부위, category는 실제 행동 종류다.",
+    "2000 토큰 안에 완결된 JSON 한 개만 쓴다. 채점과 필수 구조 → 구체적 recommendations → 부가 설명 순으로 분량을 배정한다. 각 문구는 20자 안팎. 반복을 줄이고 선택 항목 수를 조절한다.",
+    `schemaVersion: ${CONTENT_SCHEMA_VERSION}, styleId: ${STYLE_IDS.join(", ")}, tagId: ${TAG_IDS.join(", ")}, region: ${INSIGHT_REGIONS.join(", ")}, category: ${ACTION_CATEGORIES.join(", ")}`,
     `추구미: ${JSON.stringify(desiredStyleId)}`, contextLine,
   ].join("\n");
 }
@@ -1154,12 +1494,14 @@ export function adviceContext(snapshot: EvaluationSnapshot): AdviceMetricContext
   };
 }
 
-type Fix = ContentAnalysis["topFixes"][number];
+type Fix = FixItem;
 export function ruleFixes(snapshot: EvaluationSnapshot, profile: StylingProfile | null, lightingQuality: number): Fix[] {
   const context = adviceContext(snapshot);
   const red = context.features.rednessAreaRatio;
   const blemish = context.features.blemishAreaRatio;
-  if (red?.value == null || blemish?.value == null || lightingQuality < 0.5 ||
+  if (red?.value == null || blemish?.value == null || !Number.isFinite(lightingQuality) || lightingQuality < 0.5 ||
+      [red.value, blemish.value, red.reliability, blemish.reliability].some(v =>
+        v == null || !Number.isFinite(v) || v < 0 || v > 1) ||
       Math.min(red.reliability ?? 0, blemish.reliability ?? 0) < 0.5) return [];
   const local = buildLocalAdvice({
     zByFeature: {}, reliabilityByFeature: { rednessAreaRatio: red.reliability!, blemishAreaRatio: blemish.reliability! },
@@ -1169,23 +1511,28 @@ export function ruleFixes(snapshot: EvaluationSnapshot, profile: StylingProfile 
   { occasion: null, makeup: null, desiredStyle: null, profile, referenceAvailable: false });
   const candidates: Fix[] = [];
   for (const r of local.recommendations) {
-    if (!r.observation || !r.observation.includes("붉은 영역") || !r.estimatedTimeSeconds ||
+    if (!r.observation || !["skin", "makeup"].includes(r.category) || !r.estimatedTimeSeconds ||
         profile?.excludedCategories.includes(r.category)) continue;
     if (red.value < 0.045 && blemish.value < 0.035) continue;
+    const actions = actionList.safeParse(r.instructions.map(actionForStep));
+    if (!actions.success) continue;
     candidates.push({
-      title: r.title, observation: r.observation, steps: r.instructions, expectedVisualEffect: r.expectedVisualEffect,
+      title: r.title, observation: r.observation,
+      steps: r.instructions, expectedVisualEffect: r.expectedVisualEffect,
+      actions: actions.data,
       estimatedSeconds: r.estimatedTimeSeconds, confidence: "medium", region: "skin", category: r.category === "makeup" ? "makeup" : "skin", type: "styling",
       metricRefs: ["skin_tone_presentation", "skin_texture_presentation"], featureRefs: ["rednessAreaRatio", "blemishAreaRatio"], actionability: "high",
     });
   }
-  return rankFixes(candidates, context, profile);
+  return rankRecommendations(candidates, context, profile).slice(0, 3);
 }
 
-const regionCategories: Partial<Record<ContentRegion, string[]>> = {
+const regionCategories: Partial<Record<InsightRegion, string[]>> = {
   hair: ["hair"], skin: ["skin"], cheek: ["skin", "styling"], underEye: ["skin", "styling"],
   brow: ["face", "styling"], eye: ["face", "styling"], lip: ["styling"], jaw: ["face"],
   contour: ["face"], nose: ["face", "skin"], outfit: ["styling"], neck: ["styling"],
-  overall: ["vibe", "styling"],
+  overall: ["vibe", "styling"], glasses: ["styling"], forehead: ["hair", "face"],
+  upperFace: ["face"], midface: ["face"], lowerFace: ["face"],
 };
 // region(관찰 부위)과 category(행동 종류)는 별도 계약이다. 제외·선호는
 // region 매핑이 아니라 명시 category 또는 행동 문구 분류로 판정한다.
@@ -1194,20 +1541,34 @@ const regionCategories: Partial<Record<ContentRegion, string[]>> = {
 // 종결 표현만 다르고 대상과 방법이 같은 경우를 비교한다.
 function methodKey(text: string): string {
   return normalizeActionText(text)
+    .replace(/(?:보세요|보자|보는건어때|보는건어때요)$/, "")
     .replace(/(?:해봐요?|해줘요?|해주세요|하세요|하기|하자|해요|하셈|해)$/, "")
     .replace(/(?:넘기기|넘겨(?:봐요?|줘요?|주세요)?|넘기세요)$/, "넘기")
     .replace(/(?:다듬기|다듬어(?:봐요?|줘요?|주세요)?|다듬으세요)$/, "다듬")
     .replace(/(?:바르기|발라(?:봐요?|줘요?|주세요)?|바르세요)$/, "바르")
-    .replace(/(?:을|를)(?=정리|다듬|넘기|바르|강조|유지)/g, "");
+    .replace(/(?:낮추기|낮춰(?:봐요?|줘요?|주세요)?|낮추세요)$/, "낮추")
+    .replace(/(?:채우기|채워(?:봐요?|줘요?|주세요)?|채우세요)$/, "채우")
+    .replace(/(?:올리기|올려(?:봐요?|줘요?|주세요)?|올리세요)$/, "올리")
+    .replace(/(?:바꾸기|바꿔(?:봐요?|줘요?|주세요)?|바꾸세요)$/, "바꾸")
+    .replace(/(?:을|를)(?=옆으로|양옆으로|앞으로|뒤로|위로|아래로)/g, "")
+    .replace(/(?:을|를)(?=정리|다듬|넘기|바르|강조|유지|낮추|채우|올리|바꾸)/g, "");
 }
 
-function methodSignature(region: string | undefined, text: string): string {
+export function methodSignature(region: string | undefined, text: string): string {
   const method = methodKey(text);
   const hasTarget = Object.values(OBSERVED_REGIONS).some(pattern => pattern.test(method));
   return actionSignature(hasTarget ? undefined : region, method);
 }
 
-const GENERIC_ACTION = /^(?:(?:헤어(?:스타일)?|머리|피부|메이크업|화장|스타일링|외모|눈썹|립|입술|옷|착장|패션)(?:을|를|은|는)?)?(?:더|좀|잘|자연스럽게|깔끔하게|예쁘게|꼼꼼하게|깨끗하게|부드럽게)*(?:개선|관리|정돈|손질|수정|변경|보완|스타일링|메이크업|화장|꾸미기|꾸며|바꾸기|바꿔|정리)?$/;
+// 실제 방법이 같아도 별개의 기대 효과는 보존한다. Rule과 모델이 같은
+// 행동을 제안할 때는 근거와 적용 이유가 있는 모델 항목을 우선한다.
+export function recommendationKey(item: StyleRecommendation | Fix): string {
+  const method = methodSignature(item.region, item.steps.join(" "));
+  return "recommendationReason" in item
+    ? JSON.stringify([method, normalizeActionText(item.expectedVisualEffect)]) : method;
+}
+
+const GENERIC_ACTION = /^(?:(?:안경|프레임|눈매|얼굴형|헤어(?:스타일)?|머리|피부|메이크업|화장|스타일링|외모|눈썹|립|입술|옷|착장|패션)(?:을|를|은|는)?)?(?:더|좀|잘|자연스럽게|깔끔하게|예쁘게|꼼꼼하게|깨끗하게|부드럽게)*(?:개선|관리|정돈|손질|수정|변경|보완|스타일링|메이크업|화장|꾸미기|꾸며|바꾸기|바꿔|바꾸|정리)?$/;
 const CAPTURE_ACTION = /(?:촬영|카메라|렌즈|조명|사진|셀카|플래시|노출|각도|역광|자연광|창가)[^.。\n]{0,14}(?:찍|바꿔|바꾸|맞추|맞춰|조절|켜|끄|꺼|옮겨|이동|돌려|올려|내려|두기|들어|설정|조정|피하|피해|향해|사용|활용)|(?:다시|정면에서|밝은 곳에서)\s*찍/;
 
 function actionableFix(fix: Fix): boolean {
@@ -1225,41 +1586,82 @@ function actionableFix(fix: Fix): boolean {
   return observed.some(pattern => pattern.test(action) || pattern.test(fix.expectedVisualEffect));
 }
 
-const OBSERVED_REGIONS: Partial<Record<ContentRegion, RegExp>> = {
+const OBSERVED_REGIONS: Partial<Record<InsightRegion, RegExp>> = {
+  forehead: /이마/, glasses: /안경|프레임|렌즈|테\s*가/, neck: /목선|목깃|목\s*주변/,
+  upperFace: /상안부|이마|헤어라인/, midface: /중안부|눈\s*밑|콧대|코끝|인중/,
+  lowerFace: /하안부|입술|턱|인중/, overall: /전체|조합|스타일|착장|헤어|안경|상의|의상/,
+  underEye: /눈\s*밑|눈\s*아래|눈가|다크서클/,
   hair: /앞머리|옆머리|머리카락|헤어|가르마|머릿결|잔머리|머리|머릿단/,
   brow: /눈썹|브로우/, eye: /눈매|눈꼬리|눈가|눈동자|눈꺼풀|눈밑|눈 밑|아이라인|속눈썹/,
-  nose: /콧대|코끝|콧방울|코 옆/, lip: /입술|입꼬리|립스틱|틴트|립 컬러|립밤|립\s*(?:색|제품)/,
-  skin: /피부|붉은|건조|잡티|유분|광택|컨실러|보습|베이스|파운데이션|블러셔|톤\s*균일/, cheek: /광대|볼(?!륨|\s*수|\s*때|\s*만한|록)/,
-  jaw: /턱선|턱끝|하관/, contour: /윤곽|얼굴선|얼굴형|실루엣/,
-  outfit: /상의|옷|착장|셔츠|니트|재킷|안경|목걸이|귀걸이/,
+  nose: /콧대|코끝|콧방울|코 옆|코\s*주변/, lip: /입술|입꼬리|립스틱|틴트|립 컬러|립밤|립\s*(?:색|제품)/,
+  skin: /피부|붉은|건조|푸석|각질|칙칙|번들|잡티|유분|광택|컨실러|보습|베이스|파운데이션|블러셔|톤\s*균일/, cheek: /광대|볼(?!륨|\s*수|\s*때|\s*만한|록)/,
+  jaw: /턱선|턱끝|하관/, contour: /윤곽|얼굴선|얼굴형|실루엣|얼굴\s*(?:가로|세로|폭|너비|길이)/,
+  outfit: /상의|옷|의상|착장|셔츠|니트|재킷|안경|목걸이|귀걸이/,
 };
 
-export function rankFixes(
-  candidates: Fix[], context: AdviceMetricContext, profile: StylingProfile | null,
-  removed: string[] = [], requiredCandidates?: readonly Fix[],
-): Fix[] {
-  const ranked: { fix: Fix; priority: number }[] = [];
-  const excluded = excludedActionCategories(profile);
+// 사진의 진위를 판정할 수 없으므로 부위와 구체적 단서가 있는지만 보수적으로 검사한다.
+function validRecommendation(item: StyleRecommendation): boolean {
+  if (item.actions !== undefined && (!validActions(item) || !userEvidence(item.observation) ||
+      ("limitations" in item && item.limitations && !userLimitation(item.limitations)))) return false;
+  if ("source" in item) {
+    return !!item.metricRefs?.length && !!item.featureRefs?.length && actionableFix(item);
+  }
+  const { observation, region, steps, title, recommendationReason, expectedVisualEffect } = item;
+  const fields = [observation, title, ...steps, recommendationReason, expectedVisualEffect];
+  if (!fields.every(hasEvidenceText) || !isValidScoringEvidence(observation) ||
+      !OBSERVED_REGIONS[region]?.test(observation)) return false;
+  const detail = /푸석|각질|칙칙|번들|울퉁|처진|뾰족|둥근|매끈|거칠|윤기|생기|또렷|흐릿|선명|답답|가벼|무거|길|짧|좁|넓|두껍|굵|얇|가늘|진|옅|높|낮|밝|어두|붉|색|톤|광택|건조|질감|균일|산|각|모양|형|볼륨|선|방향|위치|간격|거리|겹|가려|가리|쏠|눌|들뜬|감싸|닿|덮|흐르|이어|끝|꼬리|사이|옆|뒤|위|아래|밑|쪽|중앙|반사|아치|둥|곡|직선|수평|세로|가로|밀도|뭉쳐|비쳐|드러|노출|갈라|뻗|올라|내려|일자|비대칭/;
+  if (!detail.test(observation.replace(/얼굴형|눈썹\s*산|턱선|눈꼬리|코끝|눈\s*밑/g, ""))) return false;
+  if (fields.some(text => /(?:\d\s*(?:[:：%]|배|mm|cm|등신)|황금비율|이상적\s*비율)/i.test(text))) return false;
+  if (region === "midface" || region === "upperFace" || region === "lowerFace" || fields.some(text => /[상중하]안부/.test(text))) {
+    const anchors = observation.match(/눈썹|눈(?!썹)|코|콧대|입|턱|인중|헤어라인|이마/g);
+    if (new Set(anchors).size < 2 || !/사이|간격|거리|보다|비해|부터|까지|대비|가까|멀/.test(observation)) return false;
+    if (!item.limitations && item.confidence === "high") return false;
+  }
+  const observed = normalizeActionText(observation);
+  const reason = normalizeActionText(recommendationReason);
+  const effect = normalizeActionText(expectedVisualEffect);
+  if (reason === effect || [title, ...steps].some(text => [reason, effect].includes(normalizeActionText(text)))) return false;
+  if (GENERIC_ACTION.test(methodKey(title)) || !steps.some(text => !GENERIC_ACTION.test(methodKey(text)))) return false;
+  if (item.confidence === "low" && !item.limitations) return false;
+  // 실제 행동에 명시된 부위가 관찰과 다르면 두 부위를 잇는 근거가 있어야 한다.
+  const actions = steps.join(" ");
+  const targets = Object.entries(OBSERVED_REGIONS).filter(([key, pattern]) =>
+    !["overall", "upperFace", "midface", "lowerFace"].includes(key) && pattern.test(actions));
+  const faceShape = ["midface", "upperFace", "lowerFace", "contour", "jaw", "cheek", "forehead", "nose"].includes(region);
+  if (targets.length && !targets.some(([target, pattern]) => pattern.test(observation) ||
+      (pattern.test(recommendationReason) && OBSERVED_REGIONS[region]!.test(recommendationReason)) ||
+      (faceShape && ["glasses", "hair", "brow", "lip", "skin"].includes(target)) ||
+      (["skin", "cheek", "underEye"].includes(region) && ["lip", "skin"].includes(target)) ||
+      (region === "forehead" && target === "hair"))) return false;
+  return effect !== observed && reason !== observed &&
+    ![title, ...steps].some(text => CAPTURE_ACTION.test(text) || normalizeActionText(text) === observed);
+}
+
+function rankRecommendations<T extends Fix | StyleRecommendation>(
+  candidates: T[], context: AdviceMetricContext, profile: StylingProfile | null,
+  removed: string[] = [],
+): T[] {
+  const ranked: { fix: T; priority: number; later: boolean }[] = [];
   for (const fix of candidates) {
-    if (!fix.region || fix.region === "capture" || fix.type === "capture" ||
-        !actionableFix(fix)) {
+    if (!fix.region || fix.region === "capture" || ("type" in fix && fix.type === "capture") ||
+        ("timing" in fix ? !validRecommendation(fix) : !actionableFix(fix))) {
       removed.push("capture_or_missing_evidence");
       continue;
     }
     const actions = [fix.title, ...fix.steps];
-    const category = inferActionCategory(actions.join(" "), fix.category);
+    const category = fix.actions ? fix.category ?? null : inferActionCategory(actions.join(" "), fix.category);
     if (unsafeUnit([fix.title, fix.observation, ...fix.steps, fix.expectedVisualEffect]) ||
-        excludedAction(excluded, fix.category, actions,
-          [fix.observation, fix.expectedVisualEffect]) ||
-        fix.estimatedSeconds > (profile?.availableTimeSeconds ?? Infinity)) {
+        !allowedRecommendation(fix, profile)) {
       removed.push("excluded_or_time_limit");
       continue;
     }
-    const metricRefs = fix.metricRefs?.length ? fix.metricRefs : null;
-    const featureRefs = fix.featureRefs?.length ? fix.featureRefs : null;
+    const metricRefs = "metricRefs" in fix && fix.metricRefs?.length ? fix.metricRefs : null;
+    const featureRefs = "featureRefs" in fix && fix.featureRefs?.length ? fix.featureRefs : null;
+    const region = fix.region;
     const relevant = Object.entries(context.metrics).filter(([id, metric]) => {
       const def = METRIC_REGISTRY.find(m => m.metricId === id);
-      return def && regionCategories[fix.region!]?.includes(def.categoryId) &&
+      return def && regionCategories[region]?.includes(def.categoryId) &&
         (!metricRefs || metricRefs.includes(id)) &&
         (!featureRefs || metric.featureRefs?.some(k => featureRefs.includes(k)));
     });
@@ -1269,40 +1671,67 @@ export function rankFixes(
       continue;
     }
     const gap = relevant.reduce((n, [, m]) => n + (100 - m.score!) * (m.effectiveWeight ?? 0) * (m.reliability ?? 0), 0);
-    const feasible = fix.actionability === "high" ? 1 : fix.actionability === "low" ? 0.4 : 0.7;
+    const actionability = "actionability" in fix ? fix.actionability : undefined;
+    const feasible = actionability === "high" ? 1 : actionability === "low" ? 0.4 : 0.7;
     const confidence = fix.confidence === "high" ? 1 : fix.confidence === "medium" ? 0.7 : 0.4;
     // 세부 이목구비 관찰(눈·눈썹·눈밑·코·입술·윤곽)을 일반 조언보다 우선.
     // Metric에 직접 대응하지 않는 유효한 얼굴 관찰도 후보가 될 수 있다.
-    const specificity = ["eye", "brow", "underEye", "lip", "nose", "jaw", "contour", "cheek"].includes(fix.region) ? 1.5
+    const specificity = ["eye", "brow", "underEye", "lip", "nose", "jaw", "contour", "cheek", "forehead", "upperFace", "midface", "lowerFace", "glasses"].includes(fix.region) ? 1.5
       : ["hair", "skin", "neck"].includes(fix.region) ? 1 : 0.6;
     const preference = category !== null && profile?.preferredCategories.includes(category) ? 1.3 : 1;
     const evidence = fix.observation.length >= 10 && fix.expectedVisualEffect.length >= 8 ? 1.2 : 1;
     const priority = (1 + Math.min(gap / 100, 0.3)) * preference * evidence * specificity * feasible * confidence /
-      (1 + fix.estimatedSeconds / 300);
-    if (priority > 0) ranked.push({ fix, priority });
+      (fix.estimatedSeconds === null ? 1 : 1 + fix.estimatedSeconds / 300);
+    if (priority > 0) ranked.push({ fix, priority, later: "timing" in fix && fix.timing === "later" });
   }
-  // 모델 후보만 근거인 응답은 Rule 후보만으로 성공 처리하지 않는다.
-  // 순위 밖으로 밀린 유효 후보도 근거로 인정한다.
-  if (requiredCandidates && !ranked.some(({ fix }) => requiredCandidates.includes(fix))) return [];
   const seen = new Set<string>();
-  const result: Fix[] = [];
-  for (const { fix } of ranked.sort((a, b) => b.priority - a.priority)) {
-    const key = actionSignature(fix.region, [fix.title, ...fix.steps].join(" "));
+  const result: T[] = [];
+  const deferred: T[] = [];
+  const regions = new Set<string>();
+  // 시간 미상은 소요 시간으로 환산하지 않고 같은 실행 구분에서 시간 확인 가능 항목 뒤에 둔다.
+  ranked.sort((a, b) => Number(a.later) - Number(b.later) ||
+    Number(a.fix.estimatedSeconds === null) - Number(b.fix.estimatedSeconds === null) ||
+    b.priority - a.priority);
+  // 동일 행동이면 관찰·이유까지 갖춘 모델 추천을 보존한다.
+  const modelMethods = new Set(ranked.filter(({ fix }) => "recommendationReason" in fix)
+    .map(({ fix }) => methodSignature(fix.region, fix.steps.join(" "))));
+  for (const { fix } of ranked) {
     const method = methodSignature(fix.region, fix.steps.join(" "));
-    const normalized = JSON.stringify([methodKey(fix.title), method]);
-    if (seen.has(key) || seen.has(normalized)) {
+    const key = recommendationKey(fix);
+    if (seen.has(key) || ("source" in fix && modelMethods.has(method))) {
       removed.push("duplicate_action");
       continue;
     }
-    if (result.length === 3) {
-      removed.push("below_top_three");
-      continue;
-    }
     seen.add(key);
-    seen.add(normalized);
-    result.push(sanitizeColorHex(fix));
+    if (fix.colorHex && !matchesRecommendedColor(fix)) fix.colorHex = null;
+    if (fix.region && regions.has(fix.region)) {
+      deferred.push(fix);
+    } else {
+      if (fix.region) regions.add(fix.region);
+      result.push(fix);
+    }
   }
-  return result;
+  // 실행 시점을 먼저 지키고, 같은 구분 안에서는 다양한 부위를 우선한다.
+  const selected = [...result, ...deferred]
+    .sort((a, b) => Number("timing" in a && a.timing === "later") -
+      Number("timing" in b && b.timing === "later") ||
+      Number(a.estimatedSeconds === null) - Number(b.estimatedSeconds === null)).slice(0, 5);
+  for (let i = selected.length; i < seen.size; i++) removed.push("below_limit");
+  return selected;
+}
+
+export function finalizeRecommendations(
+  analysis: z.infer<typeof unifiedAnalysis>, rules: Fix[], context: AdviceMetricContext,
+  profile: StylingProfile | null, removed: string[],
+) {
+  if (analysis.status === "unassessable") return;
+  const candidates = [...analysis.recommendations];
+  for (const fix of rules) {
+    const parsed = ruleRecommendation.safeParse({ ...fix, source: "rule", timing: "now" });
+    if (parsed.success) candidates.push(parsed.data);
+  }
+  analysis.recommendations = rankRecommendations(candidates, context, profile, removed);
+  updateStatus(analysis);
 }
 
 /* ---------- 월간 Wrapped (실기록만, 모델버전 분리) ---------- */

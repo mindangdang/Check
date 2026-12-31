@@ -5,7 +5,8 @@
   "buildCommand": "bun run build:vercel",
   "git": {
     "deploymentEnabled": {
-      "feat/w2-w5-tone": false
+      "feat/w2-w5-tone": false,
+      "feat/unified-style-insights": false
     }
   }
 }

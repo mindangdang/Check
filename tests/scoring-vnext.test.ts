@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   METRIC_REGISTRY, CATEGORY_WEIGHTS, metricById,
 } from "../server/src/shared/scoringVNext";
-import { validateContentAnalysis, CONTENT_SCHEMA_VERSION } from "../server/src/shared/viral";
+import { validateContentAnalysis, LEGACY_CONTENT_SCHEMA_VERSION } from "../server/src/shared/viral";
 
 describe("Scoring VNext registry", () => {
   test("5 categories, 15 metrics, weights sum to 1", () => {
@@ -16,7 +16,7 @@ describe("Scoring VNext registry", () => {
   });
   test("unified VLM schema accepts metricRefs, rejects unknown metric", () => {
     const base = {
-      schemaVersion: CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete", facialInsights: [],
+      schemaVersion: LEGACY_CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete", facialInsights: [],
       currentStyle: { styleIds: ["fresh"], evidence: [] }, tags: [],
       styleRecommendations: [], potentialUnlocks: [],
       cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },

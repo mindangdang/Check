@@ -1,6 +1,6 @@
 // 최종 UX 정책 회귀 테스트 (소스 수준 + 장기비교 검증 동작).
 // - Vision/VLM은 대표 점수(score/scoreKind)를 대체하지 않는다.
-//   조언(TOP 3)과 enhancedScore 별도 참고값만 반영한다.
+//   통합 조언과 enhancedScore 별도 참고값만 반영한다.
 // - 클라이언트 자동 재시도 없음, Luna는 요청당 한 번만 호출한다.
 // - 학습형 점수는 실험 라벨로만, 채점 동의 토글은 inferenceEnabled일 때만.
 // - 장기비교: 빈 배열·status·estimatedMinutes 범위, insert 전 재검증.
@@ -27,9 +27,10 @@ describe("Vision/VLM 대표 점수 비(非)대체", () => {
     expect(app).not.toContain("dispatchVision");
   });
 
-  test("Advisor는 조언 TOP 3를 유지하고 점수 대체 금지를 안내한다", () => {
-    expect(advisor).toContain("바로 바꿔볼 부분 TOP 3");
-    expect(advisor).toContain("지금 고칠 것 TOP 3");
+  test("Advisor는 통합 조언을 표시하고 점수 대체 금지를 안내한다", () => {
+    expect(advisor).toContain("recommendationsFor(aiAnalysis)");
+    expect(advisor).not.toContain("바로 바꿔볼 부분 TOP 3");
+    expect(advisor).not.toContain("지금 고칠 것 TOP 3");
     expect(advisor).not.toMatch(/scoreKind:\s*"enhanced"/);
   });
 });
@@ -38,7 +39,7 @@ describe("재시도 상한", () => {
   test("클라이언트 VLM은 AI 맞춤 토글 동의 시에만 dispatch (Owner 2026-12-27 자동 분석)", () => {
     expect(app).not.toContain("dispatchVision");
     expect(app).toContain("await api.analyzeContent({");
-    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력, TOP 3를 함께 분석해요"); // Owner 2026-12-27 토글 자동 분석
+    expect(app).toContain("켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"); // Owner 2026-12-27 토글 자동 분석
   });
 
   test("Luna는 요청당 한 번만 호출한다", () => {

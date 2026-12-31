@@ -104,12 +104,12 @@ export const CONTENT_SAFETY_PROMPT =
 // region은 관찰 부위, category는 행동 종류다. makeup 제외는 메이크업
 // 행동만 제거하고 눈·볼 등 부위 관찰과 촬영 조언은 유지한다.
 const CATEGORY_KEYWORDS: { category: ActionCategory; pattern: RegExp }[] = [
-  { category: "lip", pattern: /립\s*스틱|립\s*(?:라인|글로우|밤|색조)|립\s*오일|립\s*펜슬|립\s*틴트|립\s*메이크업|립\s*을?\s*(?:덧바|덧발|칠|얹)|립\s*글로스|립\s*라이너|립\s*컬러|립\s*색|립\s*제품|립을\s*(바르|발라)|틴트|입술(에|을)?\s*(바르|발라|색|컬러|제품|채우|물들|덧바|덧발|톤|중앙에\s*톡)|입술[^.。\n]{0,16}(?:칠하|칠해|바르|발라|덧바|덧발|얹|톡톡)/ },
-  { category: "makeup", pattern: /메이크업|화장|아이\s*브로우\s*펜슬|아이\s*섀도|눈\s*화장|속눈썹\s*\S*붙|파운데이션|쿠션|컨실러|블러셔|블러쉬|볼터치|치크|아이라인|아이라이너|마스카라|섀도|하이라이터|셰이딩|컨투어링|베이스\s*(메이크업|를\s*바르)|프라이머|파우더|색조|톤업\s*크림|비비\s*크림|BB\s*크림/i },
+  { category: "lip", pattern: /립\s*스틱|립\s*(?:라인|글로우|밤|색조)|립\s*오일|립\s*펜슬|립\s*틴트|립\s*메이크업|립\s*을?\s*(?:덧바|덧발|칠|얹)|립\s*글로스|립\s*라이너|립\s*컬러|립\s*색|립\s*제품|립을\s*(바르|발라)|틴트|입술(에|을)?\s*(바르|발라|색|컬러|제품|채우|물들|덧바|덧발|톤|중앙에\s*톡)|입술[^.。\n]{0,16}(?:칠하|칠해|바르|발라|덧바|덧발|얹|톡톡|물들|착색|컬러를|색을)/ },
+  { category: "makeup", pattern: /메이크업|화장|아이\s*브로우\s*펜슬|아이\s*섀도|눈\s*화장|속눈썹\s*\S*붙|파운데이션|쿠션|컨실러|블러셔|블러쉬|볼터치|치크|아이라인|아이라이너|마스카라|섀도|하이라이터|셰이딩|컨투어링|베이스\s*(메이크업|를\s*바르)|프라이머|파우더|색조|톤업\s*크림|비비\s*크림|BB\s*크림|화장품|색조\s*제품|피부\s*표현[^.。\n]{0,10}(?:얹|올리|바르|발라)|글로우\s*베이스/i },
   { category: "brow", pattern: /눈썹[^.。\n]{0,20}(정리|다듬|그리|채우|채워|빗|염색|펜슬|숱을\s*줄|깎|뽑|올리|올려|내리|내려)|브로우|눈썹\s*칼/ },
-  { category: "hair", pattern: /앞머리|옆머리|뒷머리|잔머리|헤어라인|사이드\s*헤어|머리카락|헤어|가르마|묶|드라이|고데기|볼륨을\s*살리|머리(를)?\s*(넘기|넘겨|걷|정리|말리|묶|빗)|머리[^.。\n]{0,14}(귀\s*뒤|넘기|넘겨|걷어|빗어|가르|핀으로|고정)|머릿결|머리핀|펌을|염색|탈색|미용실/ },
-  { category: "skin", pattern: /스킨\s*케어|보습|수분\s*크림|선크림|자외선|티슈로\s*톡|유분을\s*(닦|눌)|피부\s*결을\s*정돈|세안|로션|토너|에센스|세럼|앰플|각질\s*제거|스크럽|마스크팩/ },
-  { category: "fashion", pattern: /상의|하의|옷|착장|목걸이|귀걸이|안경|모자|넥라인|컬러의\s*옷|셔츠|니트|재킷|코트|신발/ },
+  { category: "hair", pattern: /앞머리|옆머리|뒷머리|잔머리|헤어라인|사이드\s*헤어|머리카락|헤어|가르마|묶|드라이|고데기|볼륨을\s*살리|머리(를)?\s*(넘기|넘겨|걷|정리|말리|묶|빗)|머리[^.。\n]{0,14}(귀\s*뒤|넘기|넘겨|걷어|빗어|가르|핀으로|고정)|머릿결|머리핀|펌을|염색|탈색|미용실|헤어스타일|머리\s*모양|커트|컷트|파마|머리\s*손질/ },
+  { category: "skin", pattern: /스킨\s*케어|보습|수분\s*크림|선크림|자외선|티슈로\s*톡|유분을\s*(닦|눌)|피부\s*결을\s*정돈|세안|로션|토너|에센스|세럼|앰플|각질\s*제거|스크럽|마스크팩|피부\s*관리|수분\s*공급|각질\s*정리/ },
+  { category: "fashion", pattern: /상의|하의|옷|착장|코디|목걸이|귀걸이|안경|모자|넥라인|컬러의\s*옷|셔츠|니트|재킷|코트|신발/ },
   { category: "grooming", pattern: /수염|면도|콧털|손톱|그루밍|잔털/ },
 ];
 
@@ -178,18 +178,81 @@ export function excludedAdviceText(text: string, excluded: Set<string>): boolean
   const normalized = normalizeForPolicy(text);
   return normalized.split(/[.。!?;\n]/).some((clause) => {
     const advice = OBSERVATION.reduce((text, pattern) => text.replace(pattern, " "), clause);
-    return ADVICE.test(advice) && inferActionCategories(clause).some(c => excluded.has(c));
+    return advice.split(ACTION_BOUNDARY).some(part => {
+      if (!ADVICE.test(part)) return false;
+      const targets = actionTargets(part);
+      return targets.some(c => excluded.has(c)) ||
+        (!targets.length && /(?:봐|줘|세요|하자|추천|권장|해보|어때|하셈)\s*$/.test(part));
+    });
   });
 }
 
-/** 선언과 행동은 합집합으로, 설명은 그 안에 권유가 있을 때만 검사한다. */
+// 대상이 아니라 실제 방법으로 분류한다. 예: 눈썹과 나란한 안경을 고르는
+// 행동은 fashion이고, 눈썹을 펜슬로 채우는 행동은 brow와 makeup 모두다.
+const ACTION_BOUNDARY = /[.。!?;,，/\n+&]|(?:고|며|면서|거나|해서|한 뒤|한 후|다음|그리고|또는|또|뒤|후)\s+|(?<=(?:넘겨|묶어|발라|칠해|채워|빗어|올려|내려|바꿔))\s+(?=[가-힣]+(?:에|을|를|도|은|는)\s)/;
+const HAIR_METHOD = /넘기|넘겨|묶|가르마|빗|정리|걷|고정|말리|드라이|고데기|볼륨|띄워|펴|쓸|올리|올려|내리|내려|열어|자르|잘라|다듬|염색|탈색|커트|파마|펌|가리|가려|핀|손질|눌러/;
+const BROW_COLOR = /펜슬|그리|채우|채워|색을|덧칠|물들|발라|바르/;
+
+function actionTargets(part: string): ActionCategory[] {
+  // 위치를 설명하는 기준점은 행동의 대상으로 보지 않는다.
+  const method = part.replace(/눈썹(?:과|에|보다|이)\s*(?:나란한|나란히|평행한|맞춰|가깝게)|눈썹\s*(?:위|아래|근처)(?:로|까지|에)(?=\s*(?:올려|넘겨|내려))/g, " ");
+  const targets = inferActionCategories(method);
+  // 부위 이름만으로 다른 행동을 허용하지 않는다. 예: 앞머리 아래에 색을 얹기.
+  if (!HAIR_METHOD.test(method) && targets.includes("hair")) targets.splice(targets.indexOf("hair"), 1);
+  if (/눈썹|브로우/.test(method) && BROW_COLOR.test(method)) {
+    targets.push("brow", "makeup");
+  }
+  if (/눈썹/.test(method) && /빗|정리|다듬|깎|뽑|결\s*따라|산을?\s*낮/.test(method)) targets.push("brow");
+  if (/안경|프레임|테를|테로|테도/.test(part) && /고르|골라|쓰|써|착용|바꾸|바꿔|맞추|맞춰/.test(part)) {
+    targets.push("fashion");
+  }
+  if (/물수건|기름종이/.test(part)) targets.push("skin");
+  if (/귀\s*뒤로\s*넘|정수리.*띄워/.test(part)) targets.push("hair");
+  if (/입술.*톡|립\s*컬러/.test(part)) targets.push("lip");
+  if (/볼(?:에|을| 중앙| 바깥)|광대|눈두덩|눈가|속눈썹/.test(part) &&
+      /핑크|색을|컬러|펜슬|뷰러|덧칠|그려|그리|찍어/.test(part)) targets.push("makeup");
+  if (/색이\s*튀는.*가려|붉은\s*경계.*가려/.test(part)) targets.push("makeup");
+  return [...new Set(targets)];
+}
+
+/** 분류가 불확실한 행동은 제외 설정이 있을 때만 보수적으로 보류한다.
+ * 단계별 선언은 추가 제약이며, 다른 단계의 일치로 미분류 행동을 통과시키지 않는다. */
 export function excludedAction(
   excluded: Set<string>, category: string | undefined, actions: readonly string[],
   descriptions: readonly (string | null | undefined)[],
+  options: {
+    stepCategories?: readonly (readonly ActionCategory[])[];
+    allowUnclassified?: boolean;
+  } = {},
 ): boolean {
   if (!excluded.size) return false;
-  return inferActionCategories(actions.join(" "), category).some(c => excluded.has(c)) ||
-    descriptions.some(text => !!text && excludedAdviceText(text, excluded));
+  const { stepCategories, allowUnclassified } = options;
+  const blocked = (target: string) => excluded.has(target);
+  if (category && blocked(category)) return true;
+  if (stepCategories && stepCategories.length !== actions.length - 1) return true;
+  if (descriptions.some(text => !!text && excludedAdviceText(text, excluded))) return true;
+  const supported = new Set<string>();
+  const titleTargets = new Set<ActionCategory>();
+  for (const [index, action] of actions.entries()) {
+    const declared = stepCategories?.[index - 1];
+    if (declared?.some(blocked)) return true;
+    const found = new Set<ActionCategory>();
+    // 독립적인 주의 문구는 새 행동이 아니다. 복합 문장의 일부는 면제하지 않는다.
+    if (index && !declared && /^[가-힣]+거나\s+[가-힣]+는 건 금지[.!]?$/.test(action)) continue;
+    for (const part of normalizeForPolicy(action).split(ACTION_BOUNDARY)) {
+      if (!part.trim()) continue;
+      const targets = actionTargets(part);
+      if (targets.some(blocked)) return true;
+      if (!targets.length && !allowUnclassified) return true;
+      targets.forEach(target => found.add(target));
+    }
+    if (declared && (found.size !== declared.length || declared.some(target => !found.has(target)))) return true;
+    if (index || actions.length === 1) found.forEach(target => supported.add(target));
+    else found.forEach(target => titleTargets.add(target));
+  }
+  if (allowUnclassified) return false;
+  return !supported.size || (!!category && !supported.has(category)) ||
+    [...titleTargets].some(target => !supported.has(target));
 }
 
 /** 각 필드와 원래 읽는 순서의 결합문 모두 검사한다. */

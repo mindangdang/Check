@@ -1,15 +1,29 @@
 import { describe, expect, test } from "bun:test";
 import {
-  CONTENT_SCHEMA_VERSION, PHRASE_REGISTRY, STYLE_REGISTRY, TAG_REGISTRY,
-  adviceMetricContextHash, buildContentPrompt,
+  LEGACY_CONTENT_SCHEMA_VERSION, PHRASE_REGISTRY, STYLE_REGISTRY, TAG_REGISTRY,
+  adviceContext, adviceMetricContextHash, buildContentPrompt,
   canonicalAdviceMetricContext, challengeComparable, contentCacheKeyMaterial,
   deriveTopFixesStatus, monthlyWrapped, pickPhrase, selfGap, readStoredContent,
-  validateContentAnalysis, validateContentSemantics,
-  type AdviceMetricContext,
+  validateContentAnalysis, validateContentSemantics, CONTENT_SCHEMA_VERSION, lunaContentSchema,
+  salvageLunaContent, validateContentResult, projectContent, finalizeRecommendations, recommendationsFor,
+  type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
+  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema,
 } from "../server/src/shared/viral";
 import { reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
 import { isUnsafeText } from "../server/src/shared/contentPolicy";
 import { SHARE_CARD_SPECS } from "../server/src/shared/production";
+
+function validateLegacy(...args: Parameters<typeof validateContentAnalysis>) {
+  const value = validateContentAnalysis(...args);
+  if (value && !("topFixes" in value)) throw new Error("Expected legacy analysis");
+  return value;
+}
+
+function legacySemantics(...args: Parameters<typeof validateContentSemantics>) {
+  const result = validateContentSemantics(...args);
+  if (!("topFixes" in result.analysis)) throw new Error("Expected legacy analysis");
+  return { ...result, analysis: result.analysis };
+}
 
 describe("viral registries", () => {
   test("style 14종, tag registry", () => {
@@ -36,7 +50,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     region: "hair", metricRefs: ["hair_face_harmony"], featureRefs: ["skinTexture"],
   });
   const valid = {
-    schemaVersion: CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete",
+    schemaVersion: LEGACY_CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete",
     currentStyle: { styleIds: ["fresh"], evidence: ["밝은 톤"] }, tags: ["neujoh", "cheongryang"],
     styleRecommendations: [{ styleId: "nerd", reason: "단정함", actions: ["가르마 정리"], confidence: "medium" }],
     facialInsights: [], potentialUnlocks: [{ feature: "눈매", observation: "앞머리가 가림", action: "중앙 가르마", expectedVisualEffect: "선명해짐", estimatedSeconds: 30, confidence: "high", region: "eye" }],
@@ -45,11 +59,27 @@ describe("canonical content analysis (content-1.4.0)", () => {
     limitations: [],
   };
   const clone = () => structuredClone(valid) as any;
-  const storedResult = (analysis: NonNullable<ReturnType<typeof validateContentAnalysis>>) => ({
+  const storedResult = (analysis: NonNullable<ReturnType<typeof validateLegacy>>) => ({
     analysis,
     ranking: { generated: analysis.topFixes.length, rules: 0, selected: analysis.topFixes.length, removed: [] },
     experimental: { categories: Object.fromEntries(["harmony", "skin", "styling", "vibe"]
       .map(key => [key, { level: 5, evidence: "사진에서 보이는 상태" }])) },
+  });
+
+  test("구 기록도 제외 후 같은 방법의 정상 후보를 보존한다", () => {
+    const value = clone();
+    const safe = { ...fix(1), category: "hair", title: "앞머리 넘겨봐", steps: ["앞머리를 옆으로 넘겨봐."] };
+    value.topFixes = [{ ...safe, title: "볼에 색을 얹어봐", category: "makeup" },
+      safe, { ...safe, steps: ["앞머리를 넘기고 볼에 색을 얹어봐."] }];
+    const restored = readStoredContent(storedResult(validateLegacy(value)!))!;
+    const projected = projectContent(restored, {
+      genderPreference: "unspecified", preferredVibes: [], preferredCategories: [],
+      excludedCategories: ["makeup"], makeupPreference: "unspecified",
+    }, true);
+    expect(recommendationsFor(projected.analysis).map(item => item.title)).toEqual([safe.title]);
+    expect(projected.analysis.status).toBe("partial");
+    expect(projected.analysis.styleRecommendations).toEqual([]);
+    expect(projected.analysis.cameraAnalysis.recommendations).toEqual(["빛 쪽으로"]);
   });
 
   test("OD-02 관찰에 연결된 강한 한마디와 촬영 품질·신뢰도·점수 경계", () => {
@@ -60,7 +90,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     ]) {
       const v = clone();
       v.topFixes[0] = { ...fix(1), region, observation, confidence: "high" };
-      const analysis = validateContentAnalysis(v)!;
+      const analysis = validateLegacy(v)!;
       const strong = verdictState(39, true, analysis);
       expect(strong.showLowMeme).toBe(true);
       expect(strong.summary).toBe(observation!);
@@ -83,17 +113,17 @@ describe("canonical content analysis (content-1.4.0)", () => {
     }
     const v = clone();
     v.cameraAnalysis = { ...v.cameraAnalysis, verdict: "camera_likely", observations: ["조명이 렌즈에 반사돼요"] };
-    expect(verdictState(20, true, validateContentAnalysis(v)).showLowMeme).toBe(true);
+    expect(verdictState(20, true, validateLegacy(v)).showLowMeme).toBe(true);
     expect(verdictState(20, true, null).showLowMeme).toBe(false);
     v.cameraAnalysis.verdict = "mixed_factors";
     v.topFixes[0] = { ...fix(1), observation: "안경 위로 앞머리가 겹쳐요", confidence: "high" };
-    expect(verdictState(20, true, validateContentAnalysis(v)).reaction).toBeUndefined(); // 승인 반응 없는 관찰은 만들지 않음
+    expect(verdictState(20, true, validateLegacy(v)).reaction).toBeUndefined(); // 승인 반응 없는 관찰은 만들지 않음
     for (const observation of [
       "안경", "립을 바르면 번져요", "앞머리가 가려진 듯해요", "안경에 빛이 반사되지 않아요",
       "앞머리 정리. 눈에 빛이 비쳐요", "조명이 눈을 가리지 않아요",
     ]) {
       v.topFixes[0] = { ...fix(1), observation, confidence: "high" };
-      expect(verdictState(20, true, validateContentAnalysis(v)).showLowMeme).toBe(false);
+      expect(verdictState(20, true, validateLegacy(v)).showLowMeme).toBe(false);
     }
   });
 
@@ -103,7 +133,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     for (const count of [3, 1]) {
       v.topFixes = v.topFixes.slice(0, count);
       if (count === 1) v.status = v.topFixesStatus = "partial";
-      const analysis = validateContentAnalysis(v)!;
+      const analysis = validateLegacy(v)!;
       const common = verdictState(20, true, analysis, null);
       expect(common.reaction).toContain("입술");
       expect(verdictState(20, true, analysis, "female")).toEqual(common);
@@ -120,7 +150,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     const v = clone();
     const check = (observation: string, region = "hair") => {
       v.topFixes[0] = { ...fix(1), observation, region, confidence: "high" };
-      return verdictState(20, true, validateContentAnalysis(v), "male");
+      return verdictState(20, true, validateLegacy(v), "male");
     };
     for (const text of [
       "앞머리는 단정하고 눈썹은 정리가 필요함", "앞머리는 단정하고 눈썹이 뭉쳐요",
@@ -162,7 +192,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     const v = clone();
     v.topFixes = [{ ...fix(1), observation: "앞머리가 한쪽으로 쏠려요", confidence: "high" }];
     v.status = v.topFixesStatus = "partial";
-    const partial = validateContentAnalysis(v)!;
+    const partial = validateLegacy(v)!;
     expect(reliableVerdictCapture(result, partial)).toBe(true);
     expect(verdictState(20, true, partial).showLowMeme).toBe(true);
     for (const changes of [
@@ -187,28 +217,28 @@ describe("canonical content analysis (content-1.4.0)", () => {
     for (const text of banned) {
       expect(isUnsafeText(text)).toBe(true);
       v.currentStyle.evidence = ["밝은 톤", text];
-      expect(validateContentSemantics(v).analysis.currentStyle.evidence).toEqual(["밝은 톤"]);
+      expect(legacySemantics(v).analysis.currentStyle.evidence).toEqual(["밝은 톤"]);
     }
     for (const p of PHRASE_REGISTRY) expect(isUnsafeText(p.text)).toBe(false);
   });
 
-  test("유효 응답 통과 (complete=3)", () => expect(validateContentAnalysis(valid)).not.toBeNull());
+  test("유효 응답 통과 (complete=3)", () => expect(validateLegacy(valid)).not.toBeNull());
   test("현재 버전의 topFixesStatus 누락 거부, 길이에서 파생", () => {
     const v = clone(); delete v.topFixesStatus;
-    expect(validateContentAnalysis(v)).toBeNull();
+    expect(validateLegacy(v)).toBeNull();
     expect(deriveTopFixesStatus(v.topFixes)).toBe("complete");
     expect(deriveTopFixesStatus([1])).toBe("partial");
     expect(deriveTopFixesStatus([])).toBe("unassessable");
   });
   test("partial 1~2개 허용, success+2개 거부, 상태-길이 불일치 거부", () => {
     const p = clone(); p.status = "partial"; p.topFixesStatus = "partial"; p.topFixes = p.topFixes.slice(0, 2);
-    expect(validateContentAnalysis(p)).not.toBeNull();
+    expect(validateLegacy(p)).not.toBeNull();
     const s = clone(); s.topFixes = s.topFixes.slice(0, 2); s.topFixesStatus = "partial";
-    expect(validateContentAnalysis(s)).toBeNull(); // success인데 2개
+    expect(validateLegacy(s)).toBeNull(); // success인데 2개
     const m = clone(); m.topFixesStatus = "partial";
-    expect(validateContentAnalysis(m)).toBeNull(); // complete 길이에 partial 표기
+    expect(validateLegacy(m)).toBeNull(); // complete 길이에 partial 표기
     const over = clone(); over.topFixes = [...over.topFixes, fix(4)];
-    expect(validateContentAnalysis(over)).toBeNull(); // 4개 초과
+    expect(validateLegacy(over)).toBeNull(); // 4개 초과
   });
   test("unassessable 0개 + 콘텐츠 배열 비움 강제", () => {
     const u = clone();
@@ -216,56 +246,56 @@ describe("canonical content analysis (content-1.4.0)", () => {
     u.potentialUnlocks = []; u.styleRecommendations = []; u.tags = [];
     u.currentStyle = { styleIds: [], evidence: [] };
     u.limitations = ["얼굴이 프레임 밖"];
-    expect(validateContentAnalysis(u)).not.toBeNull();
+    expect(validateLegacy(u)).not.toBeNull();
     const bad = structuredClone(u); bad.topFixes = [fix(1)]; bad.topFixesStatus = "partial";
-    expect(validateContentAnalysis(bad)).toBeNull();
+    expect(validateLegacy(bad)).toBeNull();
     const bad2 = structuredClone(u); bad2.tags = ["neujoh"];
-    expect(validateContentAnalysis(bad2)).toBeNull();
+    expect(validateLegacy(bad2)).toBeNull();
   });
   test("expectedScoreGain/totalExpectedScoreGain 필드 거부 (신규 계약)", () => {
     const a = clone(); a.topFixes[0].expectedScoreGain = { min: 1, max: 3 };
-    expect(validateContentAnalysis(a)).toBeNull();
+    expect(validateLegacy(a)).toBeNull();
     const b = clone(); b.totalExpectedScoreGain = { min: 2, max: 6 };
-    expect(validateContentAnalysis(b)).toBeNull();
+    expect(validateLegacy(b)).toBeNull();
   });
   test("허용 외 style/tag/region/metricRef/featureRef 거부", () => {
-    expect(validateContentAnalysis({ ...valid, tags: ["unknown-tag"] })).toBeNull();
-    expect(validateContentAnalysis({ ...valid, extra: 1 })).toBeNull();
+    expect(validateLegacy({ ...valid, tags: ["unknown-tag"] })).toBeNull();
+    expect(validateLegacy({ ...valid, extra: 1 })).toBeNull();
     const r = clone(); r.topFixes[0].region = "이마";
-    expect(validateContentAnalysis(r)).toBeNull();
+    expect(validateLegacy(r)).toBeNull();
     const m = clone(); m.topFixes[0].metricRefs = ["nope"];
-    expect(validateContentAnalysis(m)).toBeNull();
+    expect(validateLegacy(m)).toBeNull();
     const f = clone(); f.topFixes[0].featureRefs = ["nope"];
-    expect(validateContentAnalysis(f)).toBeNull();
+    expect(validateLegacy(f)).toBeNull();
     const dup = clone(); dup.topFixes[0].metricRefs = ["hair_face_harmony", "hair_face_harmony"];
-    expect(validateContentAnalysis(dup)).toBeNull();
+    expect(validateLegacy(dup)).toBeNull();
   });
   test("steps 1~4, estimatedSeconds 15~300, colorHex HEX, 중첩 additional 거부", () => {
     const one = clone(); one.topFixes[0].steps = ["하나만"];
-    expect(validateContentAnalysis(one)).not.toBeNull();
+    expect(validateLegacy(one)).not.toBeNull();
     const zero = clone(); zero.topFixes[0].steps = [];
-    expect(validateContentAnalysis(zero)).toBeNull();
+    expect(validateLegacy(zero)).toBeNull();
     const five = clone(); five.topFixes[0].steps = ["1", "2", "3", "4", "5"];
-    expect(validateContentAnalysis(five)).toBeNull();
+    expect(validateLegacy(five)).toBeNull();
     for (const sec of [14, 301, 60.5]) {
       const v = clone(); v.topFixes[0].estimatedSeconds = sec;
-      expect(validateContentAnalysis(v)).toBeNull();
+      expect(validateLegacy(v)).toBeNull();
     }
     // colorHex는 region 라벨만으로는 유지되지 않는다(F10): 추천 문구에
     // 대응하는 구체적 색상명이 있어야 한다 (P1 R02).
     const hex = clone(); hex.topFixes[0].region = "outfit";
     hex.topFixes[0].title = "뮤트 로즈 상의 고르기"; hex.topFixes[0].colorHex = "#B4656F";
-    expect(validateContentAnalysis(hex)?.topFixes[0]?.colorHex).toBe("#B4656F");
+    expect(validateLegacy(hex)?.topFixes[0]?.colorHex).toBe("#B4656F");
     const ungroundedHex = clone(); ungroundedHex.topFixes[0].region = "outfit";
     ungroundedHex.topFixes[0].colorHex = "#B4656F";
-    expect(validateContentSemantics(ungroundedHex).analysis.topFixes[0]?.colorHex).toBeUndefined();
-    expect(validateContentAnalysis(ungroundedHex)).toBeNull();
+    expect(legacySemantics(ungroundedHex).analysis.topFixes[0]?.colorHex).toBeUndefined();
+    expect(validateLegacy(ungroundedHex)).toBeNull();
     const badHex = clone(); badHex.topFixes[0].colorHex = "red";
-    expect(validateContentAnalysis(badHex)).toBeNull();
+    expect(validateLegacy(badHex)).toBeNull();
     const nested = clone(); nested.topFixes[0].extra = 1;
-    expect(validateContentAnalysis(nested)).toBeNull();
+    expect(validateLegacy(nested)).toBeNull();
     const blank = clone(); blank.topFixes[0].title = "   ";
-    expect(validateContentAnalysis(blank)).toBeNull();
+    expect(validateLegacy(blank)).toBeNull();
   });
   test("cache key에 추구미·metricContextHash 반영", () => {
     expect(contentCacheKeyMaterial({ photoHash: "h", modelIdentity: "m", desiredStyleId: "nerd" }))
@@ -303,7 +333,7 @@ describe("content semantic validation + trusted context", () => {
     region: "hair", metricRefs: ["hair_face_harmony"], featureRefs: ["skinTexture"],
   });
   const valid = {
-    schemaVersion: CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete",
+    schemaVersion: LEGACY_CONTENT_SCHEMA_VERSION, status: "success", topFixesStatus: "complete",
     currentStyle: { styleIds: ["fresh"], evidence: ["밝은 톤"] }, tags: ["neujoh"],
     styleRecommendations: [], facialInsights: [], potentialUnlocks: [],
     cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
@@ -311,33 +341,33 @@ describe("content semantic validation + trusted context", () => {
   };
   const clone = () => structuredClone(valid) as any;
   test("snapshot에 없는 ref는 ref만 제거", () => {
-    expect(validateContentAnalysis(valid, context)).not.toBeNull();
+    expect(validateLegacy(valid, context)).not.toBeNull();
     const badMetric = clone(); badMetric.topFixes[0].metricRefs = ["skin_finish"]; // 레지스트리엔 있으나 snapshot엔 없음
-    expect(validateContentAnalysis(badMetric, context)).toBeNull();
-    expect(validateContentSemantics(badMetric, context).analysis.topFixes[0]?.metricRefs).toBeUndefined();
-    expect(validateContentAnalysis(badMetric)).not.toBeNull(); // context 없으면 레지스트리만
+    expect(validateLegacy(badMetric, context)).toBeNull();
+    expect(legacySemantics(badMetric, context).analysis.topFixes[0]?.metricRefs).toBeUndefined();
+    expect(validateLegacy(badMetric)).not.toBeNull(); // context 없으면 레지스트리만
     const badFeature = clone(); badFeature.topFixes[0].featureRefs = ["redness"];
-    expect(validateContentAnalysis(badFeature, context)).toBeNull();
-    expect(validateContentSemantics(badFeature, context).analysis.topFixes[0]?.featureRefs).toBeUndefined();
+    expect(validateLegacy(badFeature, context)).toBeNull();
+    expect(legacySemantics(badFeature, context).analysis.topFixes[0]?.featureRefs).toBeUndefined();
   });
   test("중복 행동 제거 + 상태 강등 (warning)", () => {
     const dup = clone(); dup.topFixes[2] = { ...fix(1) };
-    const result = validateContentSemantics(dup as any, context);
+    const result = legacySemantics(dup as any, context);
     expect(result.ok).toBe(true);
     expect(result.analysis.topFixes.length).toBe(2);
     expect(result.analysis.topFixesStatus).toBe("partial");
     expect(result.analysis.status).toBe("partial");
     expect(result.issues.some((i) => i.code === "DUPLICATE_ACTION_REMOVED")).toBe(true);
-    expect(validateContentAnalysis(dup, context)).toBeNull();
+    expect(validateLegacy(dup, context)).toBeNull();
   });
   test("근거 없는 점수 상승 문구는 해당 항목만 제거", () => {
     for (const phrase of ["고치면 +3점 예상", "점수가 5점 상승해요", "2~4점 올라갑니다", "점수 상승 보장"]) {
       const v = clone(); v.topFixes[0].expectedVisualEffect = phrase;
-      expect(validateContentAnalysis(v, context)).toBeNull();
-      expect(validateContentSemantics(v, context).analysis.topFixes.length).toBe(2);
+      expect(validateLegacy(v, context)).toBeNull();
+      expect(legacySemantics(v, context).analysis.topFixes.length).toBe(2);
     }
     const ok = clone(); ok.topFixes[0].expectedVisualEffect = "윤곽이 또렷해 보이고 분위기가 정돈돼요";
-    expect(validateContentAnalysis(ok, context)).not.toBeNull();
+    expect(validateLegacy(ok, context)).not.toBeNull();
   });
   test("canonical 직렬화/해시: key 순서·반올림에 안정, 값 변경 시 해시 변경", () => {
     const reordered: AdviceMetricContext = {
@@ -361,6 +391,351 @@ describe("content semantic validation + trusted context", () => {
     const prompt = buildContentPrompt(null, context);
     expect(prompt).toContain(canonicalAdviceMetricContext(context));
     expect(prompt).toContain("서버 snapshot, 재추정 금지, 해석에만 사용");
+  });
+});
+
+describe("content-1.5.0 통합 추천", () => {
+  const hair = {
+    region: "hair", category: "hair", title: "앞머리 옆으로 넘겨봐",
+    observation: "앞머리가 눈썹을 덮고 있어.", steps: ["앞머리를 옆으로 넘겨봐."],
+    recommendationReason: "눈썹 위의 공간이 열려.", expectedVisualEffect: "눈매가 더 또렷해 보여.",
+    timing: "now", estimatedSeconds: 30, confidence: "high", limitations: null, colorHex: null,
+  };
+  const brow = {
+    ...hair, region: "brow", category: "brow", title: "눈썹 산 낮춰봐",
+    observation: "눈썹 산이 높고 꼬리가 가늘어.", steps: ["눈썹 산 아래를 펜슬로 채워."],
+    recommendationReason: "눈썹과 안경 윗선이 나란해져.", expectedVisualEffect: "차분해 보일 수 있어.",
+    timing: "later", estimatedSeconds: null,
+  };
+  const midface = {
+    ...brow, region: "midface", category: "fashion", title: "가로로 긴 테를 써봐",
+    observation: "눈 밑과 코끝 사이가 이마보다 길어 보여.", steps: ["안경 윗선이 눈썹과 나란한 테를 골라."],
+    recommendationReason: "눈 밑에 가로선이 생겨.", expectedVisualEffect: "세로로 긴 느낌이 줄어들 수 있어.",
+    confidence: "medium", limitations: "정면 사진에서 보이는 인상이야.",
+  };
+  const lip = {
+    ...hair, region: "lip", category: "lip", title: "뮤트 로즈 립 발라봐",
+    observation: "입술 색이 연하게 보여.", steps: ["뮤트 로즈를 입술 중앙에 톡톡 찍어."],
+    recommendationReason: "셔츠의 차분한 색과 잘 맞아.", expectedVisualEffect: "입술에 은은하게 색이 돌아.",
+    colorHex: "#B4656F",
+  };
+  const score = { level: 7, evidence: "눈썹과 안경 윗선이 나란해 보여." };
+  const input = {
+    analysis: {
+      schemaVersion: CONTENT_SCHEMA_VERSION, status: "assessable", recommendations: [hair, lip, brow, midface],
+      currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
+      cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
+    },
+    experimental: { categories: { harmony: { ...score, scope: "harmony", improvement: "둥근 테도 써봐." },
+      skin: { level: 9, scope: "skin", evidence: "양 볼의 피부 톤이 고르게 보여." },
+      styling: { ...score, scope: "styling" }, vibe: { ...score, scope: "mixed" } } },
+  };
+  const profile = {
+    genderPreference: "unspecified" as const, preferredVibes: [], preferredCategories: [],
+    excludedCategories: ["brow"], makeupPreference: "none" as const, availableTimeSeconds: 20,
+  };
+  test("신규 행동은 원문 전체를 검증하고 복원 시에도 현재 제외 정책을 다시 적용한다", () => {
+    const prefs = { ...profile, excludedCategories: [], availableTimeSeconds: null };
+    const context = { snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [] };
+    type ProviderCard = ReturnType<typeof lunaProviderSchema.parse>["analysis"]["recommendations"][number];
+    const card: ProviderCard = {
+      region: "hair", category: "hair", observation: hair.observation, timing: "now",
+      estimatedSeconds: 30, confidence: "high", colorHex: null, limitations: null,
+      actions: [{ type: "sweepBangs", category: "hair" }],
+    };
+    const lift: ProviderCard = { ...card, actions: [{ type: "liftBangs", category: "hair" }] };
+    const mixed = { ...card, actions: [...card.actions, { type: "fillBrow", category: "brow" }] };
+    const blocked = { ...input, analysis: { ...input.analysis, recommendations: [
+      { ...card, recommendationReason: "앞머리를 넘긴 다음 그 자리에 색을 입혀." },
+      { ...card, actions: [{ type: "roseLip", category: "hair" }] },
+      { ...card, observation: "앞머리가 눈썹을 덮고 있어. 이어 볼에 색을 입혀." },
+      { ...card, actions: [...card.actions, ...lift.actions, ...mixed.actions.slice(1)] },
+      mixed, card, lift,
+    ] } };
+    expect(lunaProviderSchema.safeParse(blocked).success).toBe(false);
+    const rescued = salvageProviderContent(blocked, prefs)!;
+    expect(rescued.analysis.recommendations).toEqual([card, lift]);
+    const raw = materializeContent(rescued);
+    const analysis = applyContentExclusions(validateContentSemantics({ ...raw.analysis, status: "partial" }).analysis, prefs);
+    if (!("recommendations" in analysis)) throw new Error("expected unified");
+    finalizeRecommendations(analysis, [], context, prefs, []);
+    const envelope = { ...raw, analysis, ranking: { generated: 2, selected: 2, rules: 0, removed: [] } };
+    const saved = validateNewContent(envelope, context, [], prefs)!;
+    expect(saved.analysis.status).toBe("partial");
+    expect(recommendationsFor(saved.analysis).map(item => item.steps)).toEqual([hair.steps, ["앞머리를 눈썹 위로 올려봐."]]);
+    for (const extra of [{ steps: ["앞머리를 넘기며 볼에 색을 입혀."] }, { actions: undefined },
+      { expectedVisualEffect: "차분해 보이도록 볼에 색을 입혀." }, { observation: "눈썹 산이 높아 보여. confidence=0.91" }]) {
+      expect(validateNewContent({ ...envelope, analysis: { ...analysis,
+        recommendations: [{ ...analysis.recommendations[0], ...extra }, analysis.recommendations[1]] } }, context, [], prefs)).toBeNull();
+    }
+    for (const guest of [false, true]) {
+      const visible = projectContent(readStoredContent(saved, context)!, { ...prefs, excludedCategories: ["hair"] }, guest);
+      expect(recommendationsFor(visible.analysis)).toHaveLength(0);
+      expect(visible.analysis.currentStyle.evidence).toContain(hair.observation);
+      expect(visible.experimental?.categories.skin.level).toBe(9);
+    }
+  });
+
+  test("원시 근거는 신규 level을 구제하지 않으며 저장된 점수와 원본은 보존한다", () => {
+    const evidence = "양 볼의 피부 톤이 고르게 보여. rednessAreaRatio=0.27";
+    const raw = { ...input, analysis: { ...input.analysis, recommendations: [] },
+      experimental: { categories: { ...input.experimental.categories, skin: { level: 9, scope: "skin", evidence } } } };
+    expect(lunaProviderSchema.safeParse(raw).success).toBe(false);
+    const rescued = salvageProviderContent(raw, null)!;
+    expect(rescued.experimental.categories.skin.level).toBeNull();
+    expect(rescued.experimental.categories.harmony.level).toBe(7);
+    const vibe = { level: 7, scope: "vibe" as const, evidence: "턱선이 또렷해 보여." };
+    const saved = readStoredContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      experimental: { categories: { ...raw.experimental.categories, vibe } },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } })!;
+    for (const guest of [false, true]) {
+      const visible = projectContent(saved, null, guest);
+      expect(contentResultSchema.safeParse(visible).success).toBe(true);
+      expect(visible.experimental?.categories.skin).toMatchObject({ level: 9, evidence: "판단 근거가 부족해요." });
+      expect(visible.experimental?.categories.harmony).toMatchObject({ ...score, scope: "harmony" });
+      expect(visible.experimental?.categories.vibe).toMatchObject({ ...vibe, scope: "mixed" });
+    }
+    expect(saved.experimental?.categories.skin.evidence).toBe(evidence);
+    expect(saved.experimental?.categories.vibe).toEqual(vibe);
+  });
+
+  test("Rule 측정 근거는 확인한 지표로 설명하고 실행 시간은 보존한다", () => {
+    const metric = { score: 60, reliability: 0.9, status: "available", visibility: "observed" };
+    const snapshot = {
+      measurementId: "snap", modelVersion: "test", engine: "basic", limitations: [],
+      adviceMetrics: [
+        { ...metric, metricId: "skin_tone_presentation", featureRefs: ["rednessAreaRatio"] },
+        { ...metric, metricId: "skin_texture_presentation", featureRefs: ["blemishAreaRatio"] },
+      ],
+      features: { rednessAreaRatio: { value: 0.13, reliability: 0.9 }, blemishAreaRatio: { value: 0.05, reliability: 0.9 } },
+    } as unknown as Parameters<typeof ruleFixes>[0];
+    const rules = ruleFixes(snapshot, { ...profile, availableTimeSeconds: null }, 0.9);
+    expect(rules[0]?.observation).toBe("사진 속 붉은 영역이 넓어.");
+    expect(rules[0]?.steps[0]).toContain("30초");
+    expect(rules[0]?.actions?.map(action => action.category)).toEqual(["skin", "skin", "skin"]);
+    const prefs = { ...profile, availableTimeSeconds: null, excludedCategories: ["skin"] };
+    expect(allowedRecommendation(rules[0]!, prefs)).toBe(false);
+    const context = adviceContext(snapshot);
+    const provider = lunaProviderSchema.parse({ ...input, analysis: { ...input.analysis, recommendations: [{
+      region: "hair", category: "hair", observation: hair.observation, timing: "now",
+      estimatedSeconds: 30, confidence: "high", colorHex: null, limitations: null,
+      actions: [{ type: "sweepBangs", category: "hair" }],
+    }] } });
+    const raw = materializeContent(provider);
+    const analysis = applyContentExclusions(validateContentSemantics({ ...raw.analysis, status: "partial" }).analysis, prefs);
+    if (!("recommendations" in analysis)) throw new Error("expected unified");
+    const removed: string[] = [];
+    finalizeRecommendations(analysis, rules, context, prefs, removed);
+    expect(analysis.recommendations.map(item => item.category)).toEqual(["hair"]);
+    const envelope = { ...raw, analysis, ranking: { generated: 1, selected: 1, rules: 1, removed } };
+    expect(validateNewContent(envelope, context, [], prefs)).not.toBeNull();
+    finalizeRecommendations(analysis, rules, context, { ...prefs, excludedCategories: [] }, []);
+    expect(analysis.recommendations.map(item => item.category).sort()).toEqual(["hair", "skin"]);
+    const combined = { ...envelope, ranking: { ...envelope.ranking, selected: 2 } };
+    expect(validateNewContent(combined, context, [], prefs)).toBeNull();
+    expect(validateNewContent(combined, context, [], { ...prefs, excludedCategories: [] })).not.toBeNull();
+  });
+
+  test("단일 provider 배열 → 우선순위 → 저장·복원 → 표시용 필터", () => {
+    const raw = lunaContentSchema.parse(input);
+    expect(lunaContentSchema.safeParse({ ...input, analysis: { ...input.analysis, topFixes: [] } }).success).toBe(false);
+    const { analysis } = validateContentSemantics({ ...raw.analysis, status: "partial" });
+    if (!("recommendations" in analysis)) throw new Error("Expected unified analysis");
+    finalizeRecommendations(analysis, [], {
+      snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [],
+    }, null, []);
+    const envelope = { analysis, experimental: raw.experimental,
+      ranking: { generated: 4, rules: 0, selected: 4, removed: [] } };
+    const saved = validateContentResult(envelope)!;
+    expect(readStoredContent(saved)).toEqual(saved);
+    expect(analysis.status).toBe("success");
+    expect(analysis.recommendations.map(r => r.timing)).toEqual(["now", "now", "later", "later"]);
+    expect(analysis.recommendations.find(r => r.region === "lip")?.colorHex).toBe("#B4656F");
+    const projected = projectContent(saved, profile);
+    expect(recommendationsFor(projected.analysis).map(r => r.region)).toEqual(["midface"]);
+    expect(projected.analysis.status).toBe("partial");
+    expect(recommendationsFor(saved.analysis)).toHaveLength(4);
+    expect(validateContentResult({ ...envelope, ranking: { ...envelope.ranking, selected: 3 } })).toBeNull();
+    expect(validateContentAnalysis({ ...analysis, facialInsights: [] })).toBeNull();
+  });
+
+  test("제외와 시간 제한을 통과한 뒤에만 중복 처리하고 서로 다른 효과는 보존", () => {
+    const short = { ...lunaContentSchema.parse(input).analysis.recommendations[0]!, estimatedSeconds: 15 };
+    const distinct = { ...short, expectedVisualEffect: "이마가 더 넓어 보여." };
+    const raw = { ...input, analysis: { ...input.analysis, recommendations: [
+      { ...short, category: "brow" }, hair, short, { ...short, estimatedSeconds: null }, distinct,
+    ] } };
+    const result = salvageLunaContent(raw)!;
+    const semantic = validateContentSemantics({ ...result.analysis, status: "partial" });
+    const filtered = applyContentExclusions(semantic.analysis, profile);
+    if (!("recommendations" in filtered)) throw new Error("expected unified");
+    const context = { snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [] };
+    finalizeRecommendations(filtered, [], context, profile, []);
+    expect(filtered.recommendations).toEqual([short, distinct]);
+    expect(validateContentAnalysis({ ...filtered, recommendations: [short, short] })).toBeNull();
+    const unknown = { ...short, estimatedSeconds: null };
+    filtered.recommendations = [unknown, short];
+    finalizeRecommendations(filtered, [], context, null, []);
+    expect(filtered.recommendations).toEqual([short]);
+  });
+
+  test("단계별 제외는 관찰 부위와 분리하고 복합·오분류·미분류 행동을 보류한다", () => {
+    const prefs = { ...profile, excludedCategories: [], availableTimeSeconds: null };
+    const check = (item: unknown) => allowedRecommendation(
+      lunaContentSchema.parse({ ...input, analysis: { ...input.analysis, recommendations: [item] } })
+        .analysis.recommendations[0]!, prefs);
+    const permitted = { ...hair, stepCategories: [["hair"]] };
+    expect(check(permitted)).toBe(true);
+    expect(check({ ...brow, steps: ["눈썹을 결 따라 빗어봐."], stepCategories: [["brow"]] })).toBe(true);
+    expect(check({ ...brow, stepCategories: [["brow", "makeup"]] })).toBe(false);
+    expect(check(brow)).toBe(false);
+    expect(check({ ...hair, steps: [hair.steps[0], "볼에 핑크를 얹어봐."] })).toBe(false);
+    expect(check({ ...hair, steps: ["앞머리를 넘기고 볼에 핑크를 얹어봐."] })).toBe(false);
+    expect(check({ ...hair, steps: ["앞머리를 넘기고 그쪽에 살짝 찍어봐."] })).toBe(false);
+    expect(check({ ...hair, steps: ["앞머리를 넘겨 볼에 핑크를 얹어봐."] })).toBe(false);
+    expect(check({ ...hair, steps: ["앞머리 아래에 살짝 얹어봐."] })).toBe(false);
+    expect(check({ ...hair, steps: ["앞머리를 눈썹 위로 올려봐."] })).toBe(true);
+    expect(check({ ...permitted, steps: ["입술에 색을 더해봐."] })).toBe(false);
+    expect(check({ ...permitted, steps: ["그쪽에 살짝 얹어봐."] })).toBe(false);
+    expect(check({ ...permitted, steps: ["앞머리를 넘겨봐.", "눈썹을 빗어봐."],
+      stepCategories: [["hair"], ["brow"]] })).toBe(true);
+    expect(check({ ...permitted, steps: ["앞머리를 넘겨봐.", "눈썹을 빗어봐."],
+      stepCategories: [["hair"], ["makeup"]] })).toBe(false);
+    expect(check({ ...permitted, recommendationReason: "볼에 핑크를 얹어봐." })).toBe(false);
+    expect(check({ ...permitted, observation: "볼에 핑크빛이 돌아." })).toBe(true);
+    for (const stepCategories of [[], [["hair", "hair"]], [["unknown"]], [["brow"]], [["hair"], ["lip"]]]) {
+      const malformed = { ...input, analysis: { ...input.analysis, recommendations: [{ ...hair, stepCategories }] } };
+      expect(lunaContentSchema.safeParse(malformed).success).toBe(false);
+      expect(salvageLunaContent(malformed, prefs)?.analysis.recommendations).toEqual([]);
+    }
+  });
+
+  test("제외 전 원문 검증·Rule 통합·최종 저장·기록/게스트 투영에 같은 정책 적용", () => {
+    const prefs = { ...profile, availableTimeSeconds: null };
+    const raw = lunaContentSchema.parse(input);
+    const blocked = { ...hair, steps: [hair.steps[0], "옆머리를 귀 뒤로 넘겨봐.", "볼에 핑크를 얹어봐."] };
+    const salvaged = salvageLunaContent({ ...input, analysis: { ...input.analysis,
+      recommendations: [blocked, midface] } }, prefs)!;
+    expect(salvaged.analysis.recommendations).toEqual([raw.analysis.recommendations[3]!]);
+    expect(salvaged.analysis.currentStyle.evidence).toContain(hair.observation);
+    const structured = { ...blocked, stepCategories: [["hair"], ["hair"], ["makeup"]] };
+    const withGroups = salvageLunaContent({ ...input, analysis: { ...input.analysis,
+      recommendations: [structured, { ...structured, steps: [...blocked.steps.slice(0, 2), "잔머리를 정리해봐."],
+        stepCategories: [["hair"], ["hair"], ["hair"]] }] } }, prefs)!;
+    expect(withGroups.analysis.recommendations).toHaveLength(1);
+    expect(withGroups.analysis.recommendations[0]!.stepCategories).toEqual([["hair"], ["hair"]]);
+    const context: AdviceMetricContext = {
+      snapshotId: "snap", modelVersion: "test", metrics: {
+        skin_tone_presentation: { score: 60, reliability: 0.8, status: "available", featureRefs: ["rednessAreaRatio"] },
+      }, features: { rednessAreaRatio: { value: 0.1, reliability: 0.8 } }, limitations: [],
+    };
+    const safeRule: Parameters<typeof finalizeRecommendations>[1][number] = {
+      title: "붉은 부분에만 시원한 물수건", observation: "사진 속 붉은 영역이 넓어.",
+      steps: ["붉은 부분에 시원한 물수건을 30초만 대봐.", "건조한 곳엔 보습제를 얇게 발라줘.", "문지르거나 짜는 건 금지!"],
+      expectedVisualEffect: "볼 톤이 한결 고르게 보일 듯.", estimatedSeconds: 45,
+      confidence: "medium", region: "skin", category: "skin", type: "styling",
+      metricRefs: ["skin_tone_presentation"], featureRefs: ["rednessAreaRatio"],
+    };
+    const analysis = applyContentExclusions(validateContentSemantics({ ...raw.analysis, status: "success" }).analysis, prefs);
+    if (!("recommendations" in analysis)) throw new Error("expected unified");
+    const removed: string[] = [];
+    finalizeRecommendations(analysis, [{ ...safeRule, steps: [...safeRule.steps, "볼에 핑크를 얹어봐."] }, safeRule],
+      context, prefs, removed);
+    expect(removed).toContain("excluded_or_time_limit");
+    expect(analysis.recommendations.map(r => r.region).sort()).toEqual(["hair", "midface", "skin"]);
+    const envelope = { analysis, experimental: raw.experimental,
+      ranking: { generated: 4, rules: 2, removed, selected: 3 } };
+    const saved = validateContentResult(envelope, context, [], prefs)!;
+    expect(saved).not.toBeNull();
+    const bypass = { ...envelope, analysis: { ...analysis,
+      recommendations: analysis.recommendations.map(r => r.region === "hair" ?
+        { ...r, steps: [...r.steps, "그쪽에 살짝 얹어봐."] } : r) } };
+    expect(validateContentResult(bypass, context)).not.toBeNull();
+    expect(validateContentResult(bypass, context, [], prefs)).toBeNull();
+    const restored = readStoredContent(saved, context)!;
+    const all = { ...prefs, excludedCategories: ["skin", "hair", "fashion", "brow"] };
+    for (const guest of [false, true]) {
+      const projected = projectContent(restored, all, guest);
+      expect(recommendationsFor(projected.analysis)).toHaveLength(0);
+      expect(projected.analysis.status).toBe("partial");
+      expect(projected.analysis.currentStyle.evidence).toContain(hair.observation);
+      expect(projected.experimental?.categories.harmony.improvement).toBeNull();
+    }
+    expect(recommendationsFor(restored.analysis)).toHaveLength(3);
+    const withCamera = { ...restored, analysis: { ...restored.analysis,
+      cameraAnalysis: { ...restored.analysis.cameraAnalysis, recommendations: ["자연광에서 찍어봐."] } } };
+    expect(projectContent(withCamera, prefs, true).analysis.cameraAnalysis.recommendations)
+      .toEqual(["자연광에서 찍어봐."]);
+  });
+
+  test("추천 0개도 채점·관찰을 독립 보존하고 빈 응답은 거부", () => {
+    const raw = lunaContentSchema.parse(input);
+    const analysis = { ...raw.analysis, recommendations: [], status: "partial" as const };
+    const ranking = { generated: 0, rules: 0, selected: 0, removed: [] };
+    const result = validateContentResult({ ...raw, ranking, analysis })!;
+    expect(readStoredContent(result)).toEqual(result);
+    expect(scoreContent({ score: 65 } as Parameters<typeof scoreContent>[0], result, "test", "test").scoring.scoringMode).toBe("hybrid");
+    expect(validateContentResult({ ...result, analysis: { ...analysis, status: "success" } })).toBeNull();
+    const empty = { categories: Object.fromEntries(Object.keys(raw.experimental.categories)
+      .map(key => [key, { level: null, evidence: "판단 근거가 부족해요.", scope: "mixed" }])) };
+    expect(validateContentResult({ analysis, ranking, experimental: empty })).toBeNull();
+    const observation = { ...empty, categories: { ...empty.categories,
+      skin: { level: null, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" } } };
+    // 관찰만 있고 유효 추천·채점 level이 없으면 성공 저장하지 않는다 (게스트 실행권 보호).
+    expect(validateContentResult({ analysis, ranking, experimental: observation })).toBeNull();
+    expect(hasContent(analysis, result.experimental)).toBe(true);
+  });
+
+  test("관찰·방법·시간·안전 위반은 항목 단위로 구제하고 확정본에서 거부", () => {
+    const bad = [
+      { ...midface, observation: "중안부가 길어 보여." },
+      { ...brow, observation: "눈썹이 매력적이야." },
+      { ...hair, steps: ["안경을 바꿔 보세요."] },
+      { ...hair, recommendationReason: "점수 상승 보장" },
+      { ...brow, estimatedSeconds: 30 },
+      { ...midface, observation: "눈 밑과 코끝 사이가 이마보다 2배 길어 보여." },
+      { ...hair, steps: ["앞머리 옆으로 넘기기"] },
+    ];
+    const raw = { ...input, analysis: { ...input.analysis, recommendations: [hair, ...bad, brow] } };
+    const salvaged = salvageLunaContent(raw)!;
+    const valid = lunaContentSchema.parse(input).analysis.recommendations;
+    expect(salvaged.analysis.recommendations).toEqual([valid[0]!, { ...valid[0]!, steps: ["앞머리 옆으로 넘기기"] }, valid[2]!]);
+    for (const invalid of bad) {
+      expect(validateContentAnalysis({ ...raw.analysis, status: "partial", recommendations: [hair, invalid] })).toBeNull();
+    }
+    expect(salvageLunaContent({ ...raw, analysis: { ...raw.analysis, schemaVersion: "unknown" } })).toBeNull();
+    const categories = { ...input.experimental.categories, harmony: { ...score, evidence: "근거 없음", improvement: "둥근 테도 써봐." } };
+    expect(salvageLunaContent({ ...raw, experimental: { categories } })?.experimental.categories.harmony.level).toBeNull();
+  });
+
+  test("감사 잔여 결함: scope 대조·improvement 관련성·salvage 절단·제외 관찰 보존·어휘", () => {
+    // scope 자기신고가 근거 주제와 다르면 mixed로 강등, 무관 improvement 제거
+    const mismatched = { ...input, experimental: { categories: {
+      ...input.experimental.categories,
+      skin: { level: 6, scope: "skin", evidence: "앞머리가 눈썹을 덮고 있어.", improvement: "앞머리를 옆으로 넘겨봐." },
+      harmony: { level: 6, scope: "harmony", evidence: "양 볼의 피부 톤이 고르게 보여.", improvement: "앞머리를 옆으로 넘겨봐." },
+    } } };
+    const salvaged = salvageLunaContent(mismatched)!;
+    expect(salvaged.experimental.categories.skin.scope).toBe("mixed");
+    expect(salvaged.experimental.categories.harmony.scope).toBe("mixed");
+    expect(salvaged.experimental.categories.harmony.improvement).toBeNull();
+    // 제목 61자·steps 3개는 항목 전체를 버리지 않고 절단 구제
+    const long = { ...hair, title: "앞".repeat(61), steps: ["앞머리를 옆으로 넘겨봐.", "옆머리를 귀 뒤로 넘겨봐.", "잔머리를 정리해봐."] };
+    const rescued = salvageLunaContent({ ...input, analysis: { ...input.analysis, recommendations: [long] } })!;
+    expect(rescued.analysis.recommendations).toHaveLength(1);
+    expect(rescued.analysis.recommendations[0]!.title).toHaveLength(60);
+    expect(rescued.analysis.recommendations[0]!.steps).toHaveLength(2);
+    // 제외된 행동의 관찰은 근거 목록에 보존
+    const raw = lunaContentSchema.parse(input);
+    const semantic = validateContentSemantics({ ...raw.analysis, status: "partial" });
+    const filtered = applyContentExclusions(semantic.analysis, profile);
+    expect(filtered.currentStyle.evidence).toContain("눈썹 산이 높고 꼬리가 가늘어.");
+    // 정상 인과 어휘(푸석) 통과
+    const skin = { ...hair, region: "skin", category: "skin", title: "볼에 보습 얹어봐",
+      observation: "피부가 푸석해 보여.", steps: ["볼에 수분 크림을 얹어봐."],
+      recommendationReason: "푸석한 볼에 윤기가 돌아.", expectedVisualEffect: "피부가 매끈해 보여." };
+    const skinResult = salvageLunaContent({ ...input, analysis: { ...input.analysis, recommendations: [skin] } })!;
+    expect(skinResult.analysis.recommendations).toHaveLength(1);
   });
 });
 

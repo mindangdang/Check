@@ -93,7 +93,7 @@ export const guestActions = {
     },
   }),
   guestAnalyze: defineAction({
-    description: "무료 AI 평가 한 번으로 점수, TOP 3, 숨은 느좋력 분석",
+    description: "무료 AI 평가 한 번으로 점수와 숨은 느좋력 분석",
     request: guestInput,
     response: analysis,
     async handler(ctx, args) {
