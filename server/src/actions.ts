@@ -3798,7 +3798,7 @@ export const Actions = {
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
           raw = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaContentSchema, salvage: salvageLunaContent,
+            ...options, schema: lunaContentSchema, salvage: raw => salvageLunaContent(raw, profile),
           });
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
@@ -3834,7 +3834,7 @@ export const Actions = {
         const result = validateContentResult({
           experimental, analysis, usage,
           ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.recommendations.length },
-        }, trusted, issues);
+        }, trusted, issues, profile);
         if (!result) return { result: null, cached: false, usage, failure: {
           stage: "final_validation", code: "VISION_INVALID_OUTPUT",
           providerStatus: usage?.providerStatus ?? null, issues,

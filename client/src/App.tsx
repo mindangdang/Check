@@ -72,7 +72,7 @@ import {
   type AppearanceAdvice,
 } from "../../server/src/shared/advisor";
 import { applyContentExclusions, projectContent, recommendationsFor, isValidScoringEvidence } from "../../server/src/shared/viral";
-import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
+import { excludedAction, excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
 import {
   reliableVerdictCapture,
   verdictTextFor,
@@ -2201,12 +2201,15 @@ export function App() {
         imgUrl: session.imgUrl,
         score: session.result.score,
         featureValues: session.featureValues,
-        adviceSummary: (content?.analysis && recommendationsFor(content.analysis)[0]?.title) ?? session.advice?.summary ?? null,
+        adviceSummary: (content?.analysis &&
+          recommendationsFor(applyContentExclusions(content.analysis, profile))[0]?.title) ??
+          (session.advice?.summary && !excludedAdviceText(session.advice.summary, excludedActionCategories(profile))
+            ? session.advice.summary : null),
       });
     }
     pendingStylingRef.current = true;
     void openCamera();
-  }, [session, content, openCamera]);
+  }, [session, content, openCamera, profile]);
 
   const exportingRef = useRef(false);
   const exportRecords = async (format: "json" | "csv") => {
@@ -3131,7 +3134,7 @@ export function App() {
                     ? item.evidence : undefined}>
                   {item.level != null && isValidScoringEvidence(item.evidence) && item.improvement &&
                     hasCategoryEvidence(key, item) &&
-                    !excludedAdviceText(item.evidence, excluded) && !excludedAdviceText(item.improvement, excluded) &&
+                    !excludedAdviceText(item.evidence, excluded) && !excludedAction(excluded, undefined, [item.improvement], []) &&
                     <p className="evidence"><b className="hr-point" data-point="개선 여지">개선 여지</b>{item.improvement}</p>}
                 </CauseBar>;
               })}

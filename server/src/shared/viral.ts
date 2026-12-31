@@ -15,7 +15,7 @@ import {
 
 export const LEGACY_CONTENT_SCHEMA_VERSION = "content-1.4.0";
 export const CONTENT_SCHEMA_VERSION = "content-1.5.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-2.1.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-2.2.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -217,15 +217,22 @@ export const INSIGHT_REGIONS = [
 export type InsightRegion = typeof INSIGHT_REGIONS[number];
 
 // timing과 시간은 별도 정보다. 즉시 행동도 시간을 추정할 근거가 없으면 null이다.
+const stepCategoriesSchema = z.array(z.array(actionCategorySchema).min(1).max(ACTION_CATEGORIES.length)
+  .refine(group => new Set(group).size === group.length));
 const recommendation = z.object({
   region: z.enum(INSIGHT_REGIONS),
   category: actionCategorySchema,
   title: text(60), observation: text(100),
   steps: z.array(text(100)).min(1).max(2),
+  // 기존 저장본은 단계 분류가 없어 행동별 텍스트 검증으로 복원한다.
+  stepCategories: stepCategoriesSchema.optional(),
   recommendationReason: text(100), expectedVisualEffect: text(80),
   timing: z.enum(["now", "later"]), estimatedSeconds: estimatedSecondsSchema.nullable(),
   confidence: conf, limitations: text(80).nullable(), colorHex: colorHexSchema.nullable(),
-}).strict().refine(item => item.timing === "now" || item.estimatedSeconds === null,
+}).strict().refine(({ category, steps, stepCategories }) => !stepCategories || (
+  steps.length === stepCategories.length && stepCategories.some(group => group.includes(category))
+), { path: ["stepCategories"], message: "categories must cover each step and the primary action" })
+  .refine(item => item.timing === "now" || item.estimatedSeconds === null,
   { path: ["estimatedSeconds"], message: "later cannot have a duration" });
 
 // Rule 근거는 원래의 측정 참조와 실행 단계를 보존한다.
@@ -628,8 +635,12 @@ function checkSemantics(
         warn("FIELD_SALVAGED", path, "missing or inconsistent evidence");
         return [];
       }
-      item.steps = item.steps.filter((step, index, steps) =>
-        steps.findIndex(other => methodKey(other) === methodKey(step)) === index);
+      const groups = "stepCategories" in item ? item.stepCategories : undefined;
+      const keys = item.steps.map((step, i) =>
+        JSON.stringify([methodKey(step), groups?.[i]?.slice().sort()]));
+      const keep = keys.map((key, index) => keys.indexOf(key) === index);
+      item.steps = item.steps.filter((_, index) => keep[index]);
+      if (groups && "stepCategories" in item) item.stepCategories = groups.filter((_, index) => keep[index]);
       if (item.colorHex && (!matchesRecommendedColor(item) ||
           !["lip", "makeup", "fashion"].includes(item.category ?? ""))) item.colorHex = null;
       return [item];
@@ -708,7 +719,8 @@ const salvageEnumArray = <T extends string>(v: unknown, ids: readonly T[], count
     ? [...new Set(v.map((item) => salvageEnum(item, ids)).filter((item): item is T => item !== null))].slice(0, count)
     : [];
 /** 파싱된 Luna 분석에서만 단위별로 구조를 복구한다. */
-function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean) {
+function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean, profile: StylingProfile | null) {
+  const excluded = excludedActionCategories(profile);
   const currentStyle = isRecord(raw.currentStyle) ? raw.currentStyle : {};
   const camera = isRecord(raw.cameraAnalysis) ? raw.cameraAnalysis : {};
   // 캡은 의미검증(안전·중복 제거) 뒤에 적용한다. 먼저 자르면 앞쪽
@@ -730,8 +742,13 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
       if (!isRecord(item)) return [];
       const clip = (v: unknown, max: number) =>
         typeof v === "string" ? v.trim().slice(0, max) : v;
+      const steps = Array.isArray(item.steps) ? item.steps : [];
+      const groups = item.stepCategories === undefined ? undefined : stepCategoriesSchema.safeParse(item.stepCategories);
+      if (groups && (!groups.success || groups.data.length !== steps.length ||
+          steps.some(step => typeof step !== "string" || !step.trim()))) return [];
       const parsed = recommendation.safeParse({
         ...item,
+        stepCategories: groups?.data.slice(0, 2),
         title: clip(item.title, 60), observation: clip(item.observation, 100),
         steps: Array.isArray(item.steps)
           ? item.steps.filter((x): x is string => typeof x === "string" && /\S/.test(x))
@@ -748,7 +765,21 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
           : null,
         colorHex: colorHexSchema.safeParse(item.colorHex).success ? item.colorHex : null,
       });
-      return parsed.success ? [parsed.data] : [];
+      if (!parsed.success) return [];
+      // 원문에 있던 세 번째 단계나 잘린 문장 끝의 행동도 먼저 판정한다.
+      const original = [item.title, ...steps]
+        .filter((text): text is string => typeof text === "string" && !!text.trim());
+      const descriptions = [item.observation, item.recommendationReason, item.expectedVisualEffect, item.limitations]
+        .filter((text): text is string => typeof text === "string");
+      if (excludedAction(excluded, parsed.data.category, original, descriptions, {
+        stepCategories: groups?.data,
+      })) {
+        const observation = parsed.data.observation;
+        if (hasEvidenceText(observation) && !excludedAdviceText(observation, excluded) &&
+            !evidenceFull.includes(observation)) evidenceFull.push(observation);
+        return [];
+      }
+      return [parsed.data];
     });
   const cameraFull = {
     observations: salvageTextArray(camera.observations, 200, 12),
@@ -894,7 +925,7 @@ function scopeConsistent(key: string, evidence: string): boolean {
 function validImprovement(value: unknown, evidence: string, excluded: Set<string>, key?: string): value is string {
   if (!(typeof value === "string" && value.length <= 80 && isValidScoringEvidence(value) &&
     normalizeActionText(evidence) !== normalizeActionText(value) && !GENERIC_ACTION.test(methodKey(value)) &&
-    !unsafeUnit([evidence, value]) && !excludedAdviceText(value, excluded))) return false;
+    !unsafeUnit([evidence, value]) && !excludedAction(excluded, undefined, [value], []))) return false;
   if (!key) return true;
   const topics = topicsOf(value);
   if (!topics.length || topics.includes(key)) return true;
@@ -942,7 +973,7 @@ export function sanitizeExperimentalEvidence<T extends {
  * 두어 기존 규칙 점수 fallback을 유지하고, 분석 콘텐츠가 깨지면 그
  * 단위만 버린다. 둘 다 객체가 아니면 null(기존 실패 경로).
  */
-export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSchema> | null {
+export function salvageLunaContent(raw: unknown, profile: StylingProfile | null = null): z.infer<typeof lunaContentSchema> | null {
   if (!isRecord(raw)) return null;
   const rawAnalysis = isRecord(raw.analysis) ? raw.analysis : null;
   const rawExperimental = isRecord(raw.experimental) ? raw.experimental : null;
@@ -955,7 +986,7 @@ export function salvageLunaContent(raw: unknown): z.infer<typeof lunaContentSche
     return null;
   }
   const unassessable = statusRaw === "unassessable";
-  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable);
+  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable, profile);
   const rawCategories = isRecord(rawExperimental?.categories) ? rawExperimental.categories : {};
   const category = (key: string) => {
     const value = isRecord(rawCategories[key]) ? rawCategories[key] : {};
@@ -1017,7 +1048,7 @@ export function allowedRecommendation(item: StyleRecommendation | Fix, profile: 
   return !excludedAction(excludedActionCategories(profile), item.category, [item.title, ...item.steps], [
     item.observation, "recommendationReason" in item ? item.recommendationReason : undefined,
     item.expectedVisualEffect, "limitations" in item ? item.limitations : undefined,
-  ]);
+  ], { stepCategories: "stepCategories" in item ? item.stepCategories : undefined });
 }
 
 export function applyContentExclusions(
@@ -1064,7 +1095,9 @@ export function applyContentExclusions(
     const camera = analysis.cameraAnalysis;
     camera.observations = camera.observations.filter(keepObservation);
     camera.limitations = camera.limitations.filter(keepObservation);
-    camera.recommendations = camera.recommendations.filter((rec) => !isExcludedAction(rec));
+    // 촬영 조언은 스타일링 분류 밖이다. 명시된 제외 행동만 제거한다.
+    camera.recommendations = camera.recommendations.filter(rec =>
+      !excludedAction(excluded, undefined, [rec], [], { allowUnclassified: true }));
     if ("facialInsights" in analysis) analysis.facialInsights = analysis.facialInsights.flatMap((insight) => {
       if (!keepObservation(insight.observation)) return [];
       const { category, recommendedStyle, stylingMethod, recommendationReason, expectedVisualEffect } = insight;
@@ -1125,11 +1158,23 @@ function validEnvelope(result: ContentResult, previous: boolean): boolean {
 /** 저장·캐시 경계에서는 현재 버전의 완전한 봉투만 허용한다. */
 export function validateContentResult(
   raw: unknown, context?: AdviceMetricContext | null, issues?: { code: string; path: string }[],
+  profile?: StylingProfile | null,
 ): ContentResult | null {
   const parsed = contentResultSchema.safeParse(raw);
   if (!parsed.success || !validEnvelope(parsed.data, false)) return null;
   const { analysis, experimental } = parsed.data;
-  return validateContentAnalysis(analysis, context, issues, experimental) ? parsed.data : null;
+  if (!validateContentAnalysis(analysis, context, issues, experimental)) return null;
+  // 새 결과는 저장 직전에도 제외 적용이 아무것도 바꾸지 않아야 한다.
+  // 과거 기록은 원본을 검증한 뒤 현재 프로필로 별도 투영한다.
+  if (profile && excludedActionCategories(profile).size) {
+    const projected = projectContent(parsed.data, profile);
+    if (JSON.stringify(projected.analysis) !== JSON.stringify(analysis) ||
+        JSON.stringify(projected.experimental) !== JSON.stringify(experimental)) {
+      issues?.push({ code: "excluded_action", path: "analysis" });
+      return null;
+    }
+  }
+  return parsed.data;
 }
 
 // 1.3 저장본은 두 필드가 선택적이었다. 버전과 전체 구조를 먼저 검사한 뒤
@@ -1235,7 +1280,7 @@ export function buildContentPrompt(
     "눈썹의 일자·아치, 산 위치·굵기·길이, 눈매 방향과 눈썹 사이 거리, 이마 노출과 앞머리, 코 주변의 빛, 광대·턱선과 옆머리, 입술 형태·색·건조해 보이는 부분을 살펴.",
     "피부 톤 균일도·붉은기·표현, 헤어 길이·가르마·볼륨 위치와 얼굴형, 안경 프레임 형태·크기·착용 위치, 의상·메이크업 조합도 봐. 잘 보이고 바꿔볼 만한 부위만 골라.",
     "recommendations 한 배열에 지금 할 손질과 평소 스타일링을 함께 담아. 가능하면 즉시 행동부터, 서로 다른 부위와 방법으로 3~5개. 근거가 적으면 실제 개수만. 같은 행동, 상식, 칭찬만 반복하지 마.",
-    "region은 관찰 부위, category는 실제 행동. observation에 보이는 디테일과 주변 관계, title에 바꿀 위치와 방향을 짧은 반말 명령형으로 콕 짚어. 존댓말·추임새·과장 없이 친구한테 말하듯 써.",
+    "region은 관찰 부위, category는 주 행동. stepCategories는 steps 순서대로 각 단계의 모든 행동 분류를 배열로 써. 예: [[hair],[brow,makeup]]. 한 단계에 행동 하나만 쓰고 관찰 부위는 분류에 넣지 마. observation에 보이는 디테일과 주변 관계, title에 바꿀 위치와 방향을 짧은 반말 명령형으로 콕 짚어. 존댓말·추임새·과장 없이 친구한테 말하듯 써.",
     "recommendationReason에는 지금 특징에 왜 그 변화가 어울릴지, steps에는 위치·방향·도구를 넣어 실제 방법 1~2개, expectedVisualEffect에는 달라질 인상을 가능성으로 써. 같은 문장 반복 금지. 추구미는 관련 있을 때만 연결해.",
     "timing은 손이나 흔한 도구로 바로 가능한 now 또는 평소 스타일링 later. estimatedSeconds는 now에서 근거가 있을 때만 15~300 정수, 나머지는 null. 제품은 있을 때만 조건부로 제안해. 촬영·장기 관리·구조 변경은 제외해.",
     "confidence는 low·medium·high. 각도·빛·가림에 민감하면 confidence를 낮추고 limitations에 이유를 써. 한계가 없으면 null. 관찰할 수 없으면 제안을 빼.",

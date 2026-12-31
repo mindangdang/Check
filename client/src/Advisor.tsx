@@ -231,7 +231,8 @@ export function StyleAdvice({
   const legacy = aiAnalysis && "facialInsights" in aiAnalysis ? aiAnalysis : null;
   const excluded = excludedActionCategories(profile);
   const allowed = (actions: string[], descriptions: string[], category?: string) =>
-    !excludedAction(excluded, category, actions, descriptions);
+    // 로컬 고정 문구는 한 행동의 후속 안내에 대상을 반복하지 않는다.
+    !excludedAction(excluded, category, actions, descriptions, { allowUnclassified: true });
   const seenFix = new Set<string>();
   const fixes = (aiAnalysis ? recommendationsFor(aiAnalysis) : rules ?? []).flatMap(f => {
     const steps = [...new Set(f.steps.map(step => step.trim()).filter(Boolean))];
