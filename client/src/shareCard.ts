@@ -1,3 +1,4 @@
+import { peerLabel } from "../../server/src/shared/peer";
 // 공유 카드 생성 (canvas) + Web Share fallback.
 //
 // 규격은 server/src/shared/production.ts의 SHARE_CARD_SPECS가 정본이다:
@@ -173,7 +174,9 @@ export async function createShareCardBlob(
 
   ctx.fillStyle = theme.sub;
   ctx.font = "600 36px sans-serif";
-  ctx.fillText("오늘 느좋력", W / 2, y);
+  const heading = normalized.peerHistory ? "기록 느좋력 · 현재 분포 기준" : "오늘 느좋력";
+  const title = normalized.peerPercent == null ? heading : `${heading} · ${peerLabel(normalized.peerPercent)}`;
+  ctx.fillText(title, W / 2, y, maxTextWidth);
   y += 190;
 
   ctx.fillStyle = theme.ink;

@@ -2841,6 +2841,12 @@ body{
 .hr-hero-label{margin:0;font-size:13px;font-weight:600;color:var(--hr-ink-2);letter-spacing:.02em}
 .hr-hero-num{margin:0;font-size:76px;font-weight:800;line-height:1.04;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .hr-hero-num small{font-size:26px;font-weight:700;color:var(--hr-ink-2);margin-left:2px;letter-spacing:-.02em}
+.hr-peer{margin:8px auto 0;max-width:420px;font-size:14px;line-height:1.5}
+.hr-peer summary{cursor:pointer;font-weight:700}
+.hr-peer small{display:block;color:var(--hr-ink-2);font-size:13px;font-weight:500}
+.hr-peer p{margin:10px 0;color:var(--hr-ink-2);text-align:left}
+.hr-peer select{font:inherit;color:inherit;background:transparent;border:1px solid currentColor;border-radius:8px;padding:8px}
+.hr-peer .eval-consent{text-align:left;margin:12px 0}
 .hr-hero-verdict{margin:10px 0 2px;font-size:22px;font-weight:800;line-height:1.4;letter-spacing:-.025em;text-wrap:balance}
 .hr-verdict-photo{margin:0;width:100%;aspect-ratio:4/3;border-radius:26px;overflow:hidden;position:relative;background:var(--hr-gray)}
 .hr-verdict-photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}

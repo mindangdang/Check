@@ -21,6 +21,7 @@
 // getPreferenceModel)는 데이터 없이 forbidden 상태만 반환한다. 플랫폼
 // DB 격리의 실측 검증 전까지 공개 배포는 BLOCKED다.
 
+import { peerBand, peerChoice, peerComparison, peerResult, peerTarget } from "./shared/peer";
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { and, asc, desc, eq, gte, lt, lte, or, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
@@ -2038,6 +2039,30 @@ const evaluateCheck = defineAction({
   });
 
 export const Actions = {
+  getPeerComparison: defineAction({
+    description: "본인 기록의 또래 사진 점수 분포를 조회한다.",
+    request: z.object({ target: peerTarget.nullable() }).strict(),
+    response: peerResult.nullable(),
+    handler: async (ctx, { target }) => {
+      requireOwner(ctx);
+      if (!ctx.postgres || ctx.postgres.guest) return null;
+      const result = z.object({ band: peerBand.nullable(), aggregate: z.unknown() }).strict()
+        .safeParse(await ctx.postgres.peer("get", target ?? {}).catch(() => null));
+      if (!result.success) return null;
+      const { band, aggregate } = result.data;
+      return { band, comparison: band && aggregate != null ? peerComparison(aggregate) : null };
+    },
+  }),
+  setPeerPreference: defineAction({
+    description: "성인 연령대 선택 및 또래 통계 참여 동의 또는 철회.",
+    request: peerChoice,
+    response: z.object({ band: peerBand.nullable() }).strict(),
+    handler: async (ctx, choice) => {
+      requireOwner(ctx);
+      if (!ctx.postgres || ctx.postgres.guest) throw new Error("FORBIDDEN");
+      return z.object({ band: peerBand.nullable() }).strict().parse(await ctx.postgres.peer("set", choice));
+    },
+  }),
   listChecks: defineAction({
     description:
       "저장된 일별 얼굴 체크 기록을 dateKey 커서 페이지네이션으로 조회하고, 알림 설정과 anchor 기준선 정보를 함께 반환한다.",

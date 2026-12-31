@@ -29,10 +29,11 @@ const errors: Record<string, string> = {
   EXPIRED: "SNAPSHOT_EXPIRED: 평가 확인 시간이 지났어요. 다시 평가해주세요.",
 };
 
-async function transition<T>(env: Env, principal: string, op: string, payload: object): Promise<T> {
+async function transition<T>(env: Env, principal: string, op: string, payload: object,
+  endpoint: "check_transition" | "check_peer" = "check_transition"): Promise<T> {
   const unavailable = "STORAGE_UNAVAILABLE: 기록 저장소를 확인해주세요.";
   if (!validPostgresConfig(env) || (!principal && op !== "ready")) throw new Error(unavailable);
-  const response = await fetch(env.SUPABASE_URL + "/rest/v1/rpc/check_transition", {
+  const response = await fetch(env.SUPABASE_URL + "/rest/v1/rpc/" + endpoint, {
     method: "POST",
     redirect: "error",
     headers: { apikey: env.SUPABASE_SECRET_KEY!, "Content-Type": "application/json" },
@@ -69,6 +70,8 @@ export function evaluationStore(viewer: { museId: string }, env: Env, vision: Vi
     guest,
     setGuestDisplay(value: object) { display = value; },
     async open() { state = await rpc<State>(guest ? "guest_context" : "context", {}); },
+    peer: (op: "get" | "set", payload: object) =>
+      transition<unknown>(env, viewer.museId, op, { ...payload, epoch: state.epoch }, "check_peer"),
     guestStatus: () => rpc<{
       state: Status | "available"; epoch: number; measurementId?: string;
       expiresAt?: number; settled?: unknown;

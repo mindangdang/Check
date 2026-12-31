@@ -4,6 +4,8 @@ import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src
 import { memeMirrorUrl } from "./assets/memes";
 import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import { canvasToJpegBase64 } from "./image";
+import { PeerComparison, PeerSettings, usePeerComparison } from "./PeerComparison";
+import { peerLabel } from "../../server/src/shared/peer";
 import { LongTermSection } from "./LongTerm";
 import { ChallengeCard, ViralPanel, WrappedCard, type SharedAdvice } from "./Viral";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -950,6 +952,7 @@ export function App() {
     mutationFn: () => api.resetChecks({}),
     onSuccess: () => {
       void invalidate();
+      void queryClient.resetQueries({ queryKey: ["peer"] });
       captureSeqRef.current++;
       cancelAdvice();
       setVlmFailure(null);
@@ -2022,6 +2025,17 @@ export function App() {
   const display: DisplayResult | null = viewingId != null
     ? viewingRecord && fromRecord(viewingRecord)
     : (session?.result ?? null);
+  const peerTarget = !guestSession && !withdrawing && (viewingRecord || session?.saved) &&
+    display?.measurementId && display.revision && display.qualityOk &&
+    display.evaluation?.scoring?.scoringMode === "hybrid" && display.evaluation.scoring.vlmStatus === "complete"
+    ? { measurementId: display.measurementId, revision: display.revision } : null;
+  const peer = usePeerComparison(peerTarget, !!peerTarget);
+  const comparison = peer?.comparison?.score === display?.score ? peer?.comparison : null;
+  const [sharedPeer, setSharedPeer] = useState<typeof comparison>(null);
+  const includePeer = !!comparison && sharedPeer === comparison;
+  useEffect(() => {
+    setSharedPeer(null);
+  }, [shareOpen, display?.measurementId, display?.revision, comparison]);
   const displayImg = viewingId != null ? null : (session?.imgUrl || null);
 
   const todayDisplay: DisplayResult | null =
@@ -2081,6 +2095,8 @@ export function App() {
           verdict: verdictOf(display),
           summary: summaryLine(display),
           forecastHeadline: forecastFor(display)?.headline ?? null,
+          peerPercent: shareOpen && includePeer ? comparison.topPercent : null,
+          peerHistory: !!viewingRecord,
           includePhoto: shareIncludePhoto && Boolean(displayImg),
         }
       : null;
@@ -2322,6 +2338,7 @@ export function App() {
     setShareOpen(false);
     void queryClient.cancelQueries({ queryKey: ["checks"] });
     queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
+    queryClient.removeQueries({ queryKey: ["peer"] });
     setExtraChecks([]);
     setSession(prev => prev && ({
       ...prev, result: withoutAi(prev.result), snapshotProfile: undefined,
@@ -2926,7 +2943,7 @@ export function App() {
             <div className="share-sheet hr-share-sheet" role="dialog" aria-label="공유 미리보기">
               <b>이렇게 공유돼요</b>
               <p className="evidence">
-                오늘 느좋력 {display.score}점{verdictOf(display) ? ` · ${verdictOf(display)}` : ""}
+                {viewingRecord && includePeer ? "기록 느좋력 · 현재 분포 기준" : "오늘 느좋력"} {display.score}점{verdictOf(display) ? ` · ${verdictOf(display)}` : ""}
                 {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
                 {shareIncludePhoto && displayImg
                   ? " · 얼굴 사진 포함"
@@ -2950,6 +2967,13 @@ export function App() {
                   1:1 피드
                 </button>
               </div>
+              {comparison && (
+                <label className="eval-consent">
+                  <input type="checkbox" checked={includePeer}
+                    onChange={e => setSharedPeer(e.target.checked ? comparison : null)} />
+                  {peerLabel(comparison.topPercent)} 포함하기
+                </label>
+              )}
               {displayImg && (
                 <label className="eval-consent">
                   <input
@@ -3024,6 +3048,9 @@ export function App() {
               <p className="hr-hero-num">
                 <CountUp target={display.score ?? 0} /><small>점</small>
               </p>
+              {peer && (!peer.comparison || comparison) &&
+                <PeerComparison key={`peer-${display.measurementId}-${display.revision}-${peer.band}`}
+                  result={peer} history={!!viewingRecord} />}
               {verdictOf(display) && <p className="hr-hero-verdict">{verdictOf(display)}</p>}
             </div>
             {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
@@ -4546,6 +4573,7 @@ export function App() {
         <h2 id="dataTitle" className="mock-sec-title">
           내 데이터
         </h2>
+        {!guestSession && !withdrawing && <PeerSettings />}
         {!guestSession && recovered && <button type="button" className="mock-set-row mock-link-row"
           disabled={withdrawing} onClick={() => void withdrawAiConsent(true)}>
           무료 체험 동의 철회 및 임시 결과 삭제
