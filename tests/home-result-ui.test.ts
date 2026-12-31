@@ -13,8 +13,8 @@ describe("홈 목업 구조", () => {
     const home = app.slice(app.indexOf("const homeSection"));
     const order = [
       "hr-meme",
-      "외모정병러를 위한",
-      "외출전, 셀카전 언제든.",
+      "오늘 나 이대로 나가도 됨?",
+      "외모정병러를 위한 데일리 외모체크 앱.",
       "hr-recent",
       "hr-check-row",
       "외모 체크하기",

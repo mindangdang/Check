@@ -66,7 +66,7 @@ export function selfieForecast(
   if (s >= 93) grade = "profile";
   else if (s >= 85) grade = "good";
   else if (s >= 75) grade = "decent";
-  else if (s >= 65) grade = "touchup";
+  else if (s >= 50) grade = "touchup";
   else grade = "reset";
 
   // 점수는 괜찮은데 조명이 발목이면 "조명 바꾸면 더 나음"으로 분리.
@@ -80,8 +80,8 @@ export function selfieForecast(
     good: "지금 찍으면 셀카 건지기 좋을 예상",
     decent: "지금 찍으면 무난하게 나올 예상",
     lighting: "조명만 바꾸면 더 잘 나올 예상",
-    touchup: "한 끗 손보고 찍으면 좋을 예상",
-    reset: "오늘은 재정비하고 찍는 게 나을 예상",
+    touchup: "한 끗만 더 챙기면 좋을 예상",
+    reset: "한 번 더 확인하고 찍는 게 나을 예상",
   };
 
   // 근거: 실제 있는 측정값만 한 줄로.
@@ -119,7 +119,7 @@ export function selfieForecast(
   } else if (conf != null && conf < 0.55) {
     tip = "얼굴이 화면에 또렷하게 들어오게 조금 가까이서 찍어보세요.";
   } else if (grade === "reset" || grade === "touchup") {
-    tip = "아래 스타일링 TOP 3 중 하나만 먼저 적용하고 찍어보세요.";
+    tip = "스타일링 TOP 3이 보이면 하나만 골라서 찍어보세요.";
   } else {
     tip = "지금 조명과 각도 그대로, 연속으로 몇 장 찍어 골라보세요.";
   }

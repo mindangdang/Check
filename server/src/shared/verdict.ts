@@ -1,19 +1,9 @@
-/* ================================================================
- * 점수별 한 문장 평가 (verdict-1.0.0)
- *
- * - 구간: 97-100 / 93-96 / 85-92 / 75-84 / 65-74 / 50-64 / 0-49
- * - 구간마다 공통 9 + 남성 6 + 여성 6 = 성별별 15개 이상 풀.
- *   친구 말투로 킹받게, 그러나 모욕·비하·외모 자체를 깎는 표현은
- *   쓰지 않는다. 낮은 구간은 조명·각도·스타일링 같은 "오늘 조건"을
- *   놀리는 방향으로만 쓴다.
- * - 선택은 로컬 결정론 해시(measurementId + 구간 + 성별)라서
- *   re-render·재조회해도 같은 문구가 유지되고, Vision으로 구간이
- *   바뀔 때만 새 문구가 뽑힌다. LLM을 쓰지 않는다.
- * - 직전 측정 문구와 같으면 다음 후보로 밀어 반복을 피한다.
- *   (직전 문구는 호출자가 넘긴다 — 기록 목록에서 바로 앞 기록 등)
- * - 성별은 문구 풀 선택에만 쓰고 점수 가감점에 쓰지 않는다.
- * ================================================================ */
+import { hasEvidenceText, type ContentAnalysis, type ContentRegion } from "./viral";
+import { isUnsafeText, normalizeActionText } from "./contentPolicy";
+import { STYLE_REACTIONS } from "./tone";
+import { CONFIG } from "./scoring";
 
+// 표현 구간만 바꾼다. 점수와 채점 근거는 호출자가 그대로 유지한다.
 export type VerdictGender = "male" | "female";
 
 export interface VerdictBand {
@@ -23,13 +13,11 @@ export interface VerdictBand {
 }
 
 export const VERDICT_BANDS: VerdictBand[] = [
-  { key: "97-100", min: 97, max: 100 },
-  { key: "93-96", min: 93, max: 96 },
-  { key: "85-92", min: 85, max: 92 },
-  { key: "75-84", min: 75, max: 84 },
-  { key: "65-74", min: 65, max: 74 },
-  { key: "50-64", min: 50, max: 64 },
-  { key: "0-49", min: 0, max: 49 },
+  { key: "85-100", min: 85, max: 100 },
+  { key: "70-84", min: 70, max: 84 },
+  { key: "55-69", min: 55, max: 69 },
+  { key: "40-54", min: 40, max: 54 },
+  { key: "0-39", min: 0, max: 39 },
 ];
 
 export function verdictBandFor(score: number): VerdictBand {
@@ -43,380 +31,73 @@ export function verdictBandFor(score: number): VerdictBand {
 interface VerdictPool {
   common: string[];
   male: string[];
+  // PENDING_OWNER. 승인된 문구가 생길 때까지 공통 풀만 사용한다.
   female: string[];
 }
 
+// Owner 직접 예시 21개만 사용한다 (톤 가이드 교정 3회차, 2026-12-30).
+// AI 생성 문구는 풀에 넣지 않는다. 여성 전용은 PENDING_OWNER라 비어 있고,
+// 남성 지칭(헴·형·여사친·여친·존잘러·여자들)이 있는 문구는 남성 풀에만 둔다.
+// 지칭이 없는 Owner 문구가 공통 fallback이다. 85-100 공통은 승인 문구가
+// 없어 비어 있으며, 그 경우 문구를 만들지 않고 빈 문자열을 반환한다.
 export const VERDICT_POOLS: Record<string, VerdictPool> = {
-  "97-100": {
-    common: [
-      "공주~ 뭐야~ 막이래~ 오늘 프사 각 미쳤음",
-      "야르~ 오늘 얼굴 폼 난리자베스임",
-      "거제 야호! 오늘 느좋력 터졌는데요?",
-      "요이~헴 오늘 인사 되는데? 아니 인사가 먼저 와야 됨",
-      "오늘 프사 안 바꾸면 직무유기임 진짜로",
-      "영크크 그 자체임 오늘 분위기",
-      "오늘 분위기 미쳤다. 인스타 피드에 바로 올려도 됨",
-      "이건 그냥 오늘 주인공 확정임",
-      "셀카 안 남기면 오늘 손해임",
-      "조명이 너한테 맞춰진 날임",
-      "오늘은 어딜 가도 시선 한 번씩 받음",
-      "느좋력이 천장을 뚫어버림",
-      "오늘 사진은 프사 각 제대로 나옴",
-      "이 정도면 거울이 먼저 놀람",
-      "오늘은 그냥 다 되는 날임",
-    ],
+  "85-100": {
+    common: [],
     male: [
-      "오늘 좀 잘생겼는데? 인정할게",
-      "형 오늘 왜 이렇게 멀쩡해",
-      "오늘은 남친짤 각 제대로 나옴",
-      "이 얼굴로 집에만 있으면 낭비임",
-      "오늘 머리부터 분위기까지 다 맞음",
-      "솔직히 오늘은 좀 킹받게 잘생김",
+      "헴 오늘 머리 잘됐노",
+      "어 여사친 바로꼬셔~ ㄹㅈㄷ꾸안꾸",
+      "요이~ 친구 오늘 와꾸 개씹상타치",
+      "시술 함? 존잘러 뭔데;;",
+      "넌 운동하지마라.. 오늘 여친 생기겠노",
     ],
-    female: [
-      "오늘 쥰내 예쁨~",
-      "언니 오늘 왜 이렇게 예뻐요",
-      "오늘은 여신 모드 켜진 날임",
-      "이 얼굴로 집에만 있으면 낭비임",
-      "오늘 메이크업이랑 분위기 다 맞음",
-      "솔직히 오늘은 좀 킹받게 예쁨",
-    ],
+    female: [],
   },
-  "93-96": {
+  "70-84": {
     common: [
-      "공주~ 오늘 좀 하는데? 막이래~",
-      "야르! 오늘 헤어팀 일 잘했네",
-      "오늘 느좋력 딸깍하고 올라간 느낌",
-      "요이~헴 오늘 인사 되는데?",
-      "거울이 오늘 협조를 잘하네?",
-      "오늘 분위기 영크크 쪽으로 기울었음",
-      "오늘 진짜 느낌 있다",
-      "느좋력 거의 만렙 찍는 중",
-      "오늘 셀카는 무조건 남겨야 함",
-      "분위기가 알아서 다 해주는 날",
-      "오늘은 거울 볼 맛 나는 날임",
-      "이 정도면 약속 잡아야 하는 날",
-      "오늘 인상, 호감도 풀충전임",
-      "사진 찍으면 잘 나올 각임",
-      "오늘은 그냥 느좋 그 자체임",
+      "앞머리 뭔데ㅋㅋㅋ 뭐 소가 핥음?",
+      "안경 빼. 빼라고. 아니야. 빼.",
+      "너 그 안경 진짜 좋아한다",
     ],
-    male: [
-      "오늘 좀 훈훈한데?",
-      "머리 스타일 오늘 제대로 먹힘",
-      "오늘은 깔끔함이 무기임",
-      "이 정도면 소개팅 나가도 됨",
-      "오늘 턱선이랑 분위기 다 살아있음",
-      "형 오늘 왜 이렇게 괜찮아",
-    ],
-    female: [
-      "오늘 좀 예쁜데?",
-      "메이크업 오늘 제대로 먹힘",
-      "오늘은 화사함이 무기임",
-      "이 정도면 소개팅 나가도 됨",
-      "오늘 헤어랑 분위기 다 살아있음",
-      "언니 오늘 왜 이렇게 괜찮아요",
-    ],
+    male: [],
+    female: [],
   },
-  "85-92": {
+  "55-69": {
     common: [
-      "오늘 좀 느좋인데? 인정?",
-      "헤어 폼 오늘 괜찮은데 왜 겸손함",
-      "오늘 셀카 각도 찾았네 찾았어",
-      "난리자베스까진 아니고 은근히 폼 좋음",
-      "오늘 조명이랑 사이좋네?",
-      "프사 후보에 올려도 되겠는데요",
-      "오늘 좀 느좋인데?",
-      "확실히 느낌 있는 날임",
-      "오늘 인상 꽤 호감임",
-      "셀카 한 장은 건질 수 있는 날",
-      "분위기 점수, 오늘은 합격임",
-      "오늘은 나가면 기분 좋아질 각",
-      "느좋력이 슬슬 올라오는 중",
-      "오늘 사진, 기대해도 됨",
-      "이 정도면 자신감 가져도 됨",
+      "앞머리 개씹에바쌉구림",
+      "물 좀 마셔;; 피부 개레전드 노안",
+      "일본찐따 사각안경-이 부분 진짜 감동..",
     ],
     male: [
-      "오늘 좀 깔끔한데?",
-      "머리만 만지면 바로 느좋 각",
-      "오늘은 단정함이 점수 다 함",
-      "형 오늘 컨디션 좋아 보이네",
-      "이 정도면 사진 잘 나옴",
-      "오늘 분위기, 나쁘지 않은데?",
+      "조명 세팅만 좀 해봐 하.. 형은 한끗이 없다니까?",
+      "눈썹 정리 안 했노ㅋㅋㅋ 여자들 이런 거 바로 본다",
     ],
-    female: [
-      "오늘 좀 화사한데?",
-      "립만 바르면 바로 느좋 각",
-      "오늘은 생기가 점수 다 함",
-      "언니 오늘 컨디션 좋아 보이네요",
-      "이 정도면 사진 잘 나옴",
-      "오늘 분위기, 나쁘지 않은데요?",
-    ],
+    female: [],
   },
-  "75-84": {
+  "40-54": {
     common: [
-      "와 오늘 폼 미쳤는데? 일반인인 척 그만하세요",
-      "오늘 무난하게 느좋함, 인정?",
-      "헤어만 살짝 만지면 바로 위 구간임",
-      "오늘 분위기 괜찮음, 카메라가 조금 아쉬울 뿐",
-      "평소보다 폼 올라왔는데요?",
-      "셀카 한 장 더 찍으면 더 나올 각",
-      "괜찮은 인상임. 한 끗만 더",
-      "오늘은 무난하게 느좋인 날",
-      "조금만 손보면 확 살아남",
-      "인상은 좋은데 마무리가 아쉬움",
-      "오늘 느좋력, 평균 이상은 함",
-      "사진 각도만 잘 잡으면 됨",
-      "분위기는 있는데 포인트가 필요함",
-      "오늘은 디테일 싸움임",
-      "이 정도면 나가도 손색없음",
+      "오늘 피부 에반데;; 꼭 나가야됨?",
+      "개똥손이네 머리 연습 좀 해 좀 제발",
+      "피부 뒤집어졌노;; 뭘 한거야 도대체 수습ㄱㄱ",
+      "입술 각질 뭐노 립밤 바르셈 젭알",
     ],
-    male: [
-      "머리만 정리하면 바로 올라감",
-      "오늘은 깔끔한데 임팩트가 아쉬움",
-      "형, 눈썹만 정리하면 달라짐",
-      "옷 핏만 맞추면 느좋 각임",
-      "오늘 인상은 좋은데 피곤해 보임",
-      "조금만 신경 쓰면 훈훈해짐",
-    ],
-    female: [
-      "립 컬러만 바꾸면 바로 올라감",
-      "오늘은 화사한데 포인트가 아쉬움",
-      "언니, 헤어만 정리하면 달라져요",
-      "메이크업 한 끗만 더하면 느좋 각",
-      "오늘 인상은 좋은데 피곤해 보여요",
-      "조금만 신경 쓰면 확 예뻐짐",
-    ],
+    male: [],
+    female: [],
   },
-  "65-74": {
+  "0-39": {
     common: [
-      "엄;; 오늘은 헤어가 주인공이네",
-      "조명이랑 아직 화해 안 했음",
-      "오늘 각도랑 협상 중임, 조금만 위로",
-      "앞머리가 오늘 회의 안건임",
-      "카메라 억까 의심됨, 증거 수집 중",
-      "수정하고 다시 분석하면 바로 달라질 각",
-      "조금만 손보면 확 살아날 인상임",
-      "오늘은 스타일링이 일을 해야 함",
-      "느좋력, 아직 워밍업 중임",
-      "인상은 있는데 오늘 조건이 아쉬움",
-      "머리랑 조명만 바꿔도 달라짐",
-      "오늘은 디테일이 점수를 좌우함",
-      "사진보다 실물이 나을 각임",
-      "조금만 꾸미면 바로 올라감",
-      "오늘 컨디션이 점수에 묻어남",
+      "ㅋㅋ오늘 걍 집에 있으셈 어딜 나가 감히",
+      "카메라 억까 같은데 그래도 개쳐웃기노ㅋㅋㅋ다시 찍어 젭알",
+      "조명 눈뽕 뭐노 얼굴이 안 보이잖아~!!!",
     ],
-    male: [
-      "형, 머리부터 다시 잡자",
-      "오늘은 그루밍이 좀 필요함",
-      "눈썹이랑 피부만 정리해도 달라짐",
-      "옷이랑 헤어가 따로 노는 중",
-      "오늘은 피곤함이 얼굴에 써있음",
-      "조금만 관리하면 훈훈해질 각",
-    ],
-    female: [
-      "언니, 헤어부터 다시 잡아요",
-      "오늘은 메이크업이 좀 필요함",
-      "립이랑 피부 표현만 정리해도 달라짐",
-      "헤어랑 메이크업이 따로 노는 중",
-      "오늘은 피곤함이 얼굴에 써있어요",
-      "조금만 꾸미면 확 예뻐질 각",
-    ],
-  },
-  "50-64": {
-    common: [
-      "오늘 에바임;; 일단 조명부터 바꿔보자",
-      "엄;; 줴줴이야… 아니 아직 안 끝났음, 헤어부터",
-      "오늘 카메랑 사이 안 좋네 진짜",
-      "L을 가져가…는 아니고 각도를 가져가자",
-      "오늘은 셀카보다 거울이 친절할 듯",
-      "앞머리 긴급회의 소집합니다",
-      "오늘 느좋력 업데이트 필요함",
-      "스타일링 수정 여지가 큰 날임",
-      "오늘은 조명 탓을 좀 해도 됨",
-      "느좋력이 잠깐 쉬는 중임",
-      "사진 각도부터 다시 잡아보자",
-      "오늘 조건이 점수를 눌러버림",
-      "머리·조명·각도, 셋 다 점검 필요",
-      "오늘은 꾸미는 맛이 있는 날임",
-      "이 사진 하나로 판단하면 안 됨",
-    ],
-    male: [
-      "형, 오늘은 머리부터 살리자",
-      "그루밍 업데이트가 시급함",
-      "오늘은 피곤함이 먼저 보임",
-      "옷이랑 헤어 방향을 하나로 맞추자",
-      "피부 표현만 정리해도 점수 오름",
-      "오늘은 각도가 형을 배신함",
-    ],
-    female: [
-      "언니, 오늘은 헤어부터 살려요",
-      "메이크업 업데이트가 시급함",
-      "오늘은 피곤함이 먼저 보여요",
-      "헤어랑 립 방향을 하나로 맞춰요",
-      "피부 표현만 정리해도 점수 오름",
-      "오늘은 각도가 언니를 배신함",
-    ],
-  },
-  "0-49": {
-    common: [
-      "오늘 조명부터 다시 협상하자, 얼굴 탓 아님",
-      "카메라 유죄 판결, 항소하려면 다시 찍기",
-      "엄;; 줴줴이야, 오늘 촬영 조건이 에바임",
-      "오늘은 렌즈 닦고 다시 오자",
-      "배경이랑 조명이 공동 피고인임",
-      "이건 사진이 억까한 거임, 재촬영 각",
-      "오늘 조명부터 다시 협상하자",
-      "이 사진은 조건이 다 잘못됨",
-      "느좋력이 오늘 휴가 갔음",
-      "각도랑 조명이 합동으로 배신함",
-      "오늘은 다시 찍으면 달라질 각",
-      "사진이 너를 제대로 못 담음",
-      "오늘 조건, 총체적 점검 필요",
-      "이건 실력 문제가 아니라 환경 문제임",
-      "다시 찍으면 점수 확 오를 거임",
-    ],
-    male: [
-      "형, 일단 머리부터 다시 하자",
-      "오늘은 그루밍이 휴가 갔음",
-      "조명이 형한테 너무 가혹함",
-      "피곤함이 얼굴을 지배 중임",
-      "각도만 바꿔도 훨씬 나아짐",
-      "오늘은 꾸미고 다시 찍자",
-    ],
-    female: [
-      "언니, 일단 헤어부터 다시 해요",
-      "오늘은 메이크업이 휴가 갔음",
-      "조명이 언니한테 너무 가혹함",
-      "피곤함이 얼굴을 지배 중이에요",
-      "각도만 바꿔도 훨씬 나아져요",
-      "오늘은 꾸미고 다시 찍어요",
-    ],
+    male: ["머리 다시 해 아니 형 뭐하는데 진심;;"],
+    female: [],
   },
 };
 
-
-/** 밈성 팩폭 중심문장 — 점수 옆 대표 문구는 이 풀에서만 뽑는다. */
-export const MEME_VERDICTS: Record<string, string[]> = {
-  "97-100": [
-    "공주~ 뭐야~ 막이래~ 오늘 프사 각 미쳤음",
-    "야르~ 오늘 얼굴 폼 난리자베스임",
-    "거제 야호! 오늘 느좋력 터졌는데요?",
-    "요이~헴 오늘 인사 되는데? 아니 인사가 먼저 와야 됨",
-    "오늘 프사 안 바꾸면 직무유기임 진짜로",
-    "영크크 그 자체임 오늘 분위기",
-    "오늘 얼굴이 먼저 인사함;;",
-    "이건 느좋이 아니라 사건임",
-    "프사 바꾸고 스토리까지 올려야 됨",
-    "오늘 거울이 박수침",
-    "야르 야르 오늘 폼 실화냐",
-    "공주 오늘 일정 취소하고 셀카 찍어",
-    "오늘은 카메라가 따라다녀야 됨",
-    "느좋력 만렙 찍고 로그아웃 각",
-    "오늘 얼굴 복지 수준임",
-  ],
-  "93-96": [
-    "공주~ 오늘 좀 하는데? 막이래~",
-    "야르! 오늘 헤어팀 일 잘했네",
-    "오늘 느좋력 딸깍하고 올라간 느낌",
-    "요이~헴 오늘 인사 되는데?",
-    "거울이 오늘 협조를 잘하네?",
-    "오늘 분위기 영크크 쪽으로 기울었음",
-    "오늘 폼 딸깍 아님 진짜임",
-    "공주 오늘 헤어팀 보너스 줘야 됨",
-    "야르~ 거울이 오늘 편들어줌",
-    "오늘 셀카 각도 폼 미쳤음",
-    "요이~헴 오늘 분위기 인사각",
-    "오늘은 프사 후보가 줄 섰음",
-    "느좋력 거의 천장 찍는 중",
-    "오늘 조명이랑 베프 먹음",
-    "이 정도면 약속 잡아야 됨 진짜",
-  ],
-  "85-92": [
-    "오늘 좀 느좋인데? 인정?",
-    "헤어 폼 오늘 괜찮은데 왜 겸손함",
-    "오늘 셀카 각도 찾았네 찾았어",
-    "난리자베스까진 아니고 은근히 폼 좋음",
-    "오늘 조명이랑 사이좋네?",
-    "프사 후보에 올려도 되겠는데요",
-    "오늘 좀 하는데? 막이래~",
-    "헤어팀 오늘 출근 제대로 함",
-    "오늘 각도 찾은 거 인정해야 됨",
-    "야르까지는 아니고 은근 폼 좋음",
-    "오늘 조명이 편들어주는 날임",
-    "프사 후보 등록 완료임",
-    "오늘 분위기 영크크 쪽임",
-    "셀카 한 장 건지는 날임 진짜",
-    "오늘 폼 겸손할 필요 없음",
-  ],
-  "75-84": [
-    "와 오늘 폼 미쳤는데? 일반인인 척 그만하세요",
-    "오늘 무난하게 느좋함, 인정?",
-    "헤어만 살짝 만지면 바로 위 구간임",
-    "오늘 분위기 괜찮음, 카메라가 조금 아쉬울 뿐",
-    "평소보다 폼 올라왔는데요?",
-    "셀카 한 장 더 찍으면 더 나올 각",
-    "오늘 폼 괜찮은데 왜 겸손함;;",
-    "헤어만 딸깍하면 위 구간임",
-    "오늘 카메라가 살짝 억까함",
-    "분위기는 있는데 마무리가 회의 중",
-    "셀카 한 장 더 찍으면 터질 각",
-    "오늘 느좋력 워밍업 완료임",
-    "조명만 바꾸면 바로 올라감",
-    "오늘 각도랑 협상 거의 끝남",
-    "이 정도면 나가도 손색없음 진짜",
-  ],
-  "65-74": [
-    "엄;; 오늘은 헤어가 주인공이네",
-    "조명이랑 아직 화해 안 했음",
-    "오늘 각도랑 협상 중임, 조금만 위로",
-    "앞머리가 오늘 회의 안건임",
-    "카메라 억까 의심됨, 증거 수집 중",
-    "수정하고 다시 분석하면 바로 달라질 각",
-    "엄;; 조명이랑 아직 냉전 중임",
-    "오늘 앞머리 긴급회의 안건임",
-    "카메라 억까 증거 수집 중임",
-    "헤어팀 오늘 지각한 듯;;",
-    "오늘 각도가 살짝 배신함",
-    "수정하면 바로 달라질 각임 진짜",
-    "조명부터 화해 신청하자",
-    "오늘 폼 워밍업이 길어짐",
-    "거울이랑 사이 회복 필요함",
-  ],
-  "50-64": [
-    "오늘 에바임;; 일단 조명부터 바꿔보자",
-    "엄;; 줴줴이야… 아니 아직 안 끝났음, 헤어부터",
-    "오늘 카메랑 사이 안 좋네 진짜",
-    "L을 가져가…는 아니고 각도를 가져가자",
-    "오늘은 셀카보다 거울이 친절할 듯",
-    "앞머리 긴급회의 소집합니다",
-    "오늘 에바임;; 헤어부터 살리자",
-    "엄;; 줴줴이야 각도부터 다시",
-    "조명이 오늘 파업 선언함",
-    "앞머리 회의 소집 완료임",
-    "카메라랑 냉전 중임 진짜",
-    "오늘 셀카 각도 총체적 점검",
-    "L 말고 조명을 가져가자",
-    "오늘은 거울이 더 친절함",
-    "느좋력 업데이트 패치 필요함",
-  ],
-  "0-49": [
-    "오늘 조명부터 다시 협상하자, 얼굴 탓 아님",
-    "카메라 유죄 판결, 항소하려면 다시 찍기",
-    "엄;; 줴줴이야, 오늘 촬영 조건이 에바임",
-    "오늘은 렌즈 닦고 다시 오자",
-    "배경이랑 조명이 공동 피고인임",
-    "이건 사진이 억까한 거임, 재촬영 각",
-    "카메라 유죄, 항소 각임 진짜",
-    "엄;; 촬영 조건이 에바임;;",
-    "조명이 공동 피고인 확정임",
-    "오늘 렌즈부터 닦고 오자",
-    "이건 사진이 억까한 거임",
-    "배경이랑 조명 합동 배신임",
-    "재촬영하면 바로 달라질 각",
-    "오늘 조건 총체적 점검 필요",
-    "얼굴 탓 아님 환경 탓임 진짜",
-  ],
-};
+// 기존 공개 레지스트리도 같은 중립 문구를 참조한다.
+export const MEME_VERDICTS: Record<string, string[]> = Object.fromEntries(
+  Object.entries(VERDICT_POOLS).map(([key, pool]) => [key, pool.common]),
+);
 
 /** 구간·성별 풀 (공통 + 성별 전용). 성별 미확정이면 공통만. */
 export function verdictPoolFor(
@@ -424,7 +105,7 @@ export function verdictPoolFor(
   gender: VerdictGender | null | undefined,
 ): string[] {
   const pool = VERDICT_POOLS[verdictBandFor(score).key] as VerdictPool;
-  return gender ? [...pool.common, ...pool[gender]] : [...pool.common];
+  return gender === "male" || gender === "female" ? [...pool.common, ...pool[gender]] : [...pool.common];
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */
@@ -437,9 +118,32 @@ function hashIndex(seed: string, modulo: number): number {
   return (h >>> 0) % modulo;
 }
 
+// Rule-only의 provisional은 유효한 측정일 수 있다. 판독 불가와 촬영 품질은 별도로 확인한다.
+export function reliableVerdictCapture(
+  result: {
+    score: number | null;
+    status: "valid" | "provisional" | "retake";
+    confidence: number;
+    lightingQuality: number | null;
+    poseQuality: number | null;
+    evaluation: { scoring?: { vlmStatus: string } | null } | null;
+  },
+  analysis?: ContentAnalysis | null,
+): boolean {
+  if (result.score == null || result.status === "retake" ||
+      result.evaluation?.scoring?.vlmStatus === "unassessable" || analysis?.status === "unassessable") return false;
+  if (analysis?.cameraAnalysis.verdict === "insufficient_evidence" &&
+      !analysis.topFixes.some(f => f.confidence === "high" && hasEvidenceText(f.observation) &&
+        !isUnsafeText(f.observation))) return false;
+  return result.confidence >= CONFIG.confidence.normalMin &&
+    (result.lightingQuality ?? 0) >= 0.45 && (result.poseQuality ?? 0) >= 0.5;
+}
+
 export interface VerdictInput {
   score: number;
   gender: VerdictGender | null | undefined;
+  /** 저장·복원 모두에 있는 촬영 신뢰도. 부족하면 주접도 낮춘다. */
+  reliableCapture?: boolean;
   /** 측정 식별자. 없으면 점수·구간만으로 고정한다 (구 기록). */
   measurementId?: string | null;
   /** 직전 측정의 문구. 같으면 다음 후보로 밀어 반복을 피한다. */
@@ -449,15 +153,78 @@ export interface VerdictInput {
 /**
  * 한 문장 평가 선택. measurementId+구간+성별 해시로 고정되므로
  * 같은 측정은 re-render·재조회·공유 카드에서 항상 같은 문구이고,
- * Vision으로 구간이 바뀌면 그때만 새 문구가 뽑힌다.
+ * 촬영 품질과 점수 구간이 같으면 같은 풀을 쓴다.
  */
 export function verdictTextFor(input: VerdictInput): string {
   const band = verdictBandFor(input.score);
-  const pool = MEME_VERDICTS[band.key] as string[];
-  const seed = `${input.measurementId ?? "legacy"}|${band.key}|${input.gender ?? "common"}`;
+  // 촬영 신뢰도가 부족하면 밈 문구를 붙이지 않는다 (AI 중립 문구도 만들지 않음).
+  if (input.reliableCapture === false) return "";
+  const pool = verdictPoolFor(input.score, input.gender);
+  // 승인된 Owner 문구가 없는 구간·성별은 빈 문자열 (PENDING_OWNER).
+  if (pool.length === 0) return "";
+  const seed = `${input.measurementId ?? "legacy"}|${band.key}|${input.gender === "male" ? "male" : "common"}`;
   let idx = hashIndex(seed, pool.length);
   if (input.previousText && pool[idx] === input.previousText && pool.length > 1) {
     idx = (idx + 1) % pool.length;
   }
   return pool[idx] as string;
+}
+
+// 단일 관찰 문장에서 조절 가능한 대상과 상태가 함께 확인되는 경우만 쓴다.
+// 문맥이 불확실하거나 여러 판단이 섞이면 원래 분석만 남긴다.
+function styleReaction(observation: string, region?: ContentRegion) {
+  if (!hasEvidenceText(observation) || isUnsafeText(observation)) return undefined;
+  if (/[.!?。,\n;:]/.test(observation.trim().replace(/[.。]$/, ""))) return undefined;
+  const text = normalizeActionText(observation);
+  if (/없|않|아니|아닌|아님|아닐|안보|안가|안겹|안번|안뭉|안들|안비|안돼|안됨|못|불가|어려|불명|보이지|전혀/.test(text)) return undefined;
+  if (/줄어|해결|개선|사라|방지|막아|정돈|잘잡|벗어나|잡아|잡힌|반사광을|반사를|바로잡|가려주|가려줌|가려진|가려져/.test(text)) return undefined;
+  if (/약간|살짝|미세|조금|거의|희미|일부러|의도|예시|가정|면|경우|듯|같|추정|불확실|가능|수있|보일|흐릿/.test(text)) return undefined;
+  if (/추천|해봐|하세요|해야|때문|만들|걸까|건지|바르|바꿔|바꾸|정리해|고쳐/.test(text)) return undefined;
+  // 앞 절이 다른 대상의 긍정 평가로 끝날 때만 독립된 뒤 절을 검사한다.
+  const contrast = observation.trim().match(
+    /^(?:앞머리|머리|안경|눈썹|입술|화장)(?:는|가|은|이)?\s*(?:잘\s*|자연스럽게\s*)?(?:정리됐|정리되었|단정하|어울리|깔끔하)(?:지만|고)\s*((?:빛|조명).+)$/,
+  );
+  const evidence = contrast?.[1] ?? observation;
+  const clause = normalizeActionText(evidence).replace(/^사진에서/, "").replace(/(?:요|보입니다|보임|습니다)$/, "");
+  const reaction = STYLE_REACTIONS.find(({ regions, match }) =>
+    (!region || region === "overall" || regions.some(target => target === region)) && match.test(clause));
+  return reaction && { reaction, evidence };
+}
+
+// 반응과 요약은 같은 관찰을 쓰고, 기존 스타일 근거도 별도로 보존한다.
+export function verdictState(
+  score: number, reliableCapture: boolean, analysis: ContentAnalysis | null, gender?: VerdictGender | null,
+): { summary: string; reaction?: string; styleEvidence?: string; showLowMeme: boolean } {
+  const observation = analysis?.currentStyle.evidence.find(text => hasEvidenceText(text) && !isUnsafeText(text));
+  if (!reliableCapture || analysis?.status === "unassessable") {
+    return {
+      summary: "사진으로는 잘 모르겠어. 빛이랑 각도부터 확인해 봐.",
+      styleEvidence: analysis?.status === "unassessable" ? undefined : observation,
+      showLowMeme: false,
+    };
+  }
+  const neutral = { summary: observation ?? "오늘은 여기까지. 점수 상세도 봐봐.", showLowMeme: false };
+  const band = verdictBandFor(score);
+  if (!analysis || band.min >= 55) return neutral;
+
+  const camera = analysis.cameraAnalysis;
+  const candidates = analysis.topFixes.filter(f => f.confidence === "high").map(f => ({
+    observation: f.observation, region: f.type === "capture" ? "capture" as const : f.region,
+  }));
+  if (camera.verdict === "camera_likely") {
+    candidates.push(...camera.observations.map(observation => ({ observation, region: "capture" as const })));
+  }
+  for (const candidate of candidates) {
+    const match = styleReaction(candidate.observation, candidate.region);
+    if (!match) continue;
+    const { reaction, evidence } = match;
+    const strong = gender === "male" && "maleStrong" in reaction ? reaction.maleStrong : reaction.strong;
+    return {
+      summary: evidence,
+      styleEvidence: observation === evidence ? undefined : observation,
+      reaction: band.min === 0 ? strong : reaction.deadpan,
+      showLowMeme: Math.round(score) < 50,
+    };
+  }
+  return neutral;
 }

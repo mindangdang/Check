@@ -28,34 +28,51 @@ describe("팩폭 사진 9개 분류 (저/중/고 × 남자용/여자용/공통)"
     expect([count("high", "male"), count("high", "female"), count("high", "common")]).toEqual([3, 3, 5]);
   });
 
-  test("점수대 경계: 64 저, 65·84 중, 85 고", () => {
+  test("점수대 경계: 49 저, 50·64·65·84 중, 85 고", () => {
     expect(verdictPhotoTier(0)).toBe("low");
-    expect(verdictPhotoTier(64)).toBe("low");
+    expect(verdictPhotoTier(49)).toBe("low");
+    for (let score = 50; score <= 69; score++) expect(verdictPhotoTier(score)).toBe("mid");
     expect(verdictPhotoTier(65)).toBe("mid");
     expect(verdictPhotoTier(84)).toBe("mid");
     expect(verdictPhotoTier(85)).toBe("high");
     expect(verdictPhotoTier(100)).toBe("high");
   });
 
-  test("성별 풀: 남=남자용+공통, 여=여자용+공통, 미설정=공통만", () => {
+  const context = { reliableCapture: true, showLowMeme: true };
+  test("성별 풀: 남=남자용+공통, 여·미설정=공통만 (OD-01)", () => {
     const srcs = (tier: string, audiences: string[]) =>
       new Set(VERDICT_PHOTO_ENTRIES.filter((e) => e.tier === tier && audiences.includes(e.audience)).map((e) => e.src));
     for (const [score, tier] of [[40, "low"], [75, "mid"], [95, "high"]] as const) {
       for (let i = 0; i < 60; i++) {
-        expect(srcs(tier, ["male", "common"]).has(verdictPhotoFor(score, `m-${i}`, "male") as string)).toBe(true);
-        expect(srcs(tier, ["female", "common"]).has(verdictPhotoFor(score, `m-${i}`, "female") as string)).toBe(true);
-        expect(srcs(tier, ["common"]).has(verdictPhotoFor(score, `m-${i}`, null) as string)).toBe(true);
+        expect(verdictPhotoFor(score, "m-" + i, "male", context)).not.toBe(VERDICT_PHOTO_ENTRIES.find(e => e.id === "H4")?.src);
+        expect(srcs(tier, ["male", "common"]).has(verdictPhotoFor(score, `m-${i}`, "male", context) as string)).toBe(true);
+        expect(srcs(tier, ["common"]).has(verdictPhotoFor(score, `m-${i}`, "female", context) as string)).toBe(true);
+        expect(srcs(tier, ["common"]).has(verdictPhotoFor(score, `m-${i}`, null, context) as string)).toBe(true);
       }
+    }
+  });
+
+  test("근거 부족·저품질·50~69점에서 저점 짤 차단", () => {
+    for (const score of [0, 39, 40, 49, 50, 55, 64, 69, 85]) {
+      for (const gender of ["male", "female", null] as const) {
+        expect(verdictPhotoFor(score, "m", gender)).toBeNull();
+        expect(verdictPhotoFor(score, "m", gender, { ...context, reliableCapture: false })).toBeNull();
+        const photo = verdictPhotoFor(score, "m", gender, { ...context, showLowMeme: false });
+        if (score < 50) expect(photo).toBeNull();
+        else expect(photo).toBe(verdictPhotoFor(score, "m", gender, context));
+      }
+      if (score >= 50 && score <= 69) expect(VERDICT_MID_PHOTOS).toContain(verdictPhotoFor(score, "m", null, context)!);
     }
   });
 
   test("같은 측정·같은 성별이면 고정되고, measurementId가 다르면 분산된다", () => {
     for (const score of [40, 75, 95]) {
-      const a = verdictPhotoFor(score, "m-1", "male");
+      const a = verdictPhotoFor(score, "m-1", "male", context);
       expect(a).not.toBeNull();
-      expect(verdictPhotoFor(score, "m-1", "male")).toBe(a);
+      expect(verdictPhotoFor(score, "m-1", "male", context)).toBe(a);
     }
-    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(40, `m-${i}`, "female"))).size).toBeGreaterThan(5);
-    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(95, `m-${i}`, "male"))).size).toBeGreaterThan(3);
+    const low = new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(40, "m-" + i, "female", context)));
+    expect(VERDICT_PHOTO_ENTRIES.filter(e => low.has(e.src)).map(e => e.id)).toEqual(["L1", "L3", "L4", "L6", "L8"]);
+    expect(new Set(Array.from({ length: 50 }, (_, i) => verdictPhotoFor(95, `m-${i}`, "male", context))).size).toBeGreaterThan(3);
   });
 });

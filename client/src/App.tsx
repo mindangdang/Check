@@ -75,7 +75,9 @@ import { applyContentExclusions, projectContent } from "../../server/src/shared/
 import { excludedActionCategories, excludedAdviceText } from "../../server/src/shared/contentPolicy";
 import { AdvisorPanel } from "./Advisor";
 import {
+  reliableVerdictCapture,
   verdictTextFor,
+  verdictState,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
@@ -153,7 +155,7 @@ interface DisplayResult {
   skinSubScores: SkinSubScores | null;
   /** 문구 고정 키. 구 기록은 null (점수·구간으로 고정) */
   measurementId: string | null;
-  /** 셀카 예상 근거. 기록 재조회에서는 당시 값이 없어 null */
+  /** 구 기록에 없는 촬영 품질은 null로 유지한다. */
   lightingQuality: number | null;
   poseQuality: number | null;
 }
@@ -228,40 +230,24 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
     categoryScores: c.categoryScores,
     skinSubScores: c.skinSubScores,
     measurementId: c.measurementId ?? null,
-    lightingQuality: null,
-    poseQuality: null,
+    lightingQuality: c.qualitySummary?.lightingQuality ?? null,
+    poseQuality: c.qualitySummary?.poseQuality ?? null,
   };
 }
 
-/** 팩폭 사진 자리 (목업 paegpog-sajin-jari-mogeob A안 SoT).
- * 저득점(50-64, 0-49) 16장·고득점(85-92, 93-96, 97-100) 11장 중 measurementId
- * 해시로 결정론적으로 한 장을 고른다 (assets/verdictLowPhotos.ts).
- * 그 외 구간은 사진이 없어 플레이스홀더 표시. */
-
-/** 점수별 한 문장 평가. measurementId+구간+성별 해시로 고정되어
- * re-render·재조회·공유 카드에서 같은 문구가 유지된다. 대표 점수
- * 구간이 바뀌면 해당 구간의 문구를 사용한다 (shared/verdict.ts). */
+// 평가 직후와 저장 기록에서 같은 품질 지표로 표현 강도를 정한다.
 function verdictFor(
-  r: Pick<DisplayResult, "score" | "measurementId">,
+  r: DisplayResult,
   gender: VerdictGender | null,
   previousText?: string | null,
+  analysis?: SharedAdvice["analysis"],
 ): string {
   return verdictTextFor({
     score: r.score ?? 0,
+    reliableCapture: reliableVerdictCapture(r, analysis),
     gender,
     measurementId: r.measurementId,
     previousText,
-  });
-}
-
-/** 지금 사진 찍으면 얼마나 잘 나올지 예상 (측정 근거 기반, 보장 아님) */
-function forecastFor(r: DisplayResult) {
-  return selfieForecast({
-    score: r.score,
-    conditionScore: r.conditionScore,
-    lightingQuality: r.lightingQuality,
-    poseQuality: r.poseQuality,
-    confidence: r.confidence,
   });
 }
 
@@ -285,29 +271,6 @@ function sameEngine(a: CheckRecord | DisplayResult, b: CheckRecord | DisplayResu
     a.evaluation?.calibrationVersion === b.evaluation?.calibrationVersion &&
     a.evaluation?.engine === b.evaluation?.engine &&
     (a.evaluation?.engine !== "vnext" || a.evaluation.calibrationChecksum === b.evaluation?.calibrationChecksum);
-}
-
-function punchlineFor(r: DisplayResult): string {
-  // 오늘 상태 요약은 한 줄 인상만. 점수 상세(explanation/limitations)는
-  // '1 점수 상세보기' 박스 안에서만 보여준다.
-  const cats = r.categoryScores;
-  if (cats) {
-    const entries = (Object.keys(NEUJOH_CATEGORY_LABELS) as NeujohCategoryKey[])
-      .filter((k) => isNum(cats[k]))
-      .sort((a, b) => (cats[a] ?? 0) - (cats[b] ?? 0));
-    const weakest = entries[0];
-    if (weakest && (cats[weakest] ?? 100) < 65) {
-      const lines: Record<NeujohCategoryKey, string> = {
-        harmony: "옆머리 한쪽만 넘겨봐. 얼굴선이 확 살아날 듯.",
-        skin: "빛 튀는 곳만 티슈로 톡톡.",
-        hairFraming: "앞머리 살짝 걷으면 분위기 달라질 각.",
-        colorStyling: "립 컬러 하나로 오늘 무드 바꿔볼까?",
-        vibe: "포인트 하나만 남겨봐. 분위기 확 살 듯.",
-      };
-      return lines[weakest];
-    }
-  }
-  return "오늘의 포인트는 점수 상세보기에서 확인해봐.";
 }
 
 function statusLabel(r: DisplayResult): string {
@@ -793,11 +756,11 @@ export function App() {
       return null;
     }
   });
-  const effectiveGender: VerdictGender | null =
-    profile?.genderPreference === "male" ||
-    profile?.genderPreference === "female"
-      ? profile.genderPreference
-      : localGender;
+  const profileGender = profile?.genderPreference === "male" || profile?.genderPreference === "female"
+    ? profile.genderPreference : null;
+  const effectiveGender = profileGender ?? localGender;
+  // 회원 프로필을 확인할 수 없으면 기기에 남은 이전 선택으로 호칭을 정하지 않는다.
+  const verdictGender = guestSession ? localGender : profileGender;
   const genderRef = useRef<VerdictGender | null>(null);
   genderRef.current = effectiveGender;
   const [genderSheetOpen, setGenderSheetOpen] = useState(false);
@@ -825,28 +788,29 @@ export function App() {
       if (!c) return null;
       const prev =
         index + 1 < checks.length ? verdictForRecordAt(index + 1) : null;
-      return verdictTextFor({
-        score: c.score,
-        gender: genderRef.current,
-        measurementId: c.measurementId ?? null,
-        previousText: prev,
-      });
+      return verdictFor(fromRecord(c), verdictGender, prev);
     },
-    [checks],
+    [checks, verdictGender],
   );
-  const verdictOf = useCallback(
-    (r: Pick<DisplayResult, "score" | "measurementId">): string => {
-      const idx = r.measurementId
-        ? checks.findIndex((c) => c.measurementId === r.measurementId)
-        : -1;
-      const previousText =
-        idx >= 0
-          ? verdictForRecordAt(idx + 1)
-          : verdictForRecordAt(0);
-      return verdictFor(r, genderRef.current, previousText);
-    },
-    [checks, verdictForRecordAt],
-  );
+  // 결과·복사·공유에서 판독이 어려운 사진을 셀카 추천으로 표시하지 않는다.
+  function forecastFor(r: DisplayResult) {
+    if (!reliableVerdictCapture(r, r === display ? sharedAdvice.analysis : null)) return null;
+    return selfieForecast({
+      score: r.score,
+      conditionScore: r.conditionScore,
+      lightingQuality: r.lightingQuality,
+      poseQuality: r.poseQuality,
+      confidence: r.confidence,
+    });
+  }
+
+  function verdictOf(r: DisplayResult): string {
+    const idx = r.measurementId
+      ? checks.findIndex((c) => c.measurementId === r.measurementId)
+      : -1;
+    const previousText = verdictForRecordAt(idx >= 0 ? idx + 1 : 0);
+    return verdictFor(r, verdictGender, previousText, r === display ? sharedAdvice.analysis : null);
+  }
   const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
     emptyProfile(),
   );
@@ -2188,7 +2152,7 @@ export function App() {
   const copyResult = async () => {
     if (!display || display.status === "retake" || display.score == null) return;
     const forecast = forecastFor(display);
-    const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}${forecast ? `\n${forecast.headline}` : ""}\n${summaryLine(display)}\n${punchlineFor(display)}`;
+    const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}${forecast ? `\n${forecast.headline}` : ""}\n${summaryLine(display)}\n${impressionSummary}`;
     try {
       await navigator.clipboard.writeText(text);
       toast("문구를 복사했어요");
@@ -2812,11 +2776,18 @@ export function App() {
     display?.score != null && prevRecord
       ? display.score - prevRecord.score
       : null;
-  // 오늘 상태는 스타일 관찰만. TOP3 첫 항목을 여기서 반복하지 않는다.
-  // 빈 근거 문자열이 폴백을 막지 않게 첫 유효 근거를 쓴다.
-  const impressionSummary = sharedAdvice.analysis?.currentStyle.evidence
-    .map(t => t.trim()).find(Boolean) ??
-    (display ? punchlineFor(display) : null);
+  // 점수만으로 부위를 추측하지 않는다. 표시·복사에 동일한 제외 필터 적용 결과를 쓴다.
+  const reliableCapture = !!display && reliableVerdictCapture(display, sharedAdvice.analysis);
+  const state = display?.score != null
+    ? verdictState(display.score, reliableCapture, sharedAdvice.analysis, verdictGender)
+    : null;
+  const summaryText = state?.styleEvidence ? state.summary + " · 스타일 " + state.styleEvidence : state?.summary;
+  const impressionSummary = state?.reaction ? state.reaction + " " + summaryText : summaryText;
+  const verdictPhoto = display?.score != null
+    ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
+        reliableCapture, showLowMeme: state?.showLowMeme ?? false,
+      })
+    : null;
 
   /* 평소/최고/최근 7일: 같은 산정 방식(scoreKind) 기록만 비교한다.
    * 가짜 데이터 없음 — 기록이 없으면 평소 값은 null로 비워둔다. */
@@ -2955,7 +2926,7 @@ export function App() {
             <div className="share-sheet hr-share-sheet" role="dialog" aria-label="공유 미리보기">
               <b>이렇게 공유돼요</b>
               <p className="evidence">
-                오늘 느좋력 {display.score}점 · {verdictOf(display)}
+                오늘 느좋력 {display.score}점{verdictOf(display) ? ` · ${verdictOf(display)}` : ""}
                 {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
                 {shareIncludePhoto && displayImg
                   ? " · 얼굴 사진 포함"
@@ -3053,20 +3024,20 @@ export function App() {
               <p className="hr-hero-num">
                 <CountUp target={display.score ?? 0} /><small>점</small>
               </p>
-              <p className="hr-hero-verdict">{verdictOf(display)}</p>
+              {verdictOf(display) && <p className="hr-hero-verdict">{verdictOf(display)}</p>}
             </div>
             {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
-            <figure className="hr-verdict-photo" aria-label="팩폭 사진 자리">
-              {verdictPhotoFor(display.score, display.measurementId, effectiveGender) ? (
+            <figure className="hr-verdict-photo" aria-label={verdictPhoto ? "밈 사진" : "사진 안내"}>
+              {verdictPhoto ? (
                 <img
-                  src={verdictPhotoFor(display.score, display.measurementId, effectiveGender) as string}
-                  alt="팩폭 사진"
+                  src={verdictPhoto}
+                  alt="밈 사진"
                 />
               ) : (
                 <span className="hr-verdict-photo-empty">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" /></svg>
-                  <b>팩폭 사진 자리</b>
-                  <small>점수 구간별 밈 사진이 들어감</small>
+                  <b>{reliableCapture ? "거울로도 한 번 봐봐" : "사진을 한 장 더 찍어볼까?"}</b>
+                  {!reliableCapture && <small>얼굴이 잘 보이게 빛과 각도를 맞춰 봐</small>}
                 </span>
               )}
             </figure>
@@ -3075,7 +3046,7 @@ export function App() {
             </p>}
             {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
             {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
-            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{impressionSummary}</strong></p>}
+            {impressionSummary && <p className="hr-today-summary">오늘 상태: <strong>{state?.reaction ?? impressionSummary}</strong>{state?.reaction && " " + summaryText}</p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 
@@ -3961,12 +3932,10 @@ export function App() {
 
         <div className="hr-home-copy">
           <h1>
-            외모정병러를 위한
-            <br />
-            외모체크 앱.
+            오늘 나 이대로 나가도 됨?
           </h1>
           <p>
-            <b>외출전, 셀카전 언제든.</b>
+            <b>외모정병러를 위한 데일리 외모체크 앱.</b>
             <br />
             지금 얼굴, 사진으로 찍히면 어떨지 바로 확인해요.
           </p>
