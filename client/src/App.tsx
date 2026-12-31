@@ -2926,7 +2926,7 @@ export function App() {
             <div className="share-sheet hr-share-sheet" role="dialog" aria-label="공유 미리보기">
               <b>이렇게 공유돼요</b>
               <p className="evidence">
-                오늘 느좋력 {display.score}점 · {verdictOf(display)}
+                오늘 느좋력 {display.score}점{verdictOf(display) ? ` · ${verdictOf(display)}` : ""}
                 {shareFormat === "story-9x16" ? " · 9:16 스토리" : " · 1:1 피드"}
                 {shareIncludePhoto && displayImg
                   ? " · 얼굴 사진 포함"
@@ -3024,7 +3024,7 @@ export function App() {
               <p className="hr-hero-num">
                 <CountUp target={display.score ?? 0} /><small>점</small>
               </p>
-              <p className="hr-hero-verdict">{verdictOf(display)}</p>
+              {verdictOf(display) && <p className="hr-hero-verdict">{verdictOf(display)}</p>}
             </div>
             {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
             <figure className="hr-verdict-photo" aria-label={verdictPhoto ? "밈 사진" : "사진 안내"}>

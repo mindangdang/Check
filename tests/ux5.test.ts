@@ -42,58 +42,45 @@ describe("점수별 한 문장 평가", () => {
     expect(verdictBandFor(101).key).toBe("85-100");
   });
 
-  test("구간마다 남/여 각각 15개 이상, 중복·모욕 표현 없음", () => {
-    const banned = ["못생", "추남", "추녀", "역겹", "혐오", "돼지", "뚱뚱", "딸깍", "거제 야호", "야르", "밤티"];
+  test("풀은 Owner 직접 예시 21개만, AI 생성 문구 없음", () => {
+    // 근거: Owner 지시(2026-12-31) "내가 직접 만들었던 예시만 사용".
+    // 개수 기준(구간당 15개)은 AI 문구로 채우는 것을 전제하므로 폐기하고
+    // 실제 승인 개수(총 21개)를 고정한다. 여성 전용은 PENDING_OWNER.
+    const owner = [
+      "헴 오늘 머리 잘됐노", "어 여사친 바로꼬셔~ ㄹㅈㄷ꾸안꾸", "요이~ 친구 오늘 와꾸 개씹상타치",
+      "시술 함? 존잘러 뭔데;;", "넌 운동하지마라.. 오늘 여친 생기겠노",
+      "앞머리 뭔데ㅋㅋㅋ 뭐 소가 핥음?", "안경 빼. 빼라고. 아니야. 빼.",
+      "조명 세팅만 좀 해봐 하.. 형은 한끗이 없다니까?", "앞머리 개씹에바쌉구림",
+      "너 그 안경 진짜 좋아한다", "물 좀 마셔;; 피부 개레전드 노안",
+      "오늘 피부 에반데;; 꼭 나가야됨?", "ㅋㅋ오늘 걍 집에 있으셈 어딜 나가 감히",
+      "카메라 억까 같은데 그래도 개쳐웃기노ㅋㅋㅋ다시 찍어 젭알",
+      "머리 다시 해 아니 형 뭐하는데 진심;;", "개똥손이네 머리 연습 좀 해 좀 제발",
+      "조명 눈뽕 뭐노 얼굴이 안 보이잖아~!!!", "피부 뒤집어졌노;; 뭘 한거야 도대체 수습ㄱㄱ",
+      "일본찐따 사각안경-이 부분 진짜 감동..", "눈썹 정리 안 했노ㅋㅋㅋ 여자들 이런 거 바로 본다",
+      "입술 각질 뭐노 립밤 바르셈 젭알",
+    ];
+    const all = VERDICT_BANDS.flatMap((band) => {
+      const pool = VERDICT_POOLS[band.key]!;
+      expect(pool.female).toEqual([]);
+      return [...pool.common, ...pool.male];
+    });
+    expect(all.sort()).toEqual([...owner].sort());
     for (const band of VERDICT_BANDS) {
-      const pool = VERDICT_POOLS[band.key];
-      expect(pool).toBeDefined();
-      for (const gender of ["male", "female"] as const) {
-        const texts = verdictPoolFor(band.min, gender);
-        expect(texts.length).toBeGreaterThanOrEqual(15);
-        expect(new Set(texts).size).toBe(texts.length);
-        for (const t of texts) {
-          for (const b of banned) expect(t).not.toContain(b);
-        }
-      }
-      // OD-01 승인 전에는 여성 문구와 기존 남성 문구를 분리한다.
-      expect(pool?.male.length).toBeGreaterThan(0);
-      expect(pool?.female).toEqual([]);
       expect(verdictPoolFor(band.min, "female")).toEqual(verdictPoolFor(band.min, null));
       const input = { score: band.min, measurementId: "m-1" };
       expect(verdictTextFor({ ...input, gender: "female" })).toBe(verdictTextFor({ ...input, gender: null }));
-      expect(pool?.common.length).toBeGreaterThan(0);
     }
-  });
-
-  test("교정 3회차의 주접과 데드팬, 근거 없는 부위 평가 차단", () => {
-    // F01: 남성 전용 문구는 남성 풀에만 있고 여성·미설정 공통 풀에 없다.
-    for (const phrase of ["요이~ 친구 오늘 와꾸 개씹상타치", "넌 셀카 그만 찍어라.. 앨범 터지겠노", "앞카메라 오늘 계탔노"]) {
-      expect(verdictPoolFor(98, "male")).toContain(phrase);
-      expect(verdictPoolFor(98, "female")).not.toContain(phrase);
-      expect(verdictPoolFor(98, null)).not.toContain(phrase);
-    }
-    for (const phrase of ["오늘 셀카 쌉가능", "프사 건졌노"]) {
-      expect(verdictPoolFor(75, "male")).toContain(phrase);
-      expect(verdictPoolFor(75, "female")).not.toContain(phrase);
-      expect(verdictPoolFor(75, null)).not.toContain(phrase);
-    }
-    expect(verdictPoolFor(88, "male")).toContain("오늘 좀 느좋인데?");
-    expect(verdictPoolFor(55, "female")).toContain("응. 나가도 됨.");
-    expect(verdictPoolFor(40, "male")).toContain("너 거울 진짜 좋아한다");
-    expect(verdictPoolFor(30, "male")).toContain("한 장 더. 빨리.");
-    expect(verdictPoolFor(30, "male")).toContain("사진 다시 찍어봐 젭알");
+    // 남성 지칭 문구는 여성·미설정에 노출되지 않는다.
     for (const gender of ["female", null, undefined] as const) {
       for (const band of VERDICT_BANDS) {
-        expect(verdictPoolFor(band.min, gender).join(" ")).not.toMatch(/형 |헴|남친|잘생겼|젭알|개씹|와꾸|계탔노|쌉가능|건졌노|터지겠노/);
+        expect(verdictPoolFor(band.min, gender).join(" ")).not.toMatch(/헴|형은|형 뭐|여사친|여친|존잘러|여자들/);
       }
     }
-    for (const band of VERDICT_BANDS) {
-      for (const phrase of verdictPoolFor(band.min, "male")) {
-        expect(phrase).not.toMatch(/앞머리|립|입술|피부|안경|조명|시술|외출 포기|나가지 마/);
-      }
-    }
+    // 승인 공통 문구가 없는 85-100 여성·미설정과 촬영 신뢰도 부족은 빈 문자열.
+    expect(verdictTextFor({ score: 90, gender: "female", measurementId: "m-1" })).toBe("");
+    expect(verdictTextFor({ score: 90, gender: null, measurementId: "m-1" })).toBe("");
     for (const score of [0, 55, 100]) {
-      expect(verdictTextFor({ score, gender: null, reliableCapture: false })).not.toMatch(/상타치|존잘|쌉구림|에바/);
+      expect(verdictTextFor({ score, gender: "male", reliableCapture: false })).toBe("");
     }
   });
 
@@ -109,12 +96,12 @@ describe("점수별 한 문장 평가", () => {
 
   test("직전 문구 반복 방지 + 다양성", () => {
     const first = verdictTextFor({
-      score: 88,
+      score: 75,
       gender: "female",
       measurementId: "m-2",
     });
     const next = verdictTextFor({
-      score: 88,
+      score: 75,
       gender: "female",
       measurementId: "m-2",
       previousText: first,
@@ -124,13 +111,13 @@ describe("점수별 한 문장 평가", () => {
     for (let i = 0; i < 200; i++) {
       seen.add(
         verdictTextFor({
-          score: 88,
+          score: 75,
           gender: "female",
           measurementId: `m-${i}`,
         }),
       );
     }
-    expect(seen.size).toBeGreaterThanOrEqual(12);
+    expect(seen.size).toBe(3); // 승인 공통 문구 실제 개수
   });
 
   test("결과·공유·복사가 같은 verdictOf를 쓴다 (소스 계약)", () => {

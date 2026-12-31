@@ -54,9 +54,9 @@ describe("canonical content analysis (content-1.4.0)", () => {
 
   test("OD-02 관찰에 연결된 강한 한마디와 촬영 품질·신뢰도·점수 경계", () => {
     for (const [observation, region] of [
-      ["앞머리가 눈을 가려요", "hair"], ["앞머리가 한쪽으로 쏠려요", "hair"], ["안경이 눈을 가려요", "eye"],
-      ["안경에 빛이 반사돼요", "eye"], ["입술에 각질이 보여요", "lip"], ["립이 입술 밖으로 번져요", "lip"],
-      ["파운데이션이 한쪽에 뭉쳐요", "skin"],
+      // Owner 승인 반응이 있는 대상만 (렌즈 반사·립 번짐·화장·머리 가림은 승인 문구 없음)
+      ["앞머리가 한쪽으로 쏠려요", "hair"], ["안경이 눈을 가려요", "eye"],
+      ["입술에 각질이 보여요", "lip"],
     ]) {
       const v = clone();
       v.topFixes[0] = { ...fix(1), region, observation, confidence: "high" };
@@ -67,9 +67,8 @@ describe("canonical content analysis (content-1.4.0)", () => {
       expect(strong.styleEvidence).toBe("밝은 톤");
       expect(strong.reaction).toBeTruthy();
       expect(verdictState(39, true, analysis, "female")).toEqual(strong);
-      expect(strong.reaction).not.toMatch(/뭐노|찍혔노|젭알|헴|남친|개씹|ㅋㅋ/);
       expect(verdictState(39, true, analysis, "male").reaction).toBeTruthy();
-      expect(strong.reaction).not.toEqual(verdictState(40, true, analysis).reaction);
+      // Owner 승인 문구가 대상당 1개뿐이라 구간별 반응이 같을 수 있다.
       const stored = storedResult(analysis);
       expect(verdictState(39, true, readStoredContent(stored)?.analysis ?? null)).toEqual(strong);
       const legacy = { ...v, schemaVersion: "content-1.3.0" };
@@ -88,7 +87,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
     expect(verdictState(20, true, null).showLowMeme).toBe(false);
     v.cameraAnalysis.verdict = "mixed_factors";
     v.topFixes[0] = { ...fix(1), observation: "안경 위로 앞머리가 겹쳐요", confidence: "high" };
-    expect(verdictState(20, true, validateContentAnalysis(v)).reaction).toContain("머리");
+    expect(verdictState(20, true, validateContentAnalysis(v)).reaction).toBeUndefined(); // 승인 반응 없는 관찰은 만들지 않음
     for (const observation of [
       "안경", "립을 바르면 번져요", "앞머리가 가려진 듯해요", "안경에 빛이 반사되지 않아요",
       "앞머리 정리. 눈에 빛이 비쳐요", "조명이 눈을 가리지 않아요",
@@ -107,11 +106,10 @@ describe("canonical content analysis (content-1.4.0)", () => {
       const analysis = validateContentAnalysis(v)!;
       const common = verdictState(20, true, analysis, null);
       expect(common.reaction).toContain("입술");
-      expect(common.reaction).not.toMatch(/뭐노|젭알|형|헴|남친/);
       expect(verdictState(20, true, analysis, "female")).toEqual(common);
       expect(verdictState(20, true, analysis)).toEqual(common);
       expect(verdictState(40, true, analysis, "female")).toEqual(verdictState(40, true, analysis, null));
-      expect(verdictState(20, true, analysis, "male").reaction).toBe("입술 이거 뭐노;; 거울 한번 봐봐");
+      expect(verdictState(20, true, analysis, "male").reaction).toBe("입술 각질 뭐노 립밤 바르셈 젭알");
       const restored = readStoredContent(storedResult(analysis));
       expect(verdictState(20, true, restored?.analysis ?? null, "female")).toEqual(common);
       expect(verdictState(20, true, restored?.analysis ?? null, "male")).toEqual(verdictState(20, true, analysis, "male"));
@@ -144,9 +142,9 @@ describe("canonical content analysis (content-1.4.0)", () => {
     expect(check("안경이 잘 어울리지만 조명이 너무 밝아요", "capture").summary).toBe("조명이 너무 밝아요");
     expect(check("앞머리가 단정하지만 눈썹이 뭉쳐요").reaction).toBeUndefined();
     expect(check("앞머리 세팅이 무너졌어요").reaction).toContain("머리");
-    v.topFixes[1] = { ...fix(2), observation: "립이 입술 밖으로 번져요", region: "lip", confidence: "high" };
+    v.topFixes[1] = { ...fix(2), observation: "입술에 각질이 보여요", region: "lip", confidence: "high" };
     const selected = check("앞머리가 단정해요");
-    expect(selected.reaction).toContain("립");
+    expect(selected.reaction).toContain("입술");
     expect(selected.summary).toBe(v.topFixes[1].observation);
     expect(selected.styleEvidence).toBe("밝은 톤");
     expect(verdictState(20, true, null, "male").reaction).toBeUndefined();
@@ -162,7 +160,7 @@ describe("canonical content analysis (content-1.4.0)", () => {
       lightingQuality: 0.45, poseQuality: 0.5, evaluation: null };
     expect(reliableVerdictCapture(result)).toBe(true);
     const v = clone();
-    v.topFixes = [{ ...fix(1), observation: "앞머리가 눈을 가려요", confidence: "high" }];
+    v.topFixes = [{ ...fix(1), observation: "앞머리가 한쪽으로 쏠려요", confidence: "high" }];
     v.status = v.topFixesStatus = "partial";
     const partial = validateContentAnalysis(v)!;
     expect(reliableVerdictCapture(result, partial)).toBe(true);
