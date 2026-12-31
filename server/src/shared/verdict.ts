@@ -1,4 +1,4 @@
-import { hasEvidenceText, type ContentAnalysis, type ContentRegion } from "./viral";
+import { hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
 import { CONFIG } from "./scoring";
@@ -133,7 +133,7 @@ export function reliableVerdictCapture(
   if (result.score == null || result.status === "retake" ||
       result.evaluation?.scoring?.vlmStatus === "unassessable" || analysis?.status === "unassessable") return false;
   if (analysis?.cameraAnalysis.verdict === "insufficient_evidence" &&
-      !analysis.topFixes.some(f => f.confidence === "high" && hasEvidenceText(f.observation) &&
+      !recommendationsFor(analysis).some(f => f.confidence === "high" && hasEvidenceText(f.observation) &&
         !isUnsafeText(f.observation))) return false;
   return result.confidence >= CONFIG.confidence.normalMin &&
     (result.lightingQuality ?? 0) >= 0.45 && (result.poseQuality ?? 0) >= 0.5;
@@ -172,7 +172,7 @@ export function verdictTextFor(input: VerdictInput): string {
 
 // 단일 관찰 문장에서 조절 가능한 대상과 상태가 함께 확인되는 경우만 쓴다.
 // 문맥이 불확실하거나 여러 판단이 섞이면 원래 분석만 남긴다.
-function styleReaction(observation: string, region?: ContentRegion) {
+function styleReaction(observation: string, region?: ContentRegion | InsightRegion) {
   if (!hasEvidenceText(observation) || isUnsafeText(observation)) return undefined;
   if (/[.!?。,\n;:]/.test(observation.trim().replace(/[.。]$/, ""))) return undefined;
   const text = normalizeActionText(observation);
@@ -187,7 +187,8 @@ function styleReaction(observation: string, region?: ContentRegion) {
   const evidence = contrast?.[1] ?? observation;
   const clause = normalizeActionText(evidence).replace(/^사진에서/, "").replace(/(?:요|보입니다|보임|습니다)$/, "");
   const reaction = STYLE_REACTIONS.find(({ regions, match }) =>
-    (!region || region === "overall" || regions.some(target => target === region)) && match.test(clause));
+    (!region || region === "overall" || regions.some(target =>
+      target === region || (region === "glasses" && (target === "eye" || target === "brow")))) && match.test(clause));
   return reaction && { reaction, evidence };
 }
 
@@ -208,8 +209,8 @@ export function verdictState(
   if (!analysis || band.min >= 55) return neutral;
 
   const camera = analysis.cameraAnalysis;
-  const candidates = analysis.topFixes.filter(f => f.confidence === "high").map(f => ({
-    observation: f.observation, region: f.type === "capture" ? "capture" as const : f.region,
+  const candidates = recommendationsFor(analysis).filter(f => f.confidence === "high").map(f => ({
+    observation: f.observation, region: "type" in f && f.type === "capture" ? "capture" as const : f.region,
   }));
   if (camera.verdict === "camera_likely") {
     candidates.push(...camera.observations.map(observation => ({ observation, region: "capture" as const })));

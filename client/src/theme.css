@@ -2788,21 +2788,22 @@ body{
 .hr-verdict-sub{margin:12px 0 0;font-size:13.5px;color:var(--hr-ink-2);line-height:1.55}
 .hr-score .impression{margin-top:14px}
 .hr-score .result-details{margin-top:8px}
-.hr-top3{list-style:none;margin-top:6px;display:block}
-.hr-top3-item{padding:18px 0;border-top:0;border-bottom:1px solid var(--hr-line);background:none;border-radius:0}
-.hr-top3-item:last-child{border-bottom:0;padding-bottom:4px}
-.hr-top3-head{display:flex;align-items:flex-start;gap:9px}
-.hr-top3-rank{flex:none;width:28px;height:28px;border-radius:50%;background:var(--hr-ink);color:var(--hr-paper);display:grid;place-items:center;font-size:13px;font-weight:800}
-.hr-top3-txt{min-width:0;margin-top:10px}
-.hr-top3-t1{flex:1;min-width:0;font-size:17px;font-weight:800;letter-spacing:-.02em;line-height:1.55;margin:0}
-.hr-top3-meta{font-size:13px;color:var(--hr-ink-2);font-weight:600;margin:2px 0 0}
-.hr-top3-t2,.hr-top3-item .advice-effect{font-size:14px;line-height:1.6;color:var(--hr-ink-2)}
-.hr-top3-time{flex:none;font-size:13px;font-weight:700;color:var(--hr-ink-2);background:var(--hr-gray);border-radius:99px;padding:4px 9px;white-space:nowrap}
-.hr-top3-label{display:block;margin-top:14px;font-size:14px}
-.hr-top3-item .advice-steps{margin-top:4px;list-style:disc;font-size:15px;line-height:1.6}
-.hr-top3-item .advice-effect b{color:var(--hr-ink);margin-right:5px}
-.hr-top3-card .advice-context{color:var(--hr-ink-2)}
-.hr-top3-card .advice-personal{color:var(--hr-ink)}
+.hr-advice{min-width:0}
+.hr-advice-item{padding:18px 0;border:0;border-bottom:1px solid var(--hr-line);background:none;border-radius:0}
+.hr-advice-item:last-child{border-bottom:0;padding-bottom:4px}
+.hr-advice-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;color:var(--hr-ink-2)}
+.hr-advice-meta span:first-child,.hr-advice-time{border-radius:99px;padding:4px 9px;background:var(--hr-gray);color:var(--hr-ink)}
+.hr-advice-meta .hr-advice-time{color:#176638;background:#e2f4e7;white-space:nowrap}
+.hr-advice-head h4{font-size:18px;font-weight:800;letter-spacing:-.02em;line-height:1.45;margin:9px 0 0}
+.hr-advice-txt{min-width:0;margin-top:10px;display:grid;gap:7px;font-size:15px;line-height:1.6}
+.hr-advice-txt p{margin:0}
+.hr-advice-txt .advice-effect,.hr-advice-txt .evidence{font-size:14px;color:var(--hr-ink-2)}
+.hr-advice-reaction{font-size:15px;line-height:1.6;margin:4px 0}
+.hr-advice-label{display:block;margin-top:14px;font-size:14px}
+.hr-advice-item .advice-steps{margin-top:4px;list-style:disc;font-size:15px;line-height:1.6}
+.hr-advice-item .advice-effect b{color:var(--hr-ink);margin-right:5px}
+.hr-advice .advice-context{color:var(--hr-ink-2)}
+.hr-advice .advice-personal{color:var(--hr-ink)}
 .hr-recheck{
   width:100%;min-height:56px;border:0;border-radius:18px;background:var(--hr-ink);color:var(--hr-paper);
   font-size:16px;font-weight:800;letter-spacing:-.02em;cursor:pointer;
@@ -2848,8 +2849,6 @@ body{
 .hr-verdict-photo-empty svg{width:40px;height:40px;color:var(--hr-ink-3)}
 .hr-verdict-photo-empty b{font-size:16px;font-weight:700;letter-spacing:-.02em}
 .hr-verdict-photo-empty small{font-size:12.5px;line-height:1.45;color:var(--hr-ink-2)}
-.hr-today-summary{margin:0 0 4px;padding:0 6px;text-align:center;font-size:15px;color:var(--hr-ink-2);line-height:1.5;text-wrap:balance}
-.hr-today-summary strong{color:var(--hr-ink);font-size:18px;font-weight:800}
 .hr-hero,.hr-num-card{min-width:0;overflow-wrap:anywhere}
 /* 최초 목업 번호 카드 (점수 상세보기/숨은 느좋력) */
 .hr-result .hr-num-card{margin-top:0}
@@ -2865,11 +2864,6 @@ body{
 .hr-num-txt small{display:block;margin-top:3px;font-size:14px;color:var(--hr-ink-2);font-weight:500;line-height:1.45}
 .hr-num-chev{flex:none;color:var(--hr-ink-3);font-size:20px;line-height:1}
 .hr-num-body{padding:2px 0 16px;display:flex;flex-direction:column;gap:10px}
-.hr-insight{display:grid;gap:6px;font-size:15px;line-height:1.6}
-.hr-insight+.hr-insight{margin-top:8px;padding-top:18px;border-top:1px solid var(--hr-line)}
-.hr-insight strong,.hr-insight .evidence{font-size:13px;color:var(--hr-ink-2)}
-.hr-insight b{font-size:18px;line-height:1.45;letter-spacing:-.02em;font-weight:800;margin-top:6px}
-.hr-insight p{margin:0}
 .hr-num-card[open ] .hr-num-chev{transform:rotate(180deg)}
 /* 친구 대결 + 공유 (목업) */
 .hr-challenge{display:flex;flex-direction:column;gap:10px}
@@ -2879,7 +2873,7 @@ body{
 .hr-challenge-foot{margin:2px 0 0;text-align:center;font-size:14.5px;font-weight:700;color:var(--hr-ink-2)}
 
 
-.advisor.hr-num-card{margin-top:0;border-top:1px solid var(--hr-glass-line);padding-top:6px}
+
 
 /* 박스 1 점수 상세 가시성: 본문 대비·크기·줄간격 상향, 항목 구분선 */
 .result-details[open]{padding-bottom:18px}
@@ -2889,8 +2883,14 @@ body{
 .result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2);font-weight:500}
 .result-details .evidence b{color:var(--hr-ink)}
 .result-details .cause{margin-top:18px;padding-top:14px;border-top:1px solid var(--hr-line)}
+.result-details .hr-score-source{font-weight:700;font-size:14px;color:var(--hr-ink-2);margin:20px 0 0}
+.result-details .hr-score-source+.cause{margin-top:0;border-top:0}
+.hr-score-technical{margin-top:14px}
+.hr-score-technical summary{cursor:pointer;font-size:14px;font-weight:600;color:var(--hr-ink-2);padding:10px 0}
+.result-details .cause .hr-point{display:inline-block;padding:2px 8px;border-radius:99px;margin-right:7px;font-size:13px;color:#176638;background:#e2f4e7}
+.result-details .cause .hr-point[data-point="개선 여지"]{color:#993e14;background:#fce6dc}
 .result-details .cause-name{font-size:15.5px;color:var(--hr-ink)}
-.result-details .cause-pct{font-size:15.5px;color:var(--hr-ink);white-space:nowrap}
+.result-details .cause-pct{font-size:18px;color:var(--hr-ink);white-space:nowrap}
 .result-details .cause .evidence{margin-top:7px}
 .result-details .bar{background:var(--hr-gray-2);height:9px}
 .result-details .bar-fill{background:var(--hr-ink)}

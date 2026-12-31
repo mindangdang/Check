@@ -89,8 +89,8 @@ import {
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateContentSemantics,
-  readStoredContent, projectContent, hasContent, deriveTopFixesStatus,
-  adviceContext, rankFixes, ruleFixes, contentResultSchema,
+  readStoredContent, projectContent, hasContent, finalizeRecommendations,
+  adviceContext, ruleFixes, contentResultSchema,
   scoreContent, lunaContentSchema, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
   salvageLunaContent, applyContentExclusions, sanitizeExperimentalEvidence,
   type ContentResult, type VisionUsage,
@@ -3810,51 +3810,30 @@ export const Actions = {
             })),
           } };
         }
-        const { candidates, status, ...content } = raw.analysis;
-        const generated = candidates.length;
+        const generated = raw.analysis.recommendations.length;
         const semantic = validateContentSemantics({
-          ...content, status: status === "unassessable" ? status : "partial",
-          topFixes: candidates, topFixesStatus: deriveTopFixesStatus(candidates), potentialUnlocks: [],
-        }, trusted, true);
+          ...raw.analysis, status: raw.analysis.status === "unassessable" ? "unassessable" : "partial",
+        }, trusted);
         if (!semantic.ok) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        let analysis = semantic.analysis;
+        const analysis = applyContentExclusions(semantic.analysis, profile);
+        if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
-        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^topFixes\[\d+\]$/.test(i.path)).map(i => i.code);
+        const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^recommendations\[\d+\]$/.test(i.path)).map(i => i.code);
         if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };
-        if (analysis.status !== "unassessable") {
-          const capture = applyContentExclusions({
-            ...analysis, topFixes: analysis.topFixes.filter(f => f.region === "capture" || f.type === "capture"),
-          }, profile).topFixes;
-          analysis.cameraAnalysis.recommendations = [...new Set([
-            ...analysis.cameraAnalysis.recommendations, ...capture.flatMap(f => f.steps),
-          ])].slice(0, 6);
-          // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
-          const otherEvidence = applyContentExclusions({ ...analysis, topFixes: [] }, profile);
-          const requiredCandidates = hasContent(otherEvidence, experimental)
-            ? undefined : analysis.topFixes;
-          analysis.topFixes = rankFixes(
-            [...snapshot.rules, ...analysis.topFixes], trusted, profile, removed, requiredCandidates,
-          );
-          // region이 아닌 행동 category 기준 제외 필터(라벨 위장 포함).
-          // potentialUnlocks 입력은 위에서 []로 고정돼 신규 결과에 없다.
-          const beforeExclusions = analysis.topFixes.length;
-          analysis = applyContentExclusions(analysis, profile);
-          for (let i = analysis.topFixes.length; i < beforeExclusions; i++) {
-            removed.push("excluded_category");
-          }
-        }
+        // 제외 후 유효한 모델 근거가 없으면 Rule 후보만으로 성공시키지 않는다.
+        finalizeRecommendations(analysis, snapshot.rules, trusted, profile, removed);
         const issues: { code: string; path: string }[] = [];
         const result = validateContentResult({
           experimental, analysis, usage,
-          ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.topFixes.length },
+          ranking: { generated, rules: snapshot.rules.length, removed, selected: analysis.recommendations.length },
         }, trusted, issues);
         if (!result) return { result: null, cached: false, usage, failure: {
           stage: "final_validation", code: "VISION_INVALID_OUTPUT",
