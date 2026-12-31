@@ -484,15 +484,19 @@ describe("content-1.5.0 통합 추천", () => {
     const rescued = salvageProviderContent(raw, null)!;
     expect(rescued.experimental.categories.skin.level).toBeNull();
     expect(rescued.experimental.categories.harmony.level).toBe(7);
+    const vibe = { level: 7, scope: "vibe" as const, evidence: "턱선이 또렷해 보여." };
     const saved = readStoredContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      experimental: { categories: { ...raw.experimental.categories, vibe } },
       ranking: { generated: 0, selected: 0, rules: 0, removed: [] } })!;
     for (const guest of [false, true]) {
       const visible = projectContent(saved, null, guest);
       expect(contentResultSchema.safeParse(visible).success).toBe(true);
       expect(visible.experimental?.categories.skin).toMatchObject({ level: 9, evidence: "판단 근거가 부족해요." });
-      expect(visible.experimental?.categories.harmony.evidence).toBe(score.evidence);
+      expect(visible.experimental?.categories.harmony).toMatchObject({ ...score, scope: "harmony" });
+      expect(visible.experimental?.categories.vibe).toMatchObject({ ...vibe, scope: "mixed" });
     }
     expect(saved.experimental?.categories.skin.evidence).toBe(evidence);
+    expect(saved.experimental?.categories.vibe).toEqual(vibe);
   });
 
   test("Rule 측정 근거는 확인한 지표로 설명하고 실행 시간은 보존한다", () => {

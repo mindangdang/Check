@@ -1390,6 +1390,9 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
   const excluded = excludedActionCategories(profile);
   if (experimental) {
     for (const [key, category] of Object.entries(experimental.categories)) {
+      if (category.scope === key && !scopeConsistent(key, category.evidence)) {
+        category.scope = "mixed";
+      }
       if (!userEvidence(category.evidence) && !(category.level === null && userLimitation(category.evidence))) {
         category.evidence = "판단 근거가 부족해요.";
       }
