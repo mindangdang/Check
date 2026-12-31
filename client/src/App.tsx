@@ -379,7 +379,7 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
         <b>{CATEGORY_LABELS[cat]} · {Math.round(CATEGORY_WEIGHTS[cat] * 100)}%</b>
         <span> {catScore == null ? "평가 어려움" : `${Math.round(catScore)}점`}</span>
         {catScore != null && <ScoreBar score={catScore} />}
-        {value.evaluations.filter(e => e.categoryId === cat).map((e, i) => {
+        {value.evaluations.filter(e => e.categoryId === cat && e.status === "available").map((e, i) => {
           const label = METRIC_REGISTRY.find(m => m.metricId === e.metricId)?.label ?? e.metricId;
           const evidence = [...new Set([...e.observations, ...e.limitations]
             .map(t => t.trim()).filter(Boolean))].join(" · ");
@@ -387,8 +387,6 @@ function EvaluationDetails({ value }: { value: VNextAggregateResult }) {
             : <CauseBar key={e.metricId} name={label}
               pctText={`${Math.round(e.score)}점`} widthPct={e.score} tone={i}
               evidence={[e.provenance === "worker" ? "학습형 추정" : "기기 측정",
-                ...(Number.isFinite(e.reliability)
-                  ? [`신뢰도 ${Math.round(e.reliability * 100)}%`] : []),
                 ...(evidence ? [evidence] : [])].join(" · ")} />;
         })}
       </div>;
@@ -410,7 +408,7 @@ function ruleEvidence(display: DisplayResult, key: NeujohCategoryKey) {
   const metrics = (display.evaluation.adviceMetrics ?? []).filter(metric =>
     metric.categoryId === category && isNum(metric.score) &&
     METRIC_REGISTRY.some(def => def.metricId === metric.metricId && def.categoryId === category &&
-      def.source === metric.source && metric.visibility === "observed" && metric.featureRefs?.length &&
+      def.source === metric.source && def.status === "available" && metric.visibility === "observed" && metric.featureRefs?.length &&
       metric.featureRefs.every(ref => def.requiredFeatures.includes(ref))));
   return metrics.map(metric => {
     const label = ruleTopics[metric.metricId] ?? METRIC_REGISTRY.find(def => def.metricId === metric.metricId)!.label;

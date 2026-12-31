@@ -473,7 +473,8 @@ describe("content-1.5.0 통합 추천", () => {
     expect(validateContentResult({ analysis, ranking, experimental: empty })).toBeNull();
     const observation = { ...empty, categories: { ...empty.categories,
       skin: { level: null, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" } } };
-    expect(validateContentResult({ analysis, ranking, experimental: observation })?.analysis.status).toBe("partial");
+    // 관찰만 있고 유효 추천·채점 level이 없으면 성공 저장하지 않는다 (게스트 실행권 보호).
+    expect(validateContentResult({ analysis, ranking, experimental: observation })).toBeNull();
     expect(hasContent(analysis, result.experimental)).toBe(true);
   });
 
@@ -497,6 +498,36 @@ describe("content-1.5.0 통합 추천", () => {
     expect(salvageLunaContent({ ...raw, analysis: { ...raw.analysis, schemaVersion: "unknown" } })).toBeNull();
     const categories = { ...input.experimental.categories, harmony: { ...score, evidence: "근거 없음", improvement: "둥근 테도 써봐." } };
     expect(salvageLunaContent({ ...raw, experimental: { categories } })?.experimental.categories.harmony.level).toBeNull();
+  });
+
+  test("감사 잔여 결함: scope 대조·improvement 관련성·salvage 절단·제외 관찰 보존·어휘", () => {
+    // scope 자기신고가 근거 주제와 다르면 mixed로 강등, 무관 improvement 제거
+    const mismatched = { ...input, experimental: { categories: {
+      ...input.experimental.categories,
+      skin: { level: 6, scope: "skin", evidence: "앞머리가 눈썹을 덮고 있어.", improvement: "앞머리를 옆으로 넘겨봐." },
+      harmony: { level: 6, scope: "harmony", evidence: "양 볼의 피부 톤이 고르게 보여.", improvement: "앞머리를 옆으로 넘겨봐." },
+    } } };
+    const salvaged = salvageLunaContent(mismatched)!;
+    expect(salvaged.experimental.categories.skin.scope).toBe("mixed");
+    expect(salvaged.experimental.categories.harmony.scope).toBe("mixed");
+    expect(salvaged.experimental.categories.harmony.improvement).toBeNull();
+    // 제목 61자·steps 3개는 항목 전체를 버리지 않고 절단 구제
+    const long = { ...hair, title: "앞".repeat(61), steps: ["앞머리를 옆으로 넘겨봐.", "옆머리를 귀 뒤로 넘겨봐.", "잔머리를 정리해봐."] };
+    const rescued = salvageLunaContent({ ...input, analysis: { ...input.analysis, recommendations: [long] } })!;
+    expect(rescued.analysis.recommendations).toHaveLength(1);
+    expect(rescued.analysis.recommendations[0]!.title).toHaveLength(60);
+    expect(rescued.analysis.recommendations[0]!.steps).toHaveLength(2);
+    // 제외된 행동의 관찰은 근거 목록에 보존
+    const raw = lunaContentSchema.parse(input);
+    const semantic = validateContentSemantics({ ...raw.analysis, status: "partial" });
+    const filtered = applyContentExclusions(semantic.analysis, profile);
+    expect(filtered.currentStyle.evidence).toContain("눈썹 산이 높고 꼬리가 가늘어.");
+    // 정상 인과 어휘(푸석) 통과
+    const skin = { ...hair, region: "skin", category: "skin", title: "볼에 보습 얹어봐",
+      observation: "피부가 푸석해 보여.", steps: ["볼에 수분 크림을 얹어봐."],
+      recommendationReason: "푸석한 볼에 윤기가 돌아.", expectedVisualEffect: "피부가 매끈해 보여." };
+    const skinResult = salvageLunaContent({ ...input, analysis: { ...input.analysis, recommendations: [skin] } })!;
+    expect(skinResult.analysis.recommendations).toHaveLength(1);
   });
 });
 
