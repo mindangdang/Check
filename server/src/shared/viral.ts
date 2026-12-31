@@ -300,7 +300,7 @@ export function scoreContent(snapshot: EvaluationSnapshot, result: ContentResult
   });
   const scoring = representativeScore(snapshot.scoring?.ruleScore ?? snapshot.score, configVersion,
     scored ? {
-      score: scored.score, model,
+      score: scored.score, model, promptVersion: CONTENT_PROMPT_VERSION,
       status: !assessable ? "unassessable" : scored.complete ? "complete" : "partial",
     } : undefined);
   return { scored, scoring };

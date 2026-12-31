@@ -27,6 +27,7 @@ const errors: Record<string, string> = {
   UNCERTAIN: "ANALYSIS_UNCERTAIN: 분석 결과를 확인할 수 없어요. 기록을 확인해주세요.",
   FAILED: "VISION_FAILED: 이 요청의 분석이 종료됐어요. 기본 점수를 확인해주세요.",
   EXPIRED: "SNAPSHOT_EXPIRED: 평가 확인 시간이 지났어요. 다시 평가해주세요.",
+  PEER_BAND_LOCKED: "PEER_BAND_LOCKED: 연령대는 30일에 한 번만 바꿀 수 있어요.",
 };
 
 async function transition<T>(env: Env, principal: string, op: string, payload: object,

@@ -107,6 +107,7 @@ const ERROR_STATUS: Record<string, number> = {
   SNAPSHOT_EXPIRED: 409,
   VISION_INVALID_OUTPUT: 502,
   PAYLOAD_TOO_LARGE: 413,
+  PEER_BAND_LOCKED: 409,
 };
 
 /** 클라이언트에 메시지를 그대로 보여줘도 되는 알려진 오류 코드. */
