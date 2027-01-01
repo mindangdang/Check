@@ -87,7 +87,7 @@ import {
   type LongTermQuestionId,
 } from "./shared/longTerm";
 import {
-  adviceMetricContextHash, buildContentPrompt, challengeComparable, projectedContentSchema,
+  adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateNewContent, validateContentSemantics,
   readStoredContent, projectContent, hasContent, finalizeRecommendations,
   adviceContext, ruleFixes, contentResultSchema,
@@ -359,7 +359,7 @@ type ContentAttempt = {
   failure?: z.infer<typeof contentFailureSchema>;
 };
 const analysisResponseSchema = z.object({
-  analysis: projectedContentSchema.shape.analysis.nullable(),
+  analysis: contentAnalysisSchema.nullable(),
   evaluation: checkRecord.shape.evaluation,
   revision: z.number().int().nullable(),
   ranking: rankingSchema.nullable(),
@@ -3653,7 +3653,7 @@ export const Actions = {
   getContentAnalysis: defineAction({
     description: "저장된 측정의 분석만 조회한다. 사진이나 모델 호출은 사용하지 않는다.",
     request: z.object({ measurementId: z.string().min(8).max(80), revision: z.number().int().positive() }).strict(),
-    response: z.object({ analysis: projectedContentSchema.shape.analysis.nullable(),
+    response: z.object({ analysis: contentAnalysisSchema.nullable(),
       categories: contentResultSchema.shape.experimental.unwrap().shape.categories.nullable() }),
     async handler(ctx, args) {
       requireOwner(ctx);
@@ -3678,7 +3678,7 @@ export const Actions = {
     response: z.object({
       state: z.enum(["running", "completed", "failed", "cancelled", "uncertain"]),
       revision: z.number().nullable(),
-      result: z.union([projectedContentSchema, longtermComparisonRecord.shape.result]).nullable(),
+      result: z.union([contentResultSchema, longtermComparisonRecord.shape.result]).nullable(),
     }).nullable(),
     async handler(ctx, args) {
       requireOwner(ctx);

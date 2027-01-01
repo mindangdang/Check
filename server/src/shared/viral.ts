@@ -249,23 +249,27 @@ const ruleRecommendation = storedAnalysis.shape.topFixes.element.extend({
   source: z.literal("rule"), region: z.literal("skin"), timing: z.literal("now"),
   type: z.literal("styling"),
 });
+// 일반 근거 5개와 검증된 카드 관찰 최대 5개를 구제·저장·조회에서 함께 보존한다.
+const evidenceLimit = 10;
 const unifiedFields = storedFields.pick({
-  currentStyle: true, tags: true, styleRecommendations: true, cameraAnalysis: true, limitations: true,
+  tags: true, styleRecommendations: true, cameraAnalysis: true, limitations: true,
 }).extend({
+  currentStyle: storedFields.shape.currentStyle.extend({
+    evidence: z.array(text(200)).max(evidenceLimit).refine(items => items.slice(5).every(userEvidence)),
+  }),
   schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
   status: storedAnalysis.shape.status,
   facts: factList.optional(),
   recommendations: z.array(z.union([recommendation, ruleRecommendation])).max(5),
 });
-function checkUnifiedStatus(value: z.infer<typeof unifiedFields>, ctx: z.RefinementCtx) {
+const unifiedAnalysis = unifiedFields.superRefine((value, ctx) => {
   const count = value.recommendations.length;
   const invalid = value.status === "unassessable"
     ? count || value.facts?.length || value.tags.length || value.currentStyle.styleIds.length ||
       value.currentStyle.evidence.length || value.styleRecommendations.length
     : (value.status === "success") !== (count >= 3);
   if (invalid) ctx.addIssue({ code: "custom", path: ["status"], message: "inconsistent recommendations" });
-}
-const unifiedAnalysis = unifiedFields.superRefine(checkUnifiedStatus);
+});
 export const contentAnalysisSchema = z.union([unifiedAnalysis, storedAnalysis]);
 export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
 export type StyleRecommendation = z.infer<typeof unifiedAnalysis>["recommendations"][number];
@@ -385,17 +389,6 @@ export const contentResultSchema = z.object({
   usage: visionUsageSchema.optional(),
 }).strict();
 export type ContentResult = z.infer<typeof contentResultSchema>;
-
-// 조회 시에만 기존 근거 5개와 제외된 카드의 관찰 최대 5개를 함께 전달한다.
-const projectedEvidenceLimit = 10;
-const projectedAnalysis = unifiedFields.extend({
-  currentStyle: storedFields.shape.currentStyle.extend({
-    evidence: z.array(text(200)).max(projectedEvidenceLimit),
-  }),
-}).superRefine(checkUnifiedStatus);
-export const projectedContentSchema = contentResultSchema.extend({
-  analysis: z.union([projectedAnalysis, storedAnalysis]),
-});
 
 // SQLite와 PostgreSQL 모두 검증된 Luna 결과와 서버의 규칙 점수로만 확정한다.
 export function scoreContent(snapshot: EvaluationSnapshot, result: ContentResult, model: string, configVersion: string) {
@@ -606,7 +599,11 @@ export function validateContentSemantics(
   input: ContentAnalysis,
   context?: AdviceMetricContext | null,
 ): ContentSemanticResult {
-  return checkSemantics(input, context, false);
+  const result = checkSemantics(input, context, false);
+  if ("recommendations" in input && "recommendations" in result.analysis && result.analysis.status !== "unassessable") {
+    preserveDroppedObservations(result.analysis, input.recommendations);
+  }
+  return result;
 }
 
 function checkSemantics(
@@ -875,7 +872,7 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
     },
     limitations: limitationsFull,
   };
-  const { analysis } = validateContentSemantics(candidate, context);
+  const { analysis } = checkSemantics(candidate, context, false);
   if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
   // 행동이 거절되더라도 독립적으로 검증된 사진 관찰은 남긴다.
   for (const item of analysis.recommendations) observations.delete(item.observation);
@@ -883,7 +880,9 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
   for (const observation of observations) {
     if (!analysis.currentStyle.evidence.includes(observation)) analysis.currentStyle.evidence.push(observation);
   }
-  analysis.currentStyle.evidence = analysis.currentStyle.evidence.slice(0, 5);
+  const evidence = analysis.currentStyle.evidence;
+  analysis.currentStyle.evidence = [...evidence.slice(0, 5), ...evidence.slice(5).filter(userEvidence)]
+    .slice(0, evidenceLimit);
   analysis.styleRecommendations = analysis.styleRecommendations
     .filter((r, i, arr) => arr.findIndex((x) => x.styleId === r.styleId) === i).slice(0, 3);
   analysis.recommendations = analysis.recommendations.slice(0, 5);
@@ -1125,7 +1124,7 @@ export function salvageProviderContent(raw: unknown, profile: StylingProfile | n
     return [];
   }) : [];
   const current = isRecord(input.currentStyle) ? input.currentStyle : {};
-  const original = Array.isArray(current.evidence) ? current.evidence.filter(userEvidence) : [];
+  const original = Array.isArray(current.evidence) ? current.evidence.filter(userEvidence).slice(0, 5) : [];
   const categories = isRecord(raw.experimental) && isRecord(raw.experimental.categories)
     ? Object.fromEntries(Object.entries(raw.experimental.categories).map(([key, item]) =>
         [key, isRecord(item) && item.evidence !== faceFacts.middle.observation && (userEvidence(item.evidence) ||
@@ -1197,10 +1196,25 @@ export function allowedRecommendation(item: StyleRecommendation | Fix, profile: 
   ], { stepCategories: "stepCategories" in item ? item.stepCategories : undefined });
 }
 
+function preserveObservation(analysis: z.infer<typeof unifiedAnalysis>, observation: string | undefined) {
+  const evidence = analysis.currentStyle.evidence;
+  if (observation && evidence.length < evidenceLimit && !evidence.includes(observation)) {
+    evidence.push(observation);
+  }
+}
+
+function preserveDroppedObservations(analysis: z.infer<typeof unifiedAnalysis>, candidates: StyleRecommendation[]) {
+  const retained = new Set(analysis.recommendations.map(item => item.observation));
+  for (const fact of analysis.facts ?? []) retained.add(faceFacts[fact.id].observation);
+  for (const item of candidates) {
+    if ("source" in item || retained.has(item.observation) || isUnsafeText(item.observation)) continue;
+    preserveObservation(analysis, userEvidence(item.observation));
+  }
+}
+
 export function applyContentExclusions(
   input: ContentAnalysis,
   profile: StylingProfile | null,
-  evidenceLimit = 5,
 ): ContentAnalysis {
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
   const excluded = excludedActionCategories(profile);
@@ -1213,10 +1227,9 @@ export function applyContentExclusions(
       // 제외된 행동의 부위 관찰은 버리지 않고 근거 목록에 보존한다.
       const observation = item.observation?.trim();
       if (observation && hasEvidenceText(observation) &&
-          (userEvidence(observation) || !excludedAdviceText(observation, excluded)) &&
-          analysis.currentStyle.evidence.length < evidenceLimit &&
-          !analysis.currentStyle.evidence.includes(observation)) {
-        analysis.currentStyle.evidence.push(observation.slice(0, 200));
+          (userEvidence(observation) || !excludedAdviceText(observation, excluded))) {
+        preserveObservation(analysis, userEvidence(observation) ??
+          (analysis.currentStyle.evidence.length < 5 ? observation.slice(0, 200) : undefined));
       }
     }
     analysis.recommendations = kept;
@@ -1361,7 +1374,6 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
     const cleaned = structuredClone(analysis);
     if (!ranking || !canonicalOrder(analysis)) return null;
     const retired = analysis.recommendations.filter(retiredCard);
-    const extra: string[] = [];
     // 등록된 관리 행동이라도 단계가 일치하지 않으면 관찰 격리로 우회하지 않는다.
     if (analysis.recommendations.some(item => item.actions && !actionList.safeParse(item.actions).success &&
         !retiredCard(item))) return null;
@@ -1370,10 +1382,7 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
       if (!previous.ok || JSON.stringify(previous.analysis) !== JSON.stringify(analysis)) return null;
       cleaned.recommendations = cleaned.recommendations.filter(item => !retiredCard(item));
       for (const item of retired) {
-        const observation = userEvidence(item.observation);
-        if (!observation || cleaned.currentStyle.evidence.includes(observation) || extra.includes(observation)) continue;
-        if (cleaned.currentStyle.evidence.length < 5) cleaned.currentStyle.evidence.push(observation);
-        else extra.push(observation);
+        preserveObservation(cleaned, userEvidence(item.observation));
       }
     }
     filterMeasuredObservations(cleaned, context?.faceSpans);
@@ -1387,10 +1396,9 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
     // 신규 저장과 캐시는 계속 hasContent를 요구한다.
     const observationOnly = retired.some(item => !("source" in item)) && !hasContent(cleaned, restored.experimental);
     if (observationOnly) {
-      if (!cleaned.facts?.length && !cleaned.currentStyle.evidence.some(userEvidence) && !extra.length) return null;
+      if (!cleaned.facts?.length && !cleaned.currentStyle.evidence.some(userEvidence)) return null;
       if (!validEnvelope(restored, false) || !canonicalAnalysis(cleaned, context)) return null;
     } else if (!validateContentResult(restored, context)) return null;
-    cleaned.currentStyle.evidence.push(...extra);
     return restored;
   }
   if (stored.success && "topFixes" in stored.data.analysis) {
@@ -1449,7 +1457,7 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
   // 구 기록도 미검증 후보가 중복 판정에서 정상 후보를 가리지 않도록 먼저 거른다.
   const analysis = applyContentExclusions("topFixes" in input
     ? { ...input, currentStyle, topFixes: input.topFixes.filter(item => displayableCard(item, excluded)) }
-    : { ...input, currentStyle }, profile, projectedEvidenceLimit);
+    : { ...input, currentStyle }, profile);
   const camera = analysis.cameraAnalysis;
   camera.observations = camera.observations.filter(userEvidence);
   camera.limitations = camera.limitations.filter(userLimitation);
@@ -1461,11 +1469,7 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
   if ("recommendations" in analysis) {
     analysis.recommendations = analysis.recommendations.filter(item => {
       if (displayableCard(item, excluded, spans)) return true;
-      const observation = userEvidence(item.observation);
-      if (observation && analysis.currentStyle.evidence.length < projectedEvidenceLimit &&
-          !analysis.currentStyle.evidence.includes(observation)) {
-        analysis.currentStyle.evidence.push(observation);
-      }
+      preserveObservation(analysis, userEvidence(item.observation));
       return false;
     }).map(displayObservation);
     updateStatus(analysis);
@@ -1864,6 +1868,7 @@ export function finalizeRecommendations(
     if (parsed.success) candidates.push(parsed.data);
   }
   analysis.recommendations = rankRecommendations(candidates, context, profile, removed);
+  preserveDroppedObservations(analysis, candidates);
   updateStatus(analysis);
 }
 

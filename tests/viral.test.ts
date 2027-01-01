@@ -7,7 +7,7 @@ import {
   validateContentAnalysis, validateContentSemantics, CONTENT_SCHEMA_VERSION, lunaContentSchema,
   salvageLunaContent, validateContentResult, projectContent, finalizeRecommendations, recommendationsFor,
   type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
-  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema, projectedContentSchema,
+  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema, userAnalysis,
 } from "../server/src/shared/viral";
 import { faceFacts } from "../server/src/shared/faceFacts";
 import { verdictTextFor, verdictPoolFor, reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
@@ -559,6 +559,40 @@ describe("content-1.5.0 통합 추천", () => {
     }
   });
 
+  test("신규 응답에서 기존 근거 5개와 제외 또는 부분 구제된 카드의 관찰을 함께 저장한다", () => {
+    const context = { snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [] };
+    const prefs = { ...profile, excludedCategories: ["hair"], availableTimeSeconds: null };
+    const evidence = [faceFacts.red, faceFacts.eyeUp, faceFacts.neat, faceFacts.noseWidth, faceFacts.frame]
+      .map(fact => fact.observation);
+    const card = { region: "hair", category: "hair", observation: hair.observation, timing: "now",
+      estimatedSeconds: 30, confidence: "high", colorHex: null, limitations: null,
+      actions: [{ type: "sweepBangs", category: "hair" }] };
+    const payload = { ...input, analysis: { ...input.analysis, currentStyle: { styleIds: [], evidence },
+      recommendations: [card] } };
+    const invalid = { ...payload, analysis: { ...payload.analysis, recommendations: [{ ...card, actions: [] }] } };
+    const mismatched = { ...payload, analysis: { ...payload.analysis, recommendations: [
+      { ...card, observation: faceFacts.flat.observation },
+    ] } };
+    const cases = [
+      { provider: salvageProviderContent(invalid, prefs, context)!, profile: prefs, observation: hair.observation },
+      { provider: lunaProviderSchema.parse(payload), profile: prefs, observation: hair.observation },
+      { provider: lunaProviderSchema.parse(mismatched), profile: null, observation: faceFacts.flat.observation },
+    ];
+    for (const { provider, profile, observation } of cases) {
+      const raw = materializeContent(lunaProviderSchema.parse(provider));
+      const semantic = validateContentSemantics({ ...raw.analysis, status: "partial" }, context);
+      const analysis = userAnalysis(semantic.analysis, profile);
+      if (!("recommendations" in analysis)) throw new Error("expected unified");
+      expect(analysis.currentStyle.evidence).toEqual([...evidence, observation]);
+      expect(analysis.recommendations).toHaveLength(0);
+      const result = { ...raw, analysis,
+        ranking: { generated: raw.analysis.recommendations.length, selected: 0, rules: 0, removed: [] } };
+      const saved = validateNewContent(result, context, [], profile);
+      expect(saved).not.toBeNull();
+      expect(readStoredContent(saved, context)?.analysis).toEqual(analysis);
+    }
+  });
+
   test("원시 근거는 신규 level을 구제하지 않으며 저장된 점수와 원본은 보존한다", () => {
     const evidence = "양 볼의 피부 톤이 고르게 보여. rednessAreaRatio=0.27";
     const raw = { ...input, analysis: { ...input.analysis, recommendations: [] },
@@ -759,7 +793,7 @@ describe("content-1.5.0 통합 추천", () => {
     expect(projected.analysis.currentStyle.evidence).toEqual([
       ...evidence, ...recommendationsFor(restored.analysis).map(item => item.observation),
     ]);
-    expect(projectedContentSchema.safeParse(projected).success).toBe(true);
+    expect(contentResultSchema.safeParse(projected).success).toBe(true);
     const withCamera = { ...restored, analysis: { ...restored.analysis,
       cameraAnalysis: { ...restored.analysis.cameraAnalysis, recommendations: ["자연광에서 찍어봐."] } } };
     expect(projectContent(withCamera, prefs, true).analysis.cameraAnalysis.recommendations)
@@ -812,8 +846,11 @@ describe("content-1.5.0 통합 추천", () => {
     const full = { ...old, analysis: { ...old.analysis, currentStyle: { styleIds: [], evidence } } };
     const projected = projectContent(readStoredContent(full)!, null, true);
     expect(projected.analysis.currentStyle.evidence).toEqual([...evidence, towel.observation]);
-    expect(projectedContentSchema.safeParse(projected).success).toBe(true);
-    expect(validateContentResult(projected)).toBeNull();
+    expect(contentResultSchema.safeParse(projected).success).toBe(true);
+    expect(validateContentResult(projected)).not.toBeNull();
+    const tampered = { ...projected, analysis: { ...projected.analysis,
+      currentStyle: { styleIds: [], evidence: [...evidence, "얼굴을 마사지해봐."] } } };
+    expect(validateContentResult(tampered)).toBeNull();
     expect(full.analysis.currentStyle.evidence).toHaveLength(5);
     for (const invalid of [
       { ...towel, observation: faceFacts.red.observation },
