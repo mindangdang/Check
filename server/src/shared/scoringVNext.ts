@@ -104,7 +104,10 @@ export function explainMetric(e: MetricEvaluation): string | null {
 }
 
 export const SNAPSHOT_VERSION = "evaluation-1.0.0";
+import type { FaceSpans } from "./faceGeometry";
+
 export interface EvaluationSnapshot {
+  faceSpans?: FaceSpans;
   version: typeof SNAPSHOT_VERSION;
   scoring?: import("./vlmEngine").RepresentativeScore;
   analysisKey?: string;

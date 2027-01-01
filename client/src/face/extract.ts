@@ -65,7 +65,10 @@ export interface Landmark {
   z?: number;
 }
 
+import { measureSpans, type FaceSpans } from "../../../server/src/shared/faceGeometry";
+
 export interface Extraction {
+  faceSpans?: FaceSpans;
   faceCount: number;
   box?: { x0: number; x1: number; y0: number; y1: number };
   imgW?: number;
@@ -967,6 +970,11 @@ export function extractFeatures(
     shadowDiff,
     visual,
     measured,
+    faceSpans: measureSpans(index => {
+      const point = lm[index];
+      if (!point || !(point.x > 0 && point.x < 1 && point.y > 0 && point.y < 1)) return NaN;
+      return normIdx(index).y;
+    }, conditions),
     quality: { capture: captureQ, pose: poseQ, lighting: lightingQ, retakeReasons },
     conditions,
     skinMetrics,

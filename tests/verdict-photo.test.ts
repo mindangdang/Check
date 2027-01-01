@@ -38,7 +38,7 @@ describe("팩폭 사진 9개 분류 (저/중/고 × 남자용/여자용/공통)"
     expect(verdictPhotoTier(100)).toBe("high");
   });
 
-  const context = { reliableCapture: true, showLowMeme: true };
+  const context = { reliableCapture: true, showLowMeme: true, hasObservation: true };
   test("성별 풀: 남=남자용+공통, 여·미설정=공통만 (OD-01)", () => {
     const srcs = (tier: string, audiences: string[]) =>
       new Set(VERDICT_PHOTO_ENTRIES.filter((e) => e.tier === tier && audiences.includes(e.audience)).map((e) => e.src));
@@ -57,6 +57,7 @@ describe("팩폭 사진 9개 분류 (저/중/고 × 남자용/여자용/공통)"
       for (const gender of ["male", "female", null] as const) {
         expect(verdictPhotoFor(score, "m", gender)).toBeNull();
         expect(verdictPhotoFor(score, "m", gender, { ...context, reliableCapture: false })).toBeNull();
+        expect(verdictPhotoFor(score, "m", gender, { ...context, hasObservation: false, showLowMeme: false })).toBeNull();
         const photo = verdictPhotoFor(score, "m", gender, { ...context, showLowMeme: false });
         if (score < 50) expect(photo).toBeNull();
         else expect(photo).toBe(verdictPhotoFor(score, "m", gender, context));

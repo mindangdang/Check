@@ -35,13 +35,15 @@ export interface SharedAdvice {
   request: () => void;
 }
 
-// 게스트는 카드에서도 같은 무료 평가를 요청할 수 있다.
+// 대표 점수를 확정한 뒤에는 다음 촬영에서 AI 분석을 선택한다.
 function AdviceRequest({ advice }: { advice: SharedAdvice }) {
   if (advice.analysis) return null;
   if (advice.historical) return <p className="evidence" role="status">
     {advice.busy ? "저장된 분석을 불러오는 중이에요." : advice.error ?? "이 기록에 저장된 AI 분석이 없어요."}
   </p>;
-  if (!advice.available) return <p className="evidence">사진과 평가 기록이 준비되면 심화 분석을 요청할 수 있어요.</p>;
+  if (!advice.available) return <p className="evidence" role="status">
+    {advice.error ?? (advice.guestSpent ? "새 AI 분석은 로그인 후 이용할 수 있어요." : "다음 촬영 전에 AI 맞춤을 켜면 스타일도 분석해요.")}
+  </p>;
   if (advice.busy) return <p className="evidence" role="status">AI가 분석 중이에요…</p>;
   if (advice.error && !advice.guest) return <p role="alert">{advice.error}</p>;
   if (advice.guest) return <>

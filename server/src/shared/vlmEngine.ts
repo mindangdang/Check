@@ -18,12 +18,14 @@ export function ruleOnlyScore(ruleScore: number | null, configVersion: string,
     ruleScore, vlmScore: null, appliedWeights: { rule: 1, vlm: 0 },
     finalScore: ruleScore, scoringMode: "rule_only" as const,
     scoringVersion, configVersion,
-    vlmModel: null, rubricVersion: null, vlmStatus: "not_requested" as const,
+    vlmModel: null, rubricVersion: null, promptVersion: null,
+    vlmStatus: "not_requested" as const,
   };
 }
 
 export function representativeScore(ruleScore: number | null, configVersion: string,
-  vlm?: { score: number | null; model: string; status: "complete" | "partial" | "unassessable" }) {
+  vlm?: { score: number | null; model: string; promptVersion?: string | null;
+    status: "complete" | "partial" | "unassessable" }) {
   const base = ruleOnlyScore(ruleScore, configVersion + ":" + HYBRID_CONFIG.version);
   const vlmScore = vlm?.status === "complete" ? vlm.score : null;
   const hybrid = ruleScore != null && vlmScore != null && ruleScore >= 0 && ruleScore <= 100 &&
@@ -35,6 +37,8 @@ export function representativeScore(ruleScore: number | null, configVersion: str
     scoringMode: hybrid ? "hybrid" as const : "rule_only" as const,
     vlmModel: vlm?.model ?? null,
     rubricVersion: vlm ? VLM_RUBRIC_VERSION : null,
+    // 기록 생성 당시의 프롬프트 버전만 저장한다. 레거시 기록에 소급 지정하지 않는다.
+    promptVersion: vlm?.promptVersion ?? null,
     vlmStatus: vlm?.status ?? "not_requested" as const,
   };
 }
@@ -45,7 +49,8 @@ export type RepresentativeScore = ReturnType<typeof representativeScore>;
 export function scoringIdentity(scoring?: RepresentativeScore): string {
   if (!scoring) return "legacy";
   return JSON.stringify([scoring.scoringMode, scoring.scoringVersion, scoring.configVersion,
-    ...(scoring.scoringMode === "hybrid" ? [scoring.vlmModel, scoring.rubricVersion] : [])]);
+    ...(scoring.scoringMode === "hybrid"
+      ? [scoring.vlmModel, scoring.rubricVersion, scoring.promptVersion ?? null] : [])]);
 }
 
 export const LUNA_MODEL = "gpt-6-luna";

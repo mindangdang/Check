@@ -203,6 +203,11 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   // 의미 계약 중심: JSX 줄바꿈·클래스 순서·구현 문자열 차이는 실패로 보지 않는다.
   { file: "App.tsx", source: app, needle: "className=\"hr-verdict-photo\"", count: 1, why: "팩폭 사진 슬롯 — Owner 지시 2026-12-27 목업 SoT, 문구 자리 교체" },
   { file: "App.tsx", source: app, needle: 'className="hr-hero-verdict">{verdictOf(display)}', count: 1, why: "Owner A — 점수 바로 아래 밈 문구" },
+  { file: "App.tsx", source: app, needle: "얼굴 분석 완료 · 스타일 분석 중", count: 1, why: "Owner W2 확정 전 대기 상태" },
+  { file: "App.tsx", source: app, needle: "{display.score}<small>점</small>", count: 1, why: "Owner W2 확정 점수 직접 표시" },
+  { file: "App.tsx", source: app, needle: "얼굴 구간 측정 ·", count: 1, why: "Owner W4 검증된 구간 비교" },
+  { file: "Advisor.tsx", source: advisor, needle: "remaining.map(fact =>", count: 1, why: "Owner W4 추천과 중복되지 않는 관찰" },
+  { file: "Advisor.tsx", source: advisor, needle: "fact?.impression &&", count: 1, why: "Owner W4 시각적 인상" },
   { file: "App.tsx", source: app, needle: "rubricLevelTo100(item.level)", count: 1, why: "Owner B — 실제 Luna 항목별 점수" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },

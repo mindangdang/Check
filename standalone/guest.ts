@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { Actions } from "../server/src/actions";
-import { contentResultSchema, readStoredContent, projectContent } from "../server/src/shared/viral";
+import { contentResultSchema, readStoredContent, projectContent, adviceContext } from "../server/src/shared/viral";
 import { defineAction, z, type Ctx } from "./shims/space-sdk";
 
 const cookieName = "__Host-check-guest";
@@ -69,8 +69,8 @@ export const guestActions = {
         display, evaluation: check.shape.evaluation, result: z.unknown(),
       }).nullable().safeParse(settled ?? null);
       const data = parsed.success ? parsed.data : null;
-      const stored = readStoredContent(data?.result);
-      const result = stored && projectContent(stored, null, true);
+      const stored = readStoredContent(data?.result, data?.evaluation ? adviceContext(data.evaluation) : undefined);
+      const result = stored && projectContent(stored, null, true, data?.evaluation?.faceSpans);
       return {
         ...trial, binding: db.guest!.binding,
         recovered: data && result ? {

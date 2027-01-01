@@ -1,6 +1,9 @@
 import { hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
+import { faceFacts, factList, type Fact, type FactId } from "./faceFacts";
+import type { StylingProfile } from "./advisor";
+import { excludedActionCategories } from "./contentPolicy";
 import { CONFIG } from "./scoring";
 
 // 표현 구간만 바꾼다. 점수와 채점 근거는 호출자가 그대로 유지한다.
@@ -94,18 +97,42 @@ export const VERDICT_POOLS: Record<string, VerdictPool> = {
   },
 };
 
-// 기존 공개 레지스트리도 같은 중립 문구를 참조한다.
-export const MEME_VERDICTS: Record<string, string[]> = Object.fromEntries(
-  Object.entries(VERDICT_POOLS).map(([key, pool]) => [key, pool.common]),
-);
+// 승인 원문만 참조한다. 일반 반응은 구간과 대상에 맞는 항목이 있을 때만 사용한다.
+const conditional: Partial<Record<FactId, [string, "male" | "common", number]>> = {
+  neat: ["85-100", "male", 0],
+  bangs: ["70-84", "common", 0],
+  wide: ["70-84", "common", 2],
+  cover: ["70-84", "common", 1],
+  glare: ["55-69", "male", 0],
+  lipFlakes: ["40-54", "common", 3],
+};
 
-/** 구간·성별 풀 (공통 + 성별 전용). 성별 미확정이면 공통만. */
+function eligibleFacts(analysis: ContentAnalysis | null | undefined, profile?: StylingProfile | null) {
+  if (!analysis || !("facts" in analysis) || analysis.status === "unassessable" ||
+      analysis.cameraAnalysis.verdict === "insufficient_evidence") return [];
+  const excluded = excludedActionCategories(profile ?? null);
+  return (factList.safeParse(analysis.facts).data ?? []).filter(({ id, confidence }) => {
+    const { reaction }: Fact = faceFacts[id];
+    return confidence === "high" && reaction && !excluded.has(reaction.category) &&
+      (reaction.category !== "capture" || analysis.cameraAnalysis.verdict === "camera_likely");
+  });
+}
+
 export function verdictPoolFor(
-  score: number,
-  gender: VerdictGender | null | undefined,
+  score: number, gender: VerdictGender | null | undefined,
+  analysis?: ContentAnalysis | null, profile?: StylingProfile | null,
 ): string[] {
-  const pool = VERDICT_POOLS[verdictBandFor(score).key] as VerdictPool;
-  return gender === "male" || gender === "female" ? [...pool.common, ...pool[gender]] : [...pool.common];
+  const band = verdictBandFor(score).key;
+  const matched = eligibleFacts(analysis, profile).flatMap(({ id }) => {
+    const candidate = conditional[id];
+    if (!candidate) return [];
+    const [key, audience, index] = candidate;
+    if (key !== band || (audience === "male" && gender !== "male")) return [];
+    const text = VERDICT_POOLS[key]?.[audience][index];
+    const { reaction }: Fact = faceFacts[id];
+    return reaction?.direction === (band === "85-100" ? "positive" : "negative") && text ? [text] : [];
+  });
+  return matched.sort();
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */
@@ -148,6 +175,8 @@ export interface VerdictInput {
   measurementId?: string | null;
   /** 직전 측정의 문구. 같으면 다음 후보로 밀어 반복을 피한다. */
   previousText?: string | null;
+  analysis?: ContentAnalysis | null;
+  profile?: StylingProfile | null;
 }
 
 /**
@@ -159,7 +188,7 @@ export function verdictTextFor(input: VerdictInput): string {
   const band = verdictBandFor(input.score);
   // 촬영 신뢰도가 부족하면 밈 문구를 붙이지 않는다 (AI 중립 문구도 만들지 않음).
   if (input.reliableCapture === false) return "";
-  const pool = verdictPoolFor(input.score, input.gender);
+  const pool = verdictPoolFor(input.score, input.gender, input.analysis, input.profile);
   // 승인된 Owner 문구가 없는 구간·성별은 빈 문자열 (PENDING_OWNER).
   if (pool.length === 0) return "";
   const seed = `${input.measurementId ?? "legacy"}|${band.key}|${input.gender === "male" ? "male" : "common"}`;
@@ -195,6 +224,7 @@ function styleReaction(observation: string, region?: ContentRegion | InsightRegi
 // 반응과 요약은 같은 관찰을 쓰고, 기존 스타일 근거도 별도로 보존한다.
 export function verdictState(
   score: number, reliableCapture: boolean, analysis: ContentAnalysis | null, gender?: VerdictGender | null,
+  policy?: { profile: StylingProfile | null },
 ): { summary: string; reaction?: string; styleEvidence?: string; showLowMeme: boolean } {
   const observation = analysis?.currentStyle.evidence.find(text => hasEvidenceText(text) && !isUnsafeText(text));
   if (!reliableCapture || analysis?.status === "unassessable") {
@@ -204,10 +234,19 @@ export function verdictState(
       showLowMeme: false,
     };
   }
-  const neutral = { summary: observation ?? "오늘은 여기까지. 점수 상세도 봐봐.", showLowMeme: false };
+  const neutral = { summary: observation ?? "", showLowMeme: false };
   const band = verdictBandFor(score);
   if (!analysis || band.min >= 55) return neutral;
 
+  // 결과 화면에서는 구조화된 관찰만 쓴다. 종전 반응 분석은 구 기록 호환용이다.
+  if (policy || "facts" in analysis) {
+    const facts = eligibleFacts(analysis, policy?.profile);
+    const issue = facts.find(({ id }) => (faceFacts[id] as Fact).reaction?.direction === "negative");
+    if (!issue) return neutral;
+    const evidence = faceFacts[issue.id].observation;
+    return { summary: evidence, styleEvidence: observation === evidence ? undefined : observation,
+      showLowMeme: Math.round(score) < 50 };
+  }
   const camera = analysis.cameraAnalysis;
   const candidates = recommendationsFor(analysis).filter(f => f.confidence === "high").map(f => ({
     observation: f.observation, region: "type" in f && f.type === "capture" ? "capture" as const : f.region,
@@ -220,10 +259,14 @@ export function verdictState(
     if (!match) continue;
     const { reaction, evidence } = match;
     const strong = gender === "male" && "maleStrong" in reaction ? reaction.maleStrong : reaction.strong;
+    const text = band.min === 0 ? strong : reaction.deadpan;
+    const approved = Object.values(VERDICT_POOLS).some(pool =>
+      pool.common.includes(text) || (gender === "male" && pool.male.includes(text)));
+    if (!approved) continue;
     return {
       summary: evidence,
       styleEvidence: observation === evidence ? undefined : observation,
-      reaction: band.min === 0 ? strong : reaction.deadpan,
+      reaction: text,
       showLowMeme: Math.round(score) < 50,
     };
   }

@@ -1,5 +1,7 @@
+import { longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
+import { faceFacts, type Fact } from "../../server/src/shared/faceFacts";
 import { allowedStep } from "../../server/src/shared/styleActions";
-import { userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
+import { cardEvidence, userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
 // 숨은 느좋력 카드의 추천과 로컬 폴백. 피드백은 기존 카테고리 기준으로 전송한다.
 import { useState } from "react";
 import {
@@ -215,19 +217,21 @@ function RecommendationCard({
 }
 
 export interface StyleAdviceProps {
+  faceSpans?: FaceSpans;
   measurementId: string | null;
   localAdvice: AppearanceAdvice | null;
   profile?: StylingProfile | null;
   rules: StoredAnalysis["topFixes"] | null;
   stylingOnly: boolean;
   reaction?: { text: string; evidence: string };
+  scoreEvidence?: string[];
   onFeedback?: (category: string, kind: RecommendationFeedbackKind) => Promise<boolean>;
   onRecapture?: () => void;
   recaptureBusy?: boolean;
 }
 
 export function StyleAdvice({
-  measurementId, localAdvice, shared, rules, profile, stylingOnly, reaction, onFeedback, onRecapture, recaptureBusy = false,
+  measurementId, localAdvice, shared, rules, profile, stylingOnly, reaction, faceSpans, scoreEvidence = [], onFeedback, onRecapture, recaptureBusy = false,
 }: StyleAdviceProps & { shared: SharedAdvice }) {
   const aiAnalysis = shared.analysis;
   const legacy = aiAnalysis && "facialInsights" in aiAnalysis ? aiAnalysis : null;
@@ -242,16 +246,23 @@ export function StyleAdvice({
     const key = recommendationKey(f);
     const reason = "recommendationReason" in f ? f.recommendationReason : null;
     const limitations = "limitations" in f ? f.limitations : null;
-    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) || !displayableCard(f, excluded) ||
+    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) || !displayableCard(f, excluded, faceSpans) ||
         unsafeUnit([f.title, f.observation, ...steps, reason, f.expectedVisualEffect, limitations])) return [];
     seenFix.add(key);
     const colorHex = "timing" in f ? f.colorHex : sanitizeColorHex(f).colorHex;
-    return [{ ...f, observation: userEvidence(f.observation) ?? "", steps, reason, limitations: userLimitation(limitations), colorHex, later: "timing" in f && f.timing === "later", key }];
+    return [{ ...f, observation: cardEvidence(f.observation) ?? "", steps, reason, limitations: userLimitation(limitations), colorHex, later: "timing" in f && f.timing === "later", key }];
   });
   const insights = legacy?.facialInsights ?? [];
   const unlocks = insights.length ? [] : legacy?.potentialUnlocks ?? [];
   const shown = new Set(fixes.flatMap(f => [f.title, f.observation, ...f.steps, f.expectedVisualEffect])
     .map(normalizeActionText));
+  const facts: Fact[] = aiAnalysis && "facts" in aiAnalysis
+    ? (aiAnalysis.facts ?? []).filter(item => item.confidence === "high" &&
+        (item.id !== "middle" || longerMiddle(faceSpans))).map(item => faceFacts[item.id])
+    : [];
+  const displayed = new Set([...scoreEvidence, reaction?.evidence].map(text => normalizeActionText(text ?? "")));
+  const remaining = facts.filter(fact => fact.region !== "capture" &&
+    !displayed.has(normalizeActionText(fact.observation)) && !shown.has(normalizeActionText(fact.observation)));
   const keepDetail = (text: string | null | undefined): text is string =>
     !!text && !!userEvidence(text) && !shown.has(normalizeActionText(text));
   const local = !aiAnalysis && !rules?.length;
@@ -288,6 +299,11 @@ export function StyleAdvice({
       )}
 
       {reaction && <p className="hr-advice-reaction"><b>{reaction.text}</b> {userEvidence(reaction.evidence)}</p>}
+      {remaining.length > 0 && <div className="advice-context">
+        {remaining.map(fact => <p key={fact.observation}>
+          {fact.observation}{fact.impression && <> · 인상 {fact.impression}</>}
+        </p>)}
+      </div>}
       {fixes.map(f => {
         const seen = new Set([normalizeActionText(f.title)]);
         const unique = (value: string | null) => {
@@ -295,7 +311,8 @@ export function StyleAdvice({
           seen.add(normalizeActionText(value));
           return true;
         };
-        const observation = unique(f.observation) && reaction?.evidence !== f.observation;
+        const observation = unique(f.observation) && !displayed.has(normalizeActionText(f.observation));
+        const fact = facts.find(item => item.observation === f.observation && item.region === f.region);
         const steps = f.steps.filter(unique);
         const effect = [f.reason, f.expectedVisualEffect].filter(unique).join(" ");
         return (
@@ -304,6 +321,7 @@ export function StyleAdvice({
               title={f.title} seconds={f.estimatedSeconds} later={f.later} />
             <div className="hr-advice-txt">
               {observation && <p>{f.observation}</p>}
+              {fact?.impression && <p>인상 · {fact.impression}</p>}
               {steps.length === 1 ? <p>{steps[0]}</p> : steps.length > 1 &&
                 <ol className="advice-steps">{steps.map(step => <li key={step}>{step}</li>)}</ol>}
               {effect && <p className="advice-effect">{effect}</p>}

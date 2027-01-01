@@ -96,6 +96,7 @@ import {
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
+import { canCompareSpans, faceSpansSchema } from "./shared/faceGeometry";
 import { buildEvaluation, SNAPSHOT_VERSION, type EvaluationSnapshot } from "./shared/scoringVNext";
 const categoryScores = z.object({
   puffiness: z.number().min(0).max(100).nullable(),
@@ -392,7 +393,7 @@ async function savedContent(ctx: Ctx, evaluation: EvaluationSnapshot): Promise<C
   if (!hit) return null;
   const raw = parseJsonField(hit.result, null).value;
   const stored = readStoredContent(raw, adviceContext(evaluation));
-  return stored ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest) : null;
+  return stored ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest, evaluation.faceSpans) : null;
 }
 
 // 미저장 사진과 수정 후 재촬영은 원본 없이 서버 평가만 일시적으로 유지한다.
@@ -624,6 +625,18 @@ function parseRow(row: CheckRow): ParsedRow {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+  // 기존 레코드는 별도 확정 계약이 없었다. 새 평가만 서버의 대기 상태를 적용한다.
+  if (v3?.visionConsent !== true || record.evaluation?.analysisKey) {
+    if (record.visionStatus === "pending" || record.visionStatus === "running") {
+      record.visionStatus = record.evaluation?.analysisKey ? "ready" : "skipped";
+    }
+  }
+  if (record.evaluation?.faceSpans) {
+    const capture = captureConditionsSchema.safeParse(snap?.captureConditions);
+    if (!capture.success || !canCompareSpans(capture.data) || !faceSpansSchema.safeParse(record.evaluation.faceSpans).success) {
+      delete record.evaluation.faceSpans;
+    }
+  }
   return {
     record,
     overallQuality: qualitySummary?.overallQuality ?? row.confidence,
@@ -637,6 +650,51 @@ function parseRow(row: CheckRow): ParsedRow {
       corrupt,
     },
   };
+}
+
+function awaitingAnalysis(record: CheckRecordOut) {
+  return record.visionStatus === "pending" || record.visionStatus === "running";
+}
+
+function decisionExpired(row: CheckRow) {
+  const deadline = JSON.parse(row.snapshot!).v3.decisionDeadline;
+  return !Number.isFinite(deadline) || Date.now() >= deadline;
+}
+
+// PostgreSQL의 날짜별 upsert는 이전 티켓과 진행 중인 요청을 함께 폐기한다.
+// 같은 날짜에 재촬영하면 revision이 재사용될 수 있어 원본 행도 대조한다.
+async function settleRule(ctx: Ctx, row: CheckRow): Promise<CheckRecordOut | null> {
+  const record = parseRow(row).record;
+  if (!awaitingAnalysis(record)) return record;
+  const db = ctx.db<typeof schema>();
+  const saved = JSON.parse(row.snapshot!);
+  saved.v3.visionAnalysisStatus = "failed";
+  const patch = { snapshot: JSON.stringify(saved), revision: row.revision + 1, updatedAt: new Date() };
+  const original = and(
+    eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision),
+    eq(schema.checks.snapshot, row.snapshot!), eq(schema.checks.measurementId, row.measurementId!),
+  );
+  if (ctx.postgres) {
+    // 두 RPC 모두 같은 owner version·epoch를 검사하므로 대조 직후의 교체도 차단한다.
+    const [match] = await db.select({ id: schema.checks.id }).from(schema.checks).where(original);
+    if (!match) return null;
+  }
+  const [winner] = ctx.postgres
+    ? await db.insert(schema.checks).values({ ...row, ...patch })
+        .onConflictDoUpdate({ target: schema.checks.dateKey, set: patch }).returning()
+    : await db.update(schema.checks).set(patch).where(original).returning();
+  if (winner) {
+    ctx.invalidateQueries();
+    return parseRow(winner).record;
+  }
+  const [latest] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, row.measurementId!));
+  if (!latest) return null;
+  const current = parseRow(latest).record;
+  // SQLite에서 대기 → 실행 선점만 먼저 이루어진 경우 같은 revision을 다시 대조한다.
+  if (awaitingAnalysis(current) && latest.revision === row.revision && latest.snapshot !== row.snapshot) {
+    return settleRule(ctx, latest);
+  }
+  return awaitingAnalysis(current) ? null : current;
 }
 
 interface PersistedAnchor {
@@ -1433,12 +1491,13 @@ const evaluateCheck = defineAction({
         expectedBaselineRevision: z.number().int().min(0).optional(),
         forceReplace: z.boolean().optional(),
         captureConditions: captureConditionsSchema.optional(),
+        faceSpans: faceSpansSchema.optional(),
         /** 촬영 전 Vision 동의 여부 (snapshot 상태 기록용, payload hash 제외) */
         visionConsent: z.boolean().optional(),
         imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         visionImageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         preview: z.boolean().optional(),
-        expectedAnalysisKey: z.string().max(150).optional(),
+        expectedAnalysisKey: z.string().max(150).nullable().optional(),
       })
       .strict(),
     response: z.object({
@@ -1530,13 +1589,15 @@ const evaluateCheck = defineAction({
         visual: args.visual,
         quality: args.quality,
         captureConditions: args.captureConditions ?? null,
+        faceSpans: args.faceSpans,
         imageSha256: args.imageSha256,
         visionImageSha256: args.visionImageSha256,
       });
       const currentBaselineRevision = await ensureBaselineState(ctx);
       const principalId = ctx.viewer?.museId;
-      const issueTicket = async (record: Pick<CheckRecordOut, "id" | "revision" | "evaluation"> & { score: number | null }) => {
+      const issueTicket = async (record: Pick<CheckRecordOut, "id" | "revision" | "evaluation" | "visionStatus"> & { score: number | null }) => {
         const evaluation = record.evaluation;
+        if (record.visionStatus === "failed" || record.visionStatus === "cancelled") return undefined;
         if (!ctx.postgres || !principalId || !evaluation?.measurementId || !evaluation.imageSha256 ||
             evaluation.measurementId !== args.measurementId || evaluation.imageSha256 !== args.imageSha256 ||
             evaluation.visionImageSha256 !== args.visionImageSha256 || evaluation.score !== record.score) return undefined;
@@ -1545,7 +1606,7 @@ const evaluateCheck = defineAction({
       };
       // 저장할 분석의 식별자만 대조한다. 점수와 분석 본문은 서버 결과에서만 가져온다.
       const requireExpectedAnalysis = (evaluation?: EvaluationSnapshot | null) => {
-        if (args.expectedAnalysisKey && args.expectedAnalysisKey !== evaluation?.analysisKey) {
+        if (args.expectedAnalysisKey !== undefined && args.expectedAnalysisKey !== (evaluation?.analysisKey ?? null)) {
           fail("SNAPSHOT_CHANGED", "저장할 AI 분석을 확인할 수 없어요. 다시 저장해주세요.");
         }
       };
@@ -1635,6 +1696,7 @@ const evaluateCheck = defineAction({
         result, measured: args.measured, visual: args.visual,
         measurementId: args.measurementId, imageSha256: args.imageSha256,
       });
+      if (args.faceSpans && canCompareSpans(args.captureConditions)) evaluation.faceSpans = args.faceSpans;
       if (args.visionImageSha256) evaluation.visionImageSha256 = args.visionImageSha256;
       evaluation.rules = ruleFixes(evaluation, await loadStylingProfile(ctx), args.quality.lighting);
       evaluation.scoring = representativeScore(evaluation.score, CONFIG_VERSION);
@@ -1690,7 +1752,9 @@ const evaluateCheck = defineAction({
             vibe: null as number | null,
           },
           skinSubScores: result.skinSubScores,
-          visionAnalysisStatus: "skipped",
+          visionConsent: args.visionConsent,
+          visionAnalysisStatus: args.visionConsent && args.measurementId && !reuse && !args.preview ? "pending" : "skipped",
+          decisionDeadline: args.visionConsent && !reuse ? Date.now() + 65_000 : undefined,
           baselineComparison: {
             conditionScore: result.dailyConditionScore,
             categories: result.categories,
@@ -1761,7 +1825,9 @@ const evaluateCheck = defineAction({
           const key = previewKey(ctx, args.measurementId);
           rememberPreview(key, reuse ? previewEntry!.evaluation : evaluation, payloadHash, reuse);
         }
-        return parseRow({ ...values, score: finalScore!, id: 0, revision: 0, createdAt: new Date() }).record;
+        const candidate = parseRow({ ...values, score: finalScore!, id: 0, revision: 0, createdAt: new Date() }).record;
+        candidate.visionStatus = "skipped";
+        return candidate;
       };
       if (args.preview || finalScore == null) {
         const check = { ...preview(), score: finalScore };
@@ -2038,6 +2104,21 @@ const evaluateCheck = defineAction({
   });
 
 export const Actions = {
+  settleEvaluation: defineAction({
+    description: "분석 시간 초과 또는 실패 시 해당 평가의 확정 revision을 조회한다.",
+    request: z.object({ measurementId: z.string().min(8).max(80), revision: z.number().int().positive() }).strict(),
+    response: checkRecord.nullable(),
+    async handler(ctx, args) {
+      requireOwner(ctx);
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, args.measurementId));
+      if (!row || row.revision < args.revision) return null;
+      const record = parseRow(row).record;
+      if (!awaitingAnalysis(record)) return record;
+      if (row.revision !== args.revision) return null;
+      return settleRule(ctx, row);
+    },
+  }),
   listChecks: defineAction({
     description:
       "저장된 일별 얼굴 체크 기록을 dateKey 커서 페이지네이션으로 조회하고, 알림 설정과 anchor 기준선 정보를 함께 반환한다.",
@@ -2051,6 +2132,7 @@ export const Actions = {
       .strict(),
     response: z.object({
       checks: z.array(checkRecord),
+      pending: z.array(z.object({ measurementId: z.string(), revision: z.number(), dateKey: z.string() })).optional(),
       nextCursor: z.string().nullable(),
       totalCount: z.number(),
       settings: settingsShape,
@@ -2084,6 +2166,25 @@ export const Actions = {
         .orderBy(desc(schema.checks.dateKey))
         .limit(args.limit + 1);
       const page = rows.slice(0, args.limit);
+      const checks: CheckRecordOut[] = [];
+      const pending = [];
+      for (const row of page) {
+        const record = parseRow(row).record;
+        if (!awaitingAnalysis(record)) {
+          checks.push(record);
+          continue;
+        }
+        const status = ctx.postgres && !decisionExpired(row)
+          ? await ctx.postgres.status("content:" + row.measurementId) : null;
+        if (decisionExpired(row) || (status && ["failed", "uncertain", "cancelled"].includes(status.state))) {
+          const final = await settleRule(ctx, row);
+          if (final) {
+            checks.push(final);
+            continue;
+          }
+        }
+        pending.push({ measurementId: row.measurementId!, revision: row.revision, dateKey: row.dateKey });
+      }
       const [countRow] = await db
         .select({ n: sql<number>`count(*)` })
         .from(schema.checks)
@@ -2096,7 +2197,7 @@ export const Actions = {
       const baselineRevision = await ensureBaselineState(ctx);
       return {
         baselineRevision,
-        checks: page.map((r) => parseRow(r).record),
+        checks, pending,
         nextCursor:
           rows.length > args.limit ? (page[page.length - 1]?.dateKey ?? null) : null,
         totalCount: countRow?.n ?? 0,
@@ -2235,7 +2336,7 @@ export const Actions = {
           .orderBy(desc(schema.checks.dateKey))
           .limit(100);
         if (!rows.length) break;
-        all.push(...rows.map((r) => parseRow(r).record));
+        all.push(...rows.map((r) => parseRow(r).record).filter(record => !awaitingAnalysis(record)));
         cursor = rows[rows.length - 1]?.dateKey;
         if (rows.length < 100) break;
       }
@@ -2267,9 +2368,10 @@ export const Actions = {
               checks: all,
               contentAnalyses: (await db.select().from(schema.contentAnalyses)).map(r => {
                 const raw = parseJsonField(r.result, null).value;
-                const saved = readStoredContent(raw);
+                const evaluation = all.find(c => c.evaluation?.analysisKey === r.cacheKey)?.evaluation;
+                const saved = readStoredContent(raw, evaluation ? adviceContext(evaluation) : undefined);
                 return { cacheKey: r.cacheKey, createdAt: r.createdAt,
-                  ...(saved ? projectContent(saved, profile) : { analysis: null }) };
+                  ...(saved ? projectContent(saved, profile, false, evaluation?.faceSpans) : { analysis: null }) };
               }),
               canonicalInferenceResults: canonicalRows.map((r) => ({
                 measurementId: r.measurementId,
@@ -3584,9 +3686,13 @@ export const Actions = {
       if (!status) return null;
       if (status.result == null) return { ...status, result: null };
       if (args.key.startsWith("content:")) {
-        const stored = readStoredContent(status.result);
+        const db = ctx.db<typeof schema>();
+        const id = args.key.slice("content:".length);
+        const [row] = await db.select().from(schema.checks).where(eq(schema.checks.measurementId, id));
+        const evaluation = row ? parseRow(row).record.evaluation : (await ctx.postgres?.preview(id))?.settled?.evaluation;
+        const stored = readStoredContent(status.result, evaluation ? adviceContext(evaluation) : undefined);
         return { ...status, result: stored
-          ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest) : null };
+          ? projectContent(stored, await loadStylingProfile(ctx), !!ctx.postgres?.guest, evaluation?.faceSpans) : null };
       }
       const record = longtermComparisonRecord.shape.result.safeParse(status.result);
       if (!record.success) return { ...status, result: null };
@@ -3637,8 +3743,18 @@ export const Actions = {
       if (!check && !pending) {
         return fail("SNAPSHOT_CHANGED", "미저장 평가를 다시 확인해주세요.");
       }
-      const snapshot = pending?.settled?.evaluation ??
-        (check ? parseRow(check).record.evaluation : pending?.evaluation);
+      const record = check && parseRow(check).record;
+      const snapshot = pending?.settled?.evaluation ?? (record ? record.evaluation : pending?.evaluation);
+      if (check && record && !snapshot?.analysisKey) {
+        const v3 = JSON.parse(check.snapshot!).v3;
+        if (v3?.visionConsent === false || record.visionStatus === "failed" || record.visionStatus === "cancelled") {
+          return fail("SNAPSHOT_CHANGED", "이미 확정된 평가예요.");
+        }
+        if (awaitingAnalysis(record) && decisionExpired(check)) {
+          await settleRule(ctx, check);
+          return fail("SNAPSHOT_CHANGED", "분석 시간이 끝났어요.");
+        }
+      }
       if (!snapshot || snapshot.measurementId !== args.measurementId ||
           (snapshot.visionImageSha256 ?? snapshot.imageSha256) !== photoHash || (check && snapshot.score !== check.score)) {
         return fail("SNAPSHOT_MISMATCH", "사진의 평가 결과를 확인해주세요.");
@@ -3675,7 +3791,7 @@ export const Actions = {
           }
           const preview = readStoredContent(pending?.settled?.result, trusted);
           const stored = check ? await savedContent(ctx, snapshot)
-            : preview && projectContent(preview, profile, !!ctx.postgres?.guest);
+            : preview && projectContent(preview, profile, !!ctx.postgres?.guest, trusted.faceSpans);
           if (!stored) return fail("SNAPSHOT_CHANGED", "저장된 분석을 확인해주세요.");
           return stored;
         }
@@ -3694,6 +3810,10 @@ export const Actions = {
         if (pending?.settled && !snapshot.analysisKey) {
           return fail("SNAPSHOT_CHANGED", "이미 확정된 평가가 있어요.");
         }
+        if (check && record && awaitingAnalysis(record) && decisionExpired(check)) {
+          await settleRule(ctx, check);
+          return fail("SNAPSHOT_CHANGED", "분석 시간이 끝났어요.");
+        }
         if (result && scoring && !snapshot.analysisKey) {
           finalized = { ...snapshot, score: scoring.finalScore, scoring, analysisKey: cacheKey };
           if (ctx.postgres && reservation) {
@@ -3703,6 +3823,7 @@ export const Actions = {
           } else if (check) {
             const saved = JSON.parse(check.snapshot!);
             saved.evaluation = finalized;
+            if (saved.v3?.visionConsent) saved.v3.visionAnalysisStatus = "ready";
             saved.scoringSnapshot.finalScore = finalized.score;
             const [updated] = await db.batch([
               db.update(schema.checks).set({
@@ -3730,7 +3851,8 @@ export const Actions = {
           committing = true;
           await ctx.postgres.finish(reservation, null, usage, !usage?.providerStatus);
         }
-        const visible = result && projectContent(result, profile, !!ctx.postgres?.guest);
+        if (!result && check && record && awaitingAnalysis(record)) await settleRule(ctx, check);
+        const visible = result && projectContent(result, profile, !!ctx.postgres?.guest, trusted.faceSpans);
         const experimental = visible?.experimental;
         return {
           analysis: visible?.analysis ?? null, cached, failure: failure ?? null,
@@ -3767,6 +3889,16 @@ export const Actions = {
         const cached = await readCached();
         assertLive();
         if (cached) return { result: cached, cached: true };
+        if (!ctx.postgres && check && record && awaitingAnalysis(record)) {
+          if (record.visionStatus !== "pending") return fail("SNAPSHOT_CHANGED", "분석이 진행 중이에요.");
+          const saved = JSON.parse(check.snapshot!);
+          saved.v3.visionAnalysisStatus = "running";
+          const [claimed] = await db.update(schema.checks).set({ snapshot: JSON.stringify(saved) })
+            .where(and(eq(schema.checks.id, check.id), eq(schema.checks.revision, check.revision),
+              eq(schema.checks.snapshot, check.snapshot!))).returning();
+          if (!claimed) return fail("SNAPSHOT_CHANGED", "다른 요청이 먼저 처리됐어요.");
+          check.snapshot = claimed.snapshot;
+        }
         const claim = async () => {
           if (!ctx.postgres || !ticket) return;
           if (ctx.requestSignal?.aborted) fail("SNAPSHOT_CHANGED", "요청이 취소됐어요.");
@@ -3798,7 +3930,7 @@ export const Actions = {
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
           const provider = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile),
+            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile, trusted),
           });
           raw = materializeContent(provider);
         } catch (error) {
@@ -3820,7 +3952,7 @@ export const Actions = {
           providerStatus: usage?.providerStatus ?? null,
           issues: semantic.issues.map(({ code, path }) => ({ code, path })),
         } };
-        const analysis = userAnalysis(semantic.analysis, profile);
+        const analysis = userAnalysis(semantic.analysis, profile, trusted.faceSpans);
         if (!("recommendations" in analysis)) throw new Error("unexpected legacy content");
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
@@ -3850,6 +3982,9 @@ export const Actions = {
       contentFlights.set(flightKey, run);
       try {
         return await run;
+      } catch (error) {
+        if (check && record && awaitingAnalysis(record)) await settleRule(ctx, check);
+        throw error;
       } finally {
         contentFlights.delete(flightKey);
       }
@@ -3871,7 +4006,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [row] = args.measurementId ? await db.select().from(schema.checks)
         .where(eq(schema.checks.measurementId, args.measurementId)) : [];
-      if (!row || row.score !== args.score || parseRow(row).record.evaluation?.canonical?.partial) {
+      if (!row || awaitingAnalysis(parseRow(row).record) || row.score !== args.score || parseRow(row).record.evaluation?.canonical?.partial) {
         fail("SNAPSHOT_MISMATCH", "저장된 대표 점수로 대결을 시작해주세요.");
       }
       const token = [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -3942,7 +4077,7 @@ export const Actions = {
       requireOwner(ctx);
       const [challenger] = args.measurementId ? await db.select().from(schema.checks)
         .where(eq(schema.checks.measurementId, args.measurementId)) : [];
-      if (!challenger || challenger.score !== args.score || parseRow(challenger).record.evaluation?.canonical?.partial) {
+      if (!challenger || awaitingAnalysis(parseRow(challenger).record) || challenger.score !== args.score || parseRow(challenger).record.evaluation?.canonical?.partial) {
         fail("SNAPSHOT_MISMATCH", "저장된 대표 점수로 대결에 참여해주세요.");
       }
       const [row] = await db.select().from(schema.viralChallenges).where(eq(schema.viralChallenges.tokenHash, tokenHash));
@@ -4039,7 +4174,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.checks)
         .where(and(gte(schema.checks.dateKey, `${args.month}-01`), lte(schema.checks.dateKey, `${args.month}-31`)));
-      return { wrapped: monthlyWrapped(rows.map((r) => ({
+      return { wrapped: monthlyWrapped(rows.filter(r => !awaitingAnalysis(parseRow(r).record)).map((r) => ({
         dateKey: r.dateKey, score: r.score, modelVersion: r.modelVersion,
         scoringIdentity: scoringIdentity(parseRow(r).record.evaluation?.scoring),
       })), args.month) };

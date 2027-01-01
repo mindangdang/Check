@@ -35,6 +35,7 @@ import {
   visionConfigFromEnv,
 } from "../standalone/vision";
 import * as schema from "../server/src/schema";
+import { records } from "../standalone/postgres/records";
 
 const TOKEN = "test-staging-token-0123456789";
 const migrationsDir = join(import.meta.dir, "..", "drizzle");
@@ -297,6 +298,112 @@ describe("SEC-05/RT-03 Vision", () => {
       }
     }
     expect(calls).toBe(1);
+  });
+
+  test.each(["measurement_id", "snapshot"])("W2 PostgreSQL 같은 revision에서 %s 변경 시 확정 거부", async field => {
+    const { db, sqlite } = openUserDb(mkdtempSync(join(tmpdir(), "oemo-vision-")), migrationsDir, "vision-user");
+    const ctx = {
+      viewer: { isOwner: true, museId: "vision-user" }, db: () => db, invalidateQueries: () => {},
+    } as any;
+    const { check } = await Actions.evaluateCheck.handler(ctx, saveArgs({ visionConsent: true }));
+    const original = sqlite.query("SELECT * FROM checks").get() as Record<string, unknown>;
+    // 최초 조회 직후 같은 날짜·revision의 행이 바뀐다. 각 조건을 독립적으로 검사한다.
+    const replaced = { ...original, [field]: field === "measurement_id" ? "new-measurement" : original.snapshot + " " };
+    let current = original;
+    const pg = records(async operations => operations.map(op => {
+      expect(op.mode).toBe("select");
+      const matches = op.filters.every(filter => current[filter.column] === filter.value);
+      const rows = matches ? [current] : [];
+      current = replaced;
+      return rows;
+    }));
+    const result = await Actions.settleEvaluation.handler({ ...ctx, postgres: { db: pg }, db: () => pg }, {
+      measurementId: check.measurementId!, revision: check.revision,
+    });
+    expect(result).toBeNull();
+  });
+
+  test.each(["timeout", "hybrid", "expired", "off", "withdraw"])("W2 저장 후 재조회와 확정 경합 %s", async order => {
+    const { db } = openUserDb(mkdtempSync(join(tmpdir(), "oemo-vision-")), migrationsDir, "vision-user");
+    let calls = 0;
+    let started!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const ctx = {
+      viewer: { isOwner: true, museId: "vision-user" }, db: () => db, invalidateQueries: () => {},
+      inference: {
+        modelIdentity: "gpt-6-luna",
+        complete: async () => {
+          calls++;
+          started();
+          await gate;
+          const evidence = "눈썹과 안경 윗선이 나란해 보여.";
+          return {
+            analysis: {
+              schemaVersion: "content-1.5.0", status: "assessable", recommendations: [],
+              currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
+              cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
+            },
+            experimental: { categories: {
+              harmony: { level: 7, evidence, scope: "harmony" },
+              skin: { level: 9, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" },
+              styling: { level: 7, evidence, scope: "styling" },
+              vibe: { level: 7, evidence, scope: "mixed" },
+            } },
+          };
+        },
+      },
+    } as any;
+    const dataBase64 = "/9j/" + "x".repeat(200);
+    const measurementId = "measure-w2-" + order;
+    const args = { consent: true as const, measurementId, image: { dataBase64, mimeType: "image/jpeg" } };
+    const input = saveArgs({ measurementId, visionConsent: order !== "off",
+      imageSha256: sha256Hex(Uint8Array.from(atob(dataBase64), c => c.charCodeAt(0))) });
+    const { check } = await Actions.evaluateCheck.handler(ctx, input);
+    const list = () => Actions.listChecks.handler({ ...ctx }, { limit: 60 });
+    const settle = () => Actions.settleEvaluation.handler(ctx, { measurementId, revision: check.revision });
+    if (order === "off") {
+      expect((await list()).checks).toEqual([{ ...check, score: check.score! }]);
+      await expect(Actions.analyzeContent.handler(ctx, args)).rejects.toThrow();
+      expect(calls).toBe(0);
+      return;
+    }
+    expect((await list()).checks).toEqual([]);
+    expect((await list()).pending).toMatchObject([{ measurementId, revision: check.revision }]);
+    if (order === "expired") {
+      const [row] = await db.select().from(schema.checks);
+      const snapshot = JSON.parse(row.snapshot!);
+      snapshot.v3.decisionDeadline = 0;
+      await db.update(schema.checks).set({ snapshot: JSON.stringify(snapshot) });
+    } else {
+      const run = () => Actions.analyzeContent.handler(ctx, args);
+      const requests = Promise.allSettled([run(), run()]);
+      await Promise.race([entered, requests.then(() => { throw new Error("모델 호출 전에 종료됐어요."); })]);
+      expect((await list()).checks).toEqual([]);
+      if (order === "timeout") expect((await settle())?.visionStatus).toBe("failed");
+      if (order === "withdraw") await Actions.cancelVisionAnalysis.handler(ctx, { measurementId });
+      release();
+      const results = await requests;
+      expect(results.map(r => r.status)).toEqual(Array(2).fill(order === "hybrid" ? "fulfilled" : "rejected"));
+    }
+    const final = (await list()).checks[0]!;
+    expect(final.revision).toBe(check.revision + 1);
+    expect(!!final.evaluation?.analysisKey).toBe(order === "hybrid");
+    expect(await settle()).toEqual(final);
+    expect((await Actions.evaluateCheck.handler(ctx, input)).check).toEqual(final);
+    if (order !== "hybrid") {
+      expect(final.score).toBe(check.score!);
+      await expect(Actions.analyzeContent.handler(ctx, args)).rejects.toThrow();
+    }
+    expect(calls).toBe(order === "expired" ? 0 : 1);
+    if (order === "hybrid") {
+      await Actions.cancelVisionAnalysis.handler(ctx, { measurementId });
+      const restored = (await list()).checks[0]!;
+      expect(restored.score).toBe(check.score!);
+      expect(restored.revision).toBe(final.revision + 1);
+      expect(restored.evaluation?.analysisKey).toBeUndefined();
+    }
   });
 
   test("일일/전역 캡은 시도 단위로 기록된다", () => {
