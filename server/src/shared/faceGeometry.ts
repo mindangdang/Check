@@ -10,18 +10,20 @@ export const faceSpansSchema = z.object({
 export type FaceSpans = z.infer<typeof faceSpansSchema>;
 
 export function canCompareSpans(c?: CaptureConditions) {
-  return !!c && inPreferredZone(c) && (c.landmarkStability ?? 0) >= 0.8 &&
+  return !!c && !c.clipped && inPreferredZone(c) && (c.landmarkStability ?? 0) >= 0.8 &&
     (c.clipRatio ?? 1) === 0 && c.occlusion < 0.2 && c.mouthOpen < 0.15;
 }
 
 export function measureSpans(y: (index: number) => number, conditions: CaptureConditions) {
   if (!canCompareSpans(conditions)) return;
   const top = y(10);
-  const brow = (y(105) + y(334)) / 2;
+  const left = y(105);
+  const right = y(334);
+  const brow = (left + right) / 2;
   const base = y(2);
   const chin = y(152);
   const length = chin - top;
-  if (!(length > 0)) return;
+  if (!(top < Math.min(left, right) && Math.max(left, right) < base && base < chin)) return;
   const result = faceSpansSchema.safeParse({
     upper: (brow - top) / length, middle: (base - brow) / length, lower: (chin - base) / length,
   });
@@ -41,6 +43,7 @@ export function spanObservation(value?: FaceSpans) {
   const min = Math.min(upper, middle, lower);
   if (max - min < 0.05) return "상·중·하안부 길이가 비슷해 보여.";
   if (longerMiddle(result.data)) return "중안부(눈썹~코 밑)가 상안부와 하안부보다 길어 보여.";
+  if (max === middle) return;
   const labels = ["상안부", "중안부", "하안부"];
   const spans = [upper, middle, lower];
   const longest = labels[spans.indexOf(max)];

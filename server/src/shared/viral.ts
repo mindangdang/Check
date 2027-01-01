@@ -1,6 +1,6 @@
 import { actionGuide, actionList, actionForStep, allowedImprovement, allowedStep, describeActions,
   factActions, legacyActions, legacyDisplay, validActions } from "./styleActions";
-import { captureTips, observationGuide, userEvidence, userLimitation } from "./userEvidence";
+import { cardEvidence, captureTips, observationGuide, userEvidence, userLimitation } from "./userEvidence";
 import { CHECK_TONE, STYLE_OBSERVATION_TONE } from "./tone";
 // Viral Content & Social Growth — deterministic content layer + registries.
 // VLM의 시각 관찰과 평가 수준을 검증하고 추천 후보를 정렬한다.
@@ -334,7 +334,7 @@ export const lunaProviderSchema = z.object({
   }
   for (const item of analysis.recommendations) {
     if (!item.actions.length || item.category !== item.actions[0]!.category ||
-        !userEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
+        !cardEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
         (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
   }
   for (const c of Object.values(experimental.categories)) {
@@ -676,16 +676,7 @@ function checkSemantics(
       analysis.tags = [];
       analysis.currentStyle = { styleIds: [], evidence: [] };
     }
-    // 측정에 의존하는 관찰은 모델 선언만으로 인정하지 않는다.
-    const measured = longerMiddle(context?.faceSpans);
-    if (analysis.facts) {
-      analysis.facts = analysis.facts.filter(fact => fact.id !== "middle" || measured);
-    }
-    if (!measured) {
-      analysis.currentStyle.evidence = analysis.currentStyle.evidence.filter(text => text !== faceFacts.middle.observation);
-      analysis.cameraAnalysis.observations = analysis.cameraAnalysis.observations.filter(text => text !== faceFacts.middle.observation);
-      analysis.styleRecommendations = analysis.styleRecommendations.filter(item => item.reason !== faceFacts.middle.observation);
-    }
+    filterMeasuredObservations(analysis, context?.faceSpans);
     // 후보 검증에서는 순서와 중복을 유지한다. 제외·시간 조건을 통과한 후보만 비교한다.
     analysis.recommendations = analysis.recommendations.flatMap((item, i) => {
       const path = `recommendations[${i}]`;
@@ -693,10 +684,7 @@ function checkSemantics(
       const reason = "recommendationReason" in item ? item.recommendationReason : undefined;
       const limitations = "limitations" in item ? item.limitations : undefined;
       if (unsafe(path, item.title, item.observation, ...item.steps, reason, item.expectedVisualEffect, limitations)) return [];
-      const fact = factFor(item.observation);
-      const grounded = analysis.facts?.some(f => f.confidence === "high" && faceFacts[f.id] === fact);
-      const needsFact = item.observation === faceFacts.middle.observation || item.actions?.some(action => factActions.has(action.type));
-      if (!validRecommendation(item) || (needsFact && !grounded)) {
+      if (!validRecommendation(item) || !groundedCard(item, analysis.facts, context?.faceSpans)) {
         warn("FIELD_SALVAGED", path, "missing or inconsistent evidence");
         return [];
       }
@@ -940,19 +928,7 @@ export function validateContentAnalysis(
     failureIssues?.push({ code: "invalid_semantics", path: "analysis" });
     return null;
   }
-  if ("recommendations" in parsed.data) {
-    const seen = new Set<string>();
-    const modelMethods = new Set(parsed.data.recommendations.filter(item => !("source" in item))
-      .map(item => methodSignature(item.region, item.steps.join(" "))));
-    let later = false;
-    for (const item of parsed.data.recommendations) {
-      const key = recommendationKey(item);
-      if (seen.has(key) || (later && item.timing === "now") ||
-          ("source" in item && modelMethods.has(key))) return null;
-      later = item.timing === "later";
-      seen.add(key);
-    }
-  }
+  if ("recommendations" in parsed.data && !canonicalOrder(parsed.data)) return null;
   if (!hasContent(parsed.data, experimental)) {
     failureIssues?.push({ code: "empty_content", path: "analysis" });
     return null;
@@ -1103,7 +1079,7 @@ export function salvageProviderContent(raw: unknown, profile: StylingProfile | n
   const evidence: string[] = [];
   const recommendations = Array.isArray(input.recommendations) ? input.recommendations.flatMap(item => {
     if (!isRecord(item)) return [];
-    const observation = userEvidence(item.observation);
+    const observation = cardEvidence(item.observation);
     if (!observation) return [];
     const parsed = providerRecommendation.safeParse({
       ...item, estimatedSeconds: item.timing === "now" && typeof item.estimatedSeconds === "number" &&
@@ -1143,6 +1119,32 @@ export function salvageProviderContent(raw: unknown, profile: StylingProfile | n
  * 행동만 제거하고 부위 관찰(facialInsights)과 촬영 조언(cameraAnalysis)은
  * 유지한다. TOP3와 같은 방법의 insight는 관찰만 남기고 방법을 생략한다.
  */
+function canonicalOrder(analysis: z.infer<typeof unifiedAnalysis>) {
+  const seen = new Set<string>();
+  const modelMethods = new Set(analysis.recommendations.filter(item => !("source" in item))
+    .map(item => methodSignature(item.region, item.steps.join(" "))));
+  let later = false;
+  for (const item of analysis.recommendations) {
+    const key = recommendationKey(item);
+    if (seen.has(key) || (later && item.timing === "now") ||
+        ("source" in item && modelMethods.has(key))) return false;
+    later = item.timing === "later";
+    seen.add(key);
+  }
+  return true;
+}
+
+function filterMeasuredObservations(analysis: z.infer<typeof unifiedAnalysis>, spans?: FaceSpans) {
+  if (analysis.facts && !longerMiddle(spans)) {
+    analysis.facts = analysis.facts.filter(fact => fact.id !== "middle");
+  }
+  // 구간 비교는 측정과 연결된 카드에만 허용한다.
+  const general = (text: string) => text !== faceFacts.middle.observation;
+  analysis.currentStyle.evidence = analysis.currentStyle.evidence.filter(general);
+  analysis.cameraAnalysis.observations = analysis.cameraAnalysis.observations.filter(general);
+  analysis.styleRecommendations = analysis.styleRecommendations.filter(item => general(item.reason));
+}
+
 function updateStatus(analysis: z.infer<typeof unifiedAnalysis>) {
   if (analysis.status !== "unassessable") {
     analysis.status = analysis.recommendations.length >= 3 ? "success" : "partial";
@@ -1154,7 +1156,7 @@ export function allowedRecommendation(item: StyleRecommendation | Fix, profile: 
   if (limit != null && (!("timing" in item) || item.timing === "now") &&
       (item.estimatedSeconds === null || item.estimatedSeconds > limit)) return false;
   const excluded = excludedActionCategories(profile);
-  if (item.actions !== undefined) return validActions(item, excluded) && !!userEvidence(item.observation) &&
+  if (item.actions !== undefined) return validActions(item, excluded) && !!cardEvidence(item.observation) &&
     (!("limitations" in item) || !item.limitations || !!userLimitation(item.limitations));
   if (excluded.size && !legacyActions(item, excluded)) return false;
   return !excludedAction(excluded, item.category, [item.title, ...item.steps], [
@@ -1279,7 +1281,7 @@ export function validateContentResult(
   // 새 결과는 저장 직전에도 제외 적용이 아무것도 바꾸지 않아야 한다.
   // 과거 기록은 원본을 검증한 뒤 현재 프로필로 별도 투영한다.
   if (profile !== undefined) {
-    const projected = projectContent(parsed.data, profile);
+    const projected = projectContent(parsed.data, profile, false, context?.faceSpans);
     if (JSON.stringify(projected.analysis) !== JSON.stringify(analysis) ||
         JSON.stringify(projected.experimental) !== JSON.stringify(experimental)) {
       issues?.push({ code: "excluded_action", path: "analysis" });
@@ -1319,6 +1321,20 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
   // 같은 1.4 버전의 정책 변경분만 변환한다. 기존 계약에서 이미 잘못된
   // 참조·중복·색상·상태·근거는 복구 대상으로 삼지 않는다.
   const stored = contentResultSchema.safeParse(raw);
+  if (stored.success && "recommendations" in stored.data.analysis && validEnvelope(stored.data, false)) {
+    const { analysis, ranking } = stored.data;
+    // 구 통합본에서 측정 또는 관찰 연결이 없는 카드만 격리한다. 원래 순서,
+    // 중복, 상태, 나머지 근거는 엄격한 저장 검증으로 다시 확인한다.
+    const cleaned = structuredClone(analysis);
+    if (!canonicalOrder(analysis)) return null;
+    filterMeasuredObservations(cleaned, context?.faceSpans);
+    cleaned.recommendations = cleaned.recommendations.filter(item =>
+      groundedCard(item, cleaned.facts, context?.faceSpans));
+    if (JSON.stringify(cleaned) === JSON.stringify(analysis)) return null;
+    updateStatus(cleaned);
+    return validateContentResult({ ...stored.data, analysis: cleaned,
+      ranking: { ...ranking, selected: cleaned.recommendations.length } }, context);
+  }
   if (stored.success && "topFixes" in stored.data.analysis) {
     const { analysis, experimental, ranking } = stored.data;
     if (!experimental || !ranking || !validEnvelope(stored.data, true) ||
@@ -1352,16 +1368,24 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
     ranking: ranking && { ...ranking, selected: recommendationsFor(analysis).length } };
 }
 
-export function displayableCard(item: StyleRecommendation | Fix, excluded: Set<string>) {
-  return item.actions !== undefined ? validActions(item, excluded) && !!userEvidence(item.observation) : legacyDisplay(item, excluded);
+export function displayableCard(item: StyleRecommendation | Fix, excluded: Set<string>, spans?: FaceSpans) {
+  if (item.region === "midface" || item.observation === faceFacts.middle.observation) {
+    if (item.observation !== faceFacts.middle.observation || !longerMiddle(spans) || !item.actions) return false;
+  }
+  return item.actions !== undefined ? validActions(item, excluded) && !!cardEvidence(item.observation) : legacyDisplay(item, excluded);
 }
 
 // UI와 저장 검증이 공유하는 표시 계약. 원본의 측정값은 복사본에만 변환한다.
 function displayObservation<T extends StyleRecommendation | Fix>(item: T): T {
-  return { ...item, observation: userEvidence(item.observation) ?? "판단 근거가 부족해요." };
+  return { ...item, observation: cardEvidence(item.observation) ?? "판단 근거가 부족해요." };
 }
 
-export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | null): ContentAnalysis {
+export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | null, spans?: FaceSpans): ContentAnalysis {
+  if ("recommendations" in input) {
+    const facts = input.facts?.filter(f => f.id !== "middle" || longerMiddle(spans));
+    input = { ...input, ...(facts && { facts }), recommendations: input.recommendations.filter(item =>
+      groundedCard(item, facts, spans)) };
+  }
   const excluded = excludedActionCategories(profile);
   const currentStyle = { ...input.currentStyle, evidence: input.currentStyle.evidence.filter(userEvidence) };
   // 구 기록도 미검증 후보가 중복 판정에서 정상 후보를 가리지 않도록 먼저 거른다.
@@ -1378,7 +1402,7 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
     userEvidence(r.reason) && r.actions.every(step => allowedStep(step, excluded)));
   if ("recommendations" in analysis) {
     analysis.recommendations = analysis.recommendations.filter(item => {
-      if (displayableCard(item, excluded)) return true;
+      if (displayableCard(item, excluded, spans)) return true;
       const observation = userEvidence(item.observation);
       if (observation && analysis.currentStyle.evidence.length < 5 && !analysis.currentStyle.evidence.includes(observation)) {
         analysis.currentStyle.evidence.push(observation);
@@ -1408,8 +1432,8 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
 }
 
 /** 프로필 변경은 표시용 복사본에만 적용한다. */
-export function projectContent(result: ContentResult, profile: StylingProfile | null, guest = false): ContentResult {
-  const analysis = userAnalysis(result.analysis, profile);
+export function projectContent(result: ContentResult, profile: StylingProfile | null, guest = false, spans?: FaceSpans): ContentResult {
+  const analysis = userAnalysis(result.analysis, profile, spans);
   if (guest) analysis.styleRecommendations = [];
   const experimental = result.experimental && structuredClone(result.experimental);
   const excluded = excludedActionCategories(profile);
@@ -1469,7 +1493,7 @@ export function buildContentPrompt(
     "facts는 사진에서 직접 확인한 현재 상태만 최대 8개. 각 항목은 {id,confidence}이고 high는 가림·빛·각도·원근에 의한 오해 없이 명확한 경우만, 나머지는 medium 또는 생략. 가정·부정·과거·추천은 관찰이 아님. 상태가 서로 모순되면 생략. 안경·앞머리는 실제 착용·존재를 확인하고, glare는 camera_likely일 때만. 불명확하면 [].",
     "아래 id/관찰/행동에서 high인 관찰과 행동이 일치할 때만 해당 문장을 추천의 observation으로 그대로 쓰고 해당 행동 1개를 골라. middle은 아래 측정이 허용할 때 추천에만 쓰고 limitations에 정면 사진에서 보이는 인상이야. 를 넣어. 채점 근거로 쓰지 마.",
     factGuide,
-    trusted?.faceSpans ? `정면 랜드마크 비교: ${spanObservation(trusted.faceSpans)} middle 허용: ${longerMiddle(trusted.faceSpans)}` : "얼굴 구간 측정 없음. middle 금지.",
+    trusted?.faceSpans ? `정면 랜드마크 비교: ${spanObservation(trusted.faceSpans) ?? "구간 비교 보류"} middle 허용: ${longerMiddle(trusted.faceSpans)}` : "얼굴 구간 측정 없음. middle 금지.",
     observationGuide,
     "region은 관찰 부위, category는 첫 행동의 분류야. actions는 아래 목록에서 골라 {type,category} 객체를 순서대로 1~2개 넣어. 실행 문구, 이유와 효과는 앱에서 구성해. 관찰과 어울리는 행동만 골라.",
     actionGuide,
@@ -1629,8 +1653,20 @@ const OBSERVED_REGIONS: Partial<Record<InsightRegion, RegExp>> = {
 };
 
 // 사진의 진위를 판정할 수 없으므로 부위와 구체적 단서가 있는지만 보수적으로 검사한다.
+// Rule은 snapshot의 metric/feature 참조로 검증한다. Luna의 등록 관찰은
+// 행동 종류와 무관하게 동일한 사진의 high fact에 연결해야 한다.
+function groundedCard(item: StyleRecommendation, facts: z.infer<typeof factList> | undefined, spans?: FaceSpans) {
+  const fact = factFor(item.observation);
+  if (item.region === "midface" || fact === faceFacts.middle) {
+    if (item.region !== "midface" || fact !== faceFacts.middle || !longerMiddle(spans) || "source" in item || !item.actions) return false;
+  }
+  if ("source" in item || !fact || !item.actions) return true;
+  return fact.region === item.region && item.actions.length === 1 && fact.action === item.actions[0]?.type &&
+    !!facts?.some(f => f.confidence === "high" && faceFacts[f.id] === fact);
+}
+
 function validRecommendation(item: StyleRecommendation): boolean {
-  if (item.actions !== undefined && (!validActions(item) || !userEvidence(item.observation) ||
+  if (item.actions !== undefined && (!validActions(item) || !cardEvidence(item.observation) ||
       ("limitations" in item && item.limitations && !userLimitation(item.limitations)))) return false;
   if ("source" in item) {
     return !!item.metricRefs?.length && !!item.featureRefs?.length && actionableFix(item);

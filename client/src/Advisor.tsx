@@ -1,6 +1,7 @@
+import { longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
 import { faceFacts, type Fact } from "../../server/src/shared/faceFacts";
 import { allowedStep } from "../../server/src/shared/styleActions";
-import { userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
+import { cardEvidence, userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
 // 숨은 느좋력 카드의 추천과 로컬 폴백. 피드백은 기존 카테고리 기준으로 전송한다.
 import { useState } from "react";
 import {
@@ -216,6 +217,7 @@ function RecommendationCard({
 }
 
 export interface StyleAdviceProps {
+  faceSpans?: FaceSpans;
   measurementId: string | null;
   localAdvice: AppearanceAdvice | null;
   profile?: StylingProfile | null;
@@ -229,7 +231,7 @@ export interface StyleAdviceProps {
 }
 
 export function StyleAdvice({
-  measurementId, localAdvice, shared, rules, profile, stylingOnly, reaction, scoreEvidence = [], onFeedback, onRecapture, recaptureBusy = false,
+  measurementId, localAdvice, shared, rules, profile, stylingOnly, reaction, faceSpans, scoreEvidence = [], onFeedback, onRecapture, recaptureBusy = false,
 }: StyleAdviceProps & { shared: SharedAdvice }) {
   const aiAnalysis = shared.analysis;
   const legacy = aiAnalysis && "facialInsights" in aiAnalysis ? aiAnalysis : null;
@@ -244,18 +246,19 @@ export function StyleAdvice({
     const key = recommendationKey(f);
     const reason = "recommendationReason" in f ? f.recommendationReason : null;
     const limitations = "limitations" in f ? f.limitations : null;
-    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) || !displayableCard(f, excluded) ||
+    if (seenFix.has(key) || !allowedRecommendation(f, profile ?? null) || !displayableCard(f, excluded, faceSpans) ||
         unsafeUnit([f.title, f.observation, ...steps, reason, f.expectedVisualEffect, limitations])) return [];
     seenFix.add(key);
     const colorHex = "timing" in f ? f.colorHex : sanitizeColorHex(f).colorHex;
-    return [{ ...f, observation: userEvidence(f.observation) ?? "", steps, reason, limitations: userLimitation(limitations), colorHex, later: "timing" in f && f.timing === "later", key }];
+    return [{ ...f, observation: cardEvidence(f.observation) ?? "", steps, reason, limitations: userLimitation(limitations), colorHex, later: "timing" in f && f.timing === "later", key }];
   });
   const insights = legacy?.facialInsights ?? [];
   const unlocks = insights.length ? [] : legacy?.potentialUnlocks ?? [];
   const shown = new Set(fixes.flatMap(f => [f.title, f.observation, ...f.steps, f.expectedVisualEffect])
     .map(normalizeActionText));
   const facts: Fact[] = aiAnalysis && "facts" in aiAnalysis
-    ? (aiAnalysis.facts ?? []).filter(item => item.confidence === "high").map(item => faceFacts[item.id])
+    ? (aiAnalysis.facts ?? []).filter(item => item.confidence === "high" &&
+        (item.id !== "middle" || longerMiddle(faceSpans))).map(item => faceFacts[item.id])
     : [];
   const displayed = new Set([...scoreEvidence, reaction?.evidence].map(text => normalizeActionText(text ?? "")));
   const remaining = facts.filter(fact => fact.region !== "capture" &&

@@ -4,7 +4,7 @@ import { faceFacts } from "./faceFacts";
 
 const observations = [
   "눈썹과 안경 윗선이 나란해 보여.", "눈썹 산이 높고 꼬리가 가늘어.",
-  "눈 밑과 코끝 사이가 이마보다 길어 보여.", "눈썹과 눈 사이가 좁아 보여.",
+  "눈썹과 눈 사이가 좁아 보여.",
   "이마와 눈썹 사이가 넓어 보여.", "코끝과 입술 사이가 짧아 보여.",
   "앞머리가 눈썹을 덮고 있어.", "옆머리가 양쪽 볼에 붙었네.",
   "양 볼의 피부 톤이 고르게 보여.", "볼에 핑크빛이 돌아.", "사진 속 붉은 영역이 넓어.",
@@ -40,7 +40,7 @@ const observationForm = new RegExp(
   `^(?:사진에서 |사진 속 )?(?:${subjects.join("|")})(?:이|가|은|는) (?:살짝 |조금 |비교적 )?(?:${features.join("|")}) 보여\\.?$`,
   "u",
 );
-const approved = new Set([...observations, ...Object.values(faceFacts).map(fact => fact.observation)]);
+const approved = new Set([...observations, ...Object.values(faceFacts).filter(fact => fact !== faceFacts.middle).map(fact => fact.observation)]);
 export const observationGuide = [
   `관찰은 다음 예문 중 사진에서 확인한 것만 그대로 쓰거나, [주어]이/가 [특징] 보여. 형식으로 쓴다.`,
   `주어: ${subjects.join(", ")} / 특징: ${features.join(", ")}`,
@@ -51,6 +51,11 @@ export const observationGuide = [
 export function userEvidence(value: unknown): string | undefined {
   if (typeof value !== "string" || value.length > 100) return undefined;
   return approved.has(value) || observationForm.test(value) ? value : undefined;
+}
+
+// 중안부 비교는 일반 어휘와 분리한다. 카드의 측정·사실 대조는 viral.ts에서 수행한다.
+export function cardEvidence(value: unknown) {
+  return value === faceFacts.middle.observation ? value : userEvidence(value);
 }
 
 export function userLimitation(value: unknown): string | undefined {

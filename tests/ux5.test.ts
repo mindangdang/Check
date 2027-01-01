@@ -67,7 +67,10 @@ describe("점수별 한 문장 평가", () => {
     });
     expect(all.sort()).toEqual([...owner].sort());
     for (const band of VERDICT_BANDS) {
-      expect(verdictPoolFor(band.min, "female")).toEqual(verdictPoolFor(band.min, null));
+      for (const gender of ["male", "female", null] as const) {
+        expect(verdictPoolFor(band.min, gender)).toEqual([]);
+        expect(verdictTextFor({ score: band.min, gender, reliableCapture: true })).toBe("");
+      }
       const input = { score: band.min, measurementId: "m-1" };
       expect(verdictTextFor({ ...input, gender: "female" })).toBe(verdictTextFor({ ...input, gender: null }));
     }
@@ -86,23 +89,33 @@ describe("점수별 한 문장 평가", () => {
   });
 
   test("measurementId+구간 고정: 재조회·공유 동일, 구간 변경 시만 갱신 가능", () => {
-    const input = { score: 88, gender: "male" as const, measurementId: "m-1" };
+    const analysis = {
+      status: "partial", cameraAnalysis: { verdict: "no_major_issue" },
+      facts: [{ id: "neat", confidence: "high" }],
+    } as unknown as import("../server/src/shared/viral").ContentAnalysis;
+    const input = { score: 88, gender: "male" as const, measurementId: "m-1", analysis };
+    expect(verdictTextFor({ ...input, analysis: null })).toBe("");
     const a = verdictTextFor(input);
     expect(verdictTextFor(input)).toBe(a);
     expect(verdictTextFor({ ...input, score: 90 })).toBe(a); // 같은 구간
     const otherBand = verdictTextFor({ ...input, score: 70 });
-    expect(verdictPoolFor(70, "male")).toContain(otherBand);
+    expect(otherBand).toBe("");
     expect(otherBand).not.toBe(a);
   });
 
   test("직전 문구 반복 방지 + 다양성", () => {
+    // W1: 일반 반응이 없는 구간은 생략하고 적격 후보 안에서만 반복을 피한다.
+    const analysis = {
+      status: "partial", cameraAnalysis: { verdict: "no_major_issue" },
+      facts: ["bangs", "cover", "wide"].map(id => ({ id, confidence: "high" })),
+    } as unknown as import("../server/src/shared/viral").ContentAnalysis;
     const first = verdictTextFor({
-      score: 75,
+      score: 75, analysis,
       gender: "female",
       measurementId: "m-2",
     });
     const next = verdictTextFor({
-      score: 75,
+      score: 75, analysis,
       gender: "female",
       measurementId: "m-2",
       previousText: first,
@@ -112,7 +125,7 @@ describe("점수별 한 문장 평가", () => {
     for (let i = 0; i < 200; i++) {
       seen.add(
         verdictTextFor({
-          score: 75,
+          score: 75, analysis,
           gender: "female",
           measurementId: `m-${i}`,
         }),
@@ -195,6 +208,9 @@ test("얼굴 구간은 눈썹선 양쪽을 평균하고 자세·가림·잘림·
     expect(measureSpans(y, photo(conditions))).toBeUndefined();
   }
   expect(measureSpans(i => i === 2 ? 0.1 : y(i), photo({}))).toBeUndefined();
+  expect(measureSpans(i => i === 105 ? 0.71 : y(i), photo({}))).toBeUndefined();
+  expect(measureSpans(y, photo({ clipped: true, clipRatio: 0 }))).toBeUndefined();
+  expect(spanObservation({ upper: 0.34, middle: 0.37, lower: 0.29 })).toBeUndefined();
 });
 
 describe("사진 가져오기 완화 게이트", () => {

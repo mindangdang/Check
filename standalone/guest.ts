@@ -70,7 +70,7 @@ export const guestActions = {
       }).nullable().safeParse(settled ?? null);
       const data = parsed.success ? parsed.data : null;
       const stored = readStoredContent(data?.result, data?.evaluation ? adviceContext(data.evaluation) : undefined);
-      const result = stored && projectContent(stored, null, true);
+      const result = stored && projectContent(stored, null, true, data?.evaluation?.faceSpans);
       return {
         ...trial, binding: db.guest!.binding,
         recovered: data && result ? {

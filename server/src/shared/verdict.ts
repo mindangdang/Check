@@ -97,23 +97,14 @@ export const VERDICT_POOLS: Record<string, VerdictPool> = {
   },
 };
 
-// Owner 원문은 톤 자료로 보존한다. 실제 노출은 구간별 일반 반응과 조건을 통과한 문구만 사용한다.
-export const MEME_VERDICTS: Record<string, string[]> = {
-  "85-100": [],
-  "70-84": ["오~ 오늘 느낌 있네ㅋㅋ", "한 끗인데?ㅋㅋ", "오 오늘 좀 치는데?"],
-  "55-69": ["오늘은 한 끗 차이네ㅋㅋ"],
-  "40-54": ["오늘은 여기까지ㅋㅋ"],
-  "0-39": ["오늘은 여기까지. 점수 상세도 봐봐."],
-};
-
-const conditional: Partial<Record<FactId, { band: string; text: string; male?: boolean }>> = {
-  neat: { band: "85-100", text: "헴 오늘 머리 잘됐노", male: true },
-  bangs: { band: "70-84", text: "앞머리 뭔데ㅋㅋㅋ 뭐 소가 핥음?" },
-  wide: { band: "70-84", text: "너 그 안경 진짜 좋아한다" },
-  cover: { band: "70-84", text: "안경 빼. 빼라고. 아니야. 빼." },
-  browLoose: { band: "55-69", text: "눈썹 정리 안 했노ㅋㅋㅋ", male: true },
-  glare: { band: "55-69", text: "조명 세팅만 좀 해봐 하.. 형은 한끗이 없다니까?", male: true },
-  lipFlakes: { band: "40-54", text: "입술 각질 뭐노 립밤 바르셈 젭알" },
+// 승인 원문만 참조한다. 일반 반응은 구간과 대상에 맞는 항목이 있을 때만 사용한다.
+const conditional: Partial<Record<FactId, [string, "male" | "common", number]>> = {
+  neat: ["85-100", "male", 0],
+  bangs: ["70-84", "common", 0],
+  wide: ["70-84", "common", 2],
+  cover: ["70-84", "common", 1],
+  glare: ["55-69", "male", 0],
+  lipFlakes: ["40-54", "common", 3],
 };
 
 function eligibleFacts(analysis: ContentAnalysis | null | undefined, profile?: StylingProfile | null) {
@@ -134,13 +125,14 @@ export function verdictPoolFor(
   const band = verdictBandFor(score).key;
   const matched = eligibleFacts(analysis, profile).flatMap(({ id }) => {
     const candidate = conditional[id];
-    if (!candidate || candidate.band !== band || (candidate.male && gender !== "male")) return [];
+    if (!candidate) return [];
+    const [key, audience, index] = candidate;
+    if (key !== band || (audience === "male" && gender !== "male")) return [];
+    const text = VERDICT_POOLS[key]?.[audience][index];
     const { reaction }: Fact = faceFacts[id];
-    return reaction?.direction === (band === "85-100" ? "positive" : "negative") ? [candidate.text] : [];
+    return reaction?.direction === (band === "85-100" ? "positive" : "negative") && text ? [text] : [];
   });
-  if (matched.length) return matched.sort();
-  if (band === "85-100" && gender === "male") return ["요이~ 친구 오늘 와꾸 개씹상타치"];
-  return [...MEME_VERDICTS[band]!];
+  return matched.sort();
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */
@@ -242,7 +234,7 @@ export function verdictState(
       showLowMeme: false,
     };
   }
-  const neutral = { summary: observation ?? "오늘은 여기까지. 점수 상세도 봐봐.", showLowMeme: false };
+  const neutral = { summary: observation ?? "", showLowMeme: false };
   const band = verdictBandFor(score);
   if (!analysis || band.min >= 55) return neutral;
 
@@ -267,10 +259,14 @@ export function verdictState(
     if (!match) continue;
     const { reaction, evidence } = match;
     const strong = gender === "male" && "maleStrong" in reaction ? reaction.maleStrong : reaction.strong;
+    const text = band.min === 0 ? strong : reaction.deadpan;
+    const approved = Object.values(VERDICT_POOLS).some(pool =>
+      pool.common.includes(text) || (gender === "male" && pool.male.includes(text)));
+    if (!approved) continue;
     return {
       summary: evidence,
       styleEvidence: observation === evidence ? undefined : observation,
-      reaction: band.min === 0 ? strong : reaction.deadpan,
+      reaction: text,
       showLowMeme: Math.round(score) < 50,
     };
   }

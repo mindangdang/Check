@@ -581,6 +581,7 @@ export function App() {
     queryKey: ["checks"],
     queryFn: ({ signal }) => api.listChecks({ limit: 60 }, { signal }),
     enabled: !guestSession,
+    refetchInterval: query => query.state.data?.pending?.length ? 3000 : false,
   });
   const withdrawalEpoch = useRef(0);
   const [comparisonEpoch, setComparisonEpoch] = useState(0);
@@ -594,19 +595,17 @@ export function App() {
   const [historyVisible, setHistoryVisible] = useState(5);
   // 촬영 시점의 동의를 고정한다. 자동 저장된 Rule 행도 확정 전에는 목록에서 숨긴다.
   const [pendingAi, setPendingAi] = useState<string | null>(null);
-  const [fallbackRow, setFallbackRow] = useState<CheckRecord>();
-  const capturedRule = useRef<CheckRecord | undefined>(undefined);
+  const settling = useRef<string | null>(null);
   const checks = useMemo(() => {
     const seen = new Set<string>();
-    return [...(data.data?.checks ?? []), ...extraChecks].map(row =>
-      fallbackRow && row.measurementId === fallbackRow.measurementId ? fallbackRow : row,
-    ).filter((c) => {
-      if (c.measurementId && c.measurementId === pendingAi) return false;
+    const pendingDates = new Set(data.data?.pending?.map(item => item.dateKey));
+    return [...(data.data?.checks ?? []), ...extraChecks].filter((c) => {
+      if (pendingDates.has(c.dateKey)) return false;
       if (seen.has(c.dateKey)) return false;
       seen.add(c.dateKey);
       return true;
     });
-  }, [data.data, extraChecks, pendingAi, fallbackRow]);
+  }, [data.data, extraChecks]);
   const [toastMsg, setToastMsg] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toast = useCallback((msg: string) => {
@@ -950,7 +949,15 @@ export function App() {
 
   const saveMutation = useMutation({
     mutationFn: (args: Parameters<typeof api.evaluateCheck>[0]) => api.evaluateCheck(args),
-    onSuccess: () => {
+    onSuccess: ({ check, keptExisting, preview }) => {
+      if (!preview && !keptExisting && check.measurementId &&
+          (check.visionStatus === "pending" || check.visionStatus === "running")) {
+        const pending = { measurementId: check.measurementId, revision: check.revision, dateKey: check.dateKey };
+        queryClient.setQueryData<typeof data.data>(["checks"], prev => prev && ({
+          ...prev, checks: prev.checks.filter(row => row.dateKey !== check.dateKey),
+          pending: [...(prev.pending ?? []).filter(row => row.dateKey !== check.dateKey), pending],
+        }));
+      }
       void invalidate();
     },
     onError: () => {},
@@ -1033,7 +1040,6 @@ export function App() {
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const seq = ++captureSeqRef.current;
       setPendingAi(aiOn ? measurementId : null);
-      capturedRule.current = undefined;
       setResultOpen(true);
       setShareOpen(false);
       cancelAdvice();
@@ -1307,6 +1313,7 @@ export function App() {
           modelVersion: MODEL_VERSION,
           configVersion: CONFIG_VERSION,
           measurementId,
+          ...(!guestSession && { visionConsent: aiOn }),
           measured: extraction.measured,
           visual: extraction.visual,
           quality: extraction.quality,
@@ -1331,14 +1338,22 @@ export function App() {
           const preview = stylingOnly || !autoSave;
           const snapshotProfile = JSON.stringify(profileRef.current);
           const epoch = withdrawalEpoch.current;
+          // 응답이 끊긴 자동 저장은 같은 측정 ID로 조회한다. 먼저 저장된
+          // 행이 있으면 preview 요청에도 그 행의 확정 상태와 revision이 돌아온다.
           const canonical = preview ? await api.evaluateCheck({ ...pendingSave, preview: true })
-            : await saveMutation.mutateAsync(pendingSave);
+            : await saveMutation.mutateAsync(pendingSave).catch(error => {
+                if (!aiOn || seq !== captureSeqRef.current || epoch !== withdrawalEpoch.current) throw error;
+                return api.evaluateCheck({ ...pendingSave, preview: true });
+              });
           if (seq !== captureSeqRef.current) return;
           const check = canonical.preview ?? canonical.check;
           if (epoch !== withdrawalEpoch.current) return;
           if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
-          if (!preview && !canonical.keptExisting && canonical.check.score != null && !canonical.check.evaluation?.analysisKey) {
-            capturedRule.current = { ...canonical.check, score: canonical.check.score };
+          const saved = check.id > 0 && !canonical.keptExisting && check.score != null;
+          if (saved && (check.visionStatus === "pending" || check.visionStatus === "running")) {
+            setPendingAi(measurementId);
+          } else if (saved) {
+            setPendingAi(current => current === measurementId ? null : current);
           }
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
@@ -1349,15 +1364,17 @@ export function App() {
               signedSnapshot: canonical.signedSnapshot,
               snapshotInput: pendingSave,
               snapshotProfile,
-              saved: !preview && !canonical.keptExisting && check.score != null,
-              awaitingSaveConfirm: !stylingOnly && !autoSave && check.score != null,
+              saved,
+              awaitingSaveConfirm: !stylingOnly && !saved && check.score != null,
               keptExisting: canonical.keptExisting,
-              pendingSave: !stylingOnly && !autoSave && check.score != null ? pendingSave : null,
+              pendingSave: !stylingOnly && !saved && check.score != null ? pendingSave : null,
               saveError: null,
             };
           });
           if (check.score == null) {
             toast("사진에서 평가할 수 있는 항목이 부족해요.");
+          } else if (!preview && !saved && !canonical.keptExisting) {
+            toast("자동 저장을 확인하지 못했어요. 결과에서 다시 저장할 수 있어요.");
           } else if (preview) {
             toast(stylingOnly ? "수정 후 재촬영 완료 · 일일 기록에는 반영되지 않았어요" : "사진 결과예요. 오늘 기록에는 자동 저장되지 않아요");
           } else if (canonical.keptExisting) {
@@ -1377,7 +1394,16 @@ export function App() {
               ? { ...prev, saveError, pendingSave: stylingOnly ? null : pendingSave }
               : prev,
           );
-          toast("분석은 완료됐어요. 기록 저장만 실패해 결과 카드에서 다시 저장할 수 있어요");
+          if (aiOn && autoSave && !stylingOnly) {
+            // 저장 응답과 재조회가 모두 실패하면 목록에서 확정 여부를 먼저 확인한다.
+            void data.refetch().then(({ data: refreshed, isSuccess }) => {
+              if (!isSuccess || !refreshed || seq !== captureSeqRef.current ||
+                  refreshed.pending?.some(row => row.measurementId === measurementId) ||
+                  refreshed.checks.some(row => row.measurementId === measurementId)) return;
+              setPendingAi(id => id === measurementId ? null : id);
+            });
+          }
+          toast("기록 저장 상태를 확인해주세요.");
         }
       } catch (e) {
         setSession(null);
@@ -1409,12 +1435,12 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, guestSession, saveMutation, toast, cancelAdvice, aiOn],
+    [checks, data.data, data.refetch, guestSession, saveMutation, toast, cancelAdvice, aiOn],
   );
 
   const retryingSaveRef = useRef(false);
   const retrySave = useCallback(async () => {
-    if (!session?.pendingSave || retryingSaveRef.current || adviceRequest.current) return;
+    if (!session?.pendingSave || retryingSaveRef.current || adviceRequest.current || pendingAi === session.measurementId) return;
     retryingSaveRef.current = true;
     try {
       const targetId = session.measurementId;
@@ -1423,7 +1449,9 @@ export function App() {
       // 미저장 분석을 찾지 못한 서버가 규칙 점수만 저장하는 일을 막는다.
       const canonical = await saveMutation.mutateAsync({
         ...session.pendingSave,
-        expectedAnalysisKey: session.result.evaluation?.analysisKey,
+        // 명시 저장은 화면에서 확정된 결과만 승계한다.
+        visionConsent: false,
+        expectedAnalysisKey: session.result.evaluation?.analysisKey ?? null,
       });
       if (epoch !== withdrawalEpoch.current) return;
       setSession((prev) =>
@@ -1451,7 +1479,7 @@ export function App() {
     } finally {
       retryingSaveRef.current = false;
     }
-  }, [session, saveMutation, toast]);
+  }, [session, saveMutation, toast, pendingAi]);
 
   const handleFile = useCallback(
     (
@@ -2061,7 +2089,9 @@ export function App() {
     retry: false,
     gcTime: 0,
   });
-  const waiting = !!session && pendingAi === session.measurementId;
+  const waiting = !!session && (pendingAi === session.measurementId || (withdrawing && session.saved) ||
+    !!data.data?.pending?.some(item => item.measurementId === session.measurementId &&
+      item.revision >= (session.result.revision ?? 0)));
   const display: DisplayResult | null = viewingId != null
     ? viewingRecord && fromRecord(viewingRecord)
     : (session?.result ?? null);
@@ -2137,7 +2167,7 @@ export function App() {
 
   const sharingRef = useRef(false);
   const shareResult = async () => {
-    if (!display || display.status === "retake" || display.score == null) return;
+    if (waiting || !display || display.status === "retake" || display.score == null) return;
     if (sharingRef.current) return;
     sharingRef.current = true;
     try {
@@ -2193,7 +2223,7 @@ export function App() {
     }
   };
   const copyResult = async () => {
-    if (!display || display.status === "retake" || display.score == null) return;
+    if (waiting || !display || display.status === "retake" || display.score == null) return;
     const forecast = forecastFor(display);
     const text = `오늘 느좋력 ${display.score}점 — ${verdictOf(display)}${forecast ? `\n${forecast.headline}` : ""}\n${summaryLine(display)}\n${impressionSummary}`;
     try {
@@ -2212,7 +2242,7 @@ export function App() {
         score: session.result.score,
         featureValues: session.featureValues,
         adviceSummary: (content?.analysis &&
-          recommendationsFor(userAnalysis(content.analysis, profile))[0]?.title) ??
+          recommendationsFor(userAnalysis(content.analysis, profile, session?.result.evaluation?.faceSpans))[0]?.title) ??
           userEvidence(session.advice?.summary) ?? null,
       });
     }
@@ -2363,8 +2393,7 @@ export function App() {
     setVlmFailure(null);
     setContent(null);
     setStylingBefore(null);
-    setPendingAi(null);
-    setFallbackRow(undefined);
+    setPendingAi(current => sessionRef.current?.saved ? current : null);
     setShareOpen(false);
     void queryClient.cancelQueries({ queryKey: ["checks"] });
     queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
@@ -2500,44 +2529,75 @@ export function App() {
   };
   // 다른 탭에서 확정하거나 철회한 결과는 같은 측정의 최신 서버 revision으로 교체한다.
   useLayoutEffect(() => {
-    if (!session?.saved || withdrawing) return;
+    if (!session || withdrawing || (!session.saved && !session.saveError)) return;
     const latest = checks.find(row => row.measurementId === session.measurementId);
     if (!latest || latest.revision <= (session.result.revision ?? 0)) return;
     cancelAdvice();
+    setPendingAi(current => current === latest.measurementId ? null : current);
     setContent(null);
     setSession(prev => prev?.measurementId === latest.measurementId && latest.revision > (prev.result.revision ?? 0)
-      ? { ...prev, result: fromRecord(latest), snapshotProfile: undefined }
+      ? { ...prev, result: fromRecord(latest), snapshotProfile: undefined, saved: true, saveError: null, pendingSave: null }
       : prev);
-  }, [checks, session?.saved, session?.measurementId, session?.result.revision, withdrawing, cancelAdvice]);
+  }, [checks, session?.saved, session?.saveError, session?.measurementId, session?.result.revision, withdrawing, cancelAdvice]);
   const resultActive = tab === "home" && resultOpen && !devRoute && viewingId == null &&
     !cameraOpen && !cameraOpening && !busy;
   const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256 ??
     session?.snapshotInput?.visionImageSha256 ?? session?.snapshotInput?.imageSha256;
   const available = !!(resultActive && !pageSuspended && visionConfigured && session?.imageBase64 && imageHash);
   const settleFallback = (measurementId: string, error: string) => {
-    const row = capturedRule.current;
-    if (row?.measurementId === measurementId) setFallbackRow(row);
-    setPendingAi(current => current === measurementId ? null : current);
-    setContent({ measurementId, busy: false, error, analysis: null });
+    const current = sessionRef.current;
+    if (!current || current.measurementId !== measurementId || settling.current === measurementId) return;
+    if (guestSession && trial.data?.measurementId === measurementId && trial.data.state === "running") {
+      return;
+    }
+    if (!current.saved || !current.result.revision) {
+      setPendingAi(id => id === measurementId ? null : id);
+      setContent({ measurementId, busy: false, error, analysis: null });
+      return;
+    }
+    const revision = current.result.revision;
+    settling.current = measurementId;
+    setContent({ measurementId, busy: true, error: null, analysis: null });
+    void api.settleEvaluation({ measurementId, revision }).then(row => {
+      if (!row || row.measurementId !== measurementId || row.revision <= revision ||
+          sessionRef.current?.measurementId !== measurementId || withdrawal.current) return;
+      setSession(prev => prev?.measurementId === measurementId && prev.result.revision === revision
+        ? { ...prev, result: fromRecord(row) } : prev);
+      setContent(row.evaluation?.analysisKey ? null : { measurementId, busy: false, error, analysis: null });
+      setPendingAi(id => id === measurementId ? null : id);
+    }).catch(() => {
+      // 네트워크 오류에서는 추정 점수를 표시하지 않고 목록의 확정 revision을 기다린다.
+      if (sessionRef.current?.measurementId === measurementId) {
+        setContent({ measurementId, busy: false, error: "평가 결과를 확인하고 있어요.", analysis: null });
+      }
+    }).finally(() => {
+      if (settling.current === measurementId) settling.current = null;
+      void invalidate();
+    });
   };
   useLayoutEffect(() => {
-    if (!pendingAi || busy) return;
-    if (!aiOn && adviceRequest.current) cancelAdvice();
+    if (!pendingAi || busy || withdrawing) return;
+    if (session?.saveError && session.pendingSave?.visionConsent && !session.stylingOnly) return;
     if (!waiting || !session || session.result.score == null || session.result.status === "retake" ||
-        session.result.evaluation?.analysisKey || !aiOn) {
+        session.result.evaluation?.analysisKey) {
       setPendingAi(null);
       return;
     }
-    if (!resultActive || pageSuspended) {
+    if (guestSession && trial.data?.measurementId === pendingAi && trial.data.state === "completed" && recovered) {
+      setSession(prev => prev?.measurementId === pendingAi ? { ...prev, result: fromRecord(recovered.check) } : prev);
+      setPendingAi(null);
+      return;
+    }
+    if (!aiOn) {
       cancelAdvice();
-      if (capturedRule.current?.measurementId === pendingAi) setFallbackRow(capturedRule.current);
-      setSession(null);
-      setPendingAi(null);
+      if (!content || content.busy) settleFallback(pendingAi, "기본 분석을 확인하고 있어요.");
       return;
     }
+    // 탭을 바꿔도 진행 중인 요청과 평가를 유지한다. 재진입 시 서버 revision을 확인한다.
+    if (!resultActive || pageSuspended) return;
     if (!available || (guestSession && !adviceRequest.current &&
         (trial.isError || (trial.data && trial.data.state !== "available") || !session.snapshotInput?.imageSha256))) {
-      settleFallback(pendingAi, "AI 분석을 시작할 수 없어 기본 분석을 보여드려요.");
+      if (!content) settleFallback(pendingAi, "AI 분석을 시작할 수 없어 기본 분석을 보여드려요.");
     }
   });
   // 프로필은 화면 진입 시에도 갱신된다. 자동 갱신만으로 실패한 요청을 반복하지 않는다.
@@ -2573,7 +2633,10 @@ export function App() {
       setPageSuspended(true);
       leave();
     };
-    const show = () => setPageSuspended(false);
+    const show = () => {
+      setPageSuspended(false);
+      void invalidate();
+    };
     const syncConsent = (event: StorageEvent) => {
       if (trialBinding && (event.key === "oemo-guest-withdraw" || event.key === null)) {
         clearTrialResult();
@@ -2611,7 +2674,6 @@ export function App() {
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", show);
       window.removeEventListener("storage", syncConsent);
-      leave();
     };
   }, [available, aiOn, cancelAdvice, clearAiResults, clearTrialResult, guestSession, invalidate, queryClient, trialBinding, trial.refetch]);
   const restored = recovered && !!display?.evaluation?.analysisKey && recovered.check.evaluation?.analysisKey === display.evaluation.analysisKey &&
@@ -2628,7 +2690,7 @@ export function App() {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
-    analysis: visibleAnalysis ? userAnalysis(visibleAnalysis, profile) : null,
+    analysis: visibleAnalysis ? userAnalysis(visibleAnalysis, profile, display?.evaluation?.faceSpans) : null,
     busy: storedDisplay ? historyAnalysis.isFetching : content?.busy || (waiting && guestSession && trial.data?.state === "running"),
     error: restored ? null : storedDisplay ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
@@ -2779,7 +2841,7 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (waiting && aiOn && available && !content && !adviceRequest.current &&
+    if (pendingAi && waiting && !session?.saveError && aiOn && available && !content && !adviceRequest.current && settling.current !== pendingAi &&
         (!guestSession || (!trial.isError && trial.data?.state === "available" && session?.snapshotInput?.imageSha256))) {
       sharedAdvice.request();
     }
@@ -2869,7 +2931,7 @@ export function App() {
   const impressionSummary = state?.reaction ? state.reaction + " " + summaryText : summaryText;
   const verdictPhoto = display?.score != null && !waiting && !busy
     ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
-        reliableCapture, showLowMeme: state?.showLowMeme ?? false,
+        reliableCapture, hasObservation: !!verdictOf(display), showLowMeme: state?.showLowMeme ?? false,
       })
     : null;
 
@@ -3315,6 +3377,7 @@ export function App() {
             onClick={restoreTrial}>무료 AI 결과 다시 보기</button>}
           <ViralPanel key={`viral-${display.measurementId}-${display.revision}`}
             advice={sharedAdvice} measurementId={display.measurementId}
+            faceSpans={display.evaluation?.faceSpans}
             scoreEvidence={[
               ...Object.values(categoryEvidence ?? {}).map(item => item.evidence),
               ...(longerMiddle(display.evaluation?.faceSpans) ? [faceFacts.middle.observation] : []),
@@ -5105,7 +5168,7 @@ export function App() {
                 const vlm = content?.measurementId === session?.measurementId ? content?.diagnostics : undefined;
                 const projected = vlm?.analysis ? projectContent({
                   analysis: vlm.analysis, experimental: vlm.experimental ?? undefined,
-                }, profile) : undefined;
+                }, profile, false, session?.result.evaluation?.faceSpans) : undefined;
                 const ruleScore = session?.result.evaluation?.scoring?.ruleScore ?? session?.result.score ?? null;
                 const vlmScore = vlm?.experimental?.score ?? null;
                 const difference = ruleScore == null || vlmScore == null

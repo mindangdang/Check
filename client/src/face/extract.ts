@@ -970,7 +970,11 @@ export function extractFeatures(
     shadowDiff,
     visual,
     measured,
-    faceSpans: measureSpans(index => normIdx(index).y, conditions),
+    faceSpans: measureSpans(index => {
+      const point = lm[index];
+      if (!point || !(point.x > 0 && point.x < 1 && point.y > 0 && point.y < 1)) return NaN;
+      return normIdx(index).y;
+    }, conditions),
     quality: { capture: captureQ, pose: poseQ, lighting: lightingQ, retakeReasons },
     conditions,
     skinMetrics,
