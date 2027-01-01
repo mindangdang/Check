@@ -661,8 +661,8 @@ function decisionExpired(row: CheckRow) {
   return !Number.isFinite(deadline) || Date.now() >= deadline;
 }
 
-// PostgreSQL의 기존 revision upsert는 이전 티켓과 진행 중인 요청을 같은
-// 트랜잭션에서 폐기한다. SQLite는 분석 완료와 같은 snapshot CAS를 사용한다.
+// PostgreSQL의 날짜별 upsert는 이전 티켓과 진행 중인 요청을 함께 폐기한다.
+// 같은 날짜에 재촬영하면 revision이 재사용될 수 있어 원본 행도 대조한다.
 async function settleRule(ctx: Ctx, row: CheckRow): Promise<CheckRecordOut | null> {
   const record = parseRow(row).record;
   if (!awaitingAnalysis(record)) return record;
@@ -670,13 +670,19 @@ async function settleRule(ctx: Ctx, row: CheckRow): Promise<CheckRecordOut | nul
   const saved = JSON.parse(row.snapshot!);
   saved.v3.visionAnalysisStatus = "failed";
   const patch = { snapshot: JSON.stringify(saved), revision: row.revision + 1, updatedAt: new Date() };
+  const original = and(
+    eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision),
+    eq(schema.checks.snapshot, row.snapshot!), eq(schema.checks.measurementId, row.measurementId!),
+  );
+  if (ctx.postgres) {
+    // 두 RPC 모두 같은 owner version·epoch를 검사하므로 대조 직후의 교체도 차단한다.
+    const [match] = await db.select({ id: schema.checks.id }).from(schema.checks).where(original);
+    if (!match) return null;
+  }
   const [winner] = ctx.postgres
     ? await db.insert(schema.checks).values({ ...row, ...patch })
         .onConflictDoUpdate({ target: schema.checks.dateKey, set: patch }).returning()
-    : await db.update(schema.checks).set(patch).where(and(
-        eq(schema.checks.id, row.id), eq(schema.checks.revision, row.revision),
-        eq(schema.checks.snapshot, row.snapshot!), eq(schema.checks.measurementId, row.measurementId!),
-      )).returning();
+    : await db.update(schema.checks).set(patch).where(original).returning();
   if (winner) {
     ctx.invalidateQueries();
     return parseRow(winner).record;

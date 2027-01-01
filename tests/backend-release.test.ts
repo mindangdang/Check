@@ -35,6 +35,7 @@ import {
   visionConfigFromEnv,
 } from "../standalone/vision";
 import * as schema from "../server/src/schema";
+import { records } from "../standalone/postgres/records";
 
 const TOKEN = "test-staging-token-0123456789";
 const migrationsDir = join(import.meta.dir, "..", "drizzle");
@@ -297,6 +298,29 @@ describe("SEC-05/RT-03 Vision", () => {
       }
     }
     expect(calls).toBe(1);
+  });
+
+  test.each(["measurement_id", "snapshot"])("W2 PostgreSQL 같은 revision에서 %s 변경 시 확정 거부", async field => {
+    const { db, sqlite } = openUserDb(mkdtempSync(join(tmpdir(), "oemo-vision-")), migrationsDir, "vision-user");
+    const ctx = {
+      viewer: { isOwner: true, museId: "vision-user" }, db: () => db, invalidateQueries: () => {},
+    } as any;
+    const { check } = await Actions.evaluateCheck.handler(ctx, saveArgs({ visionConsent: true }));
+    const original = sqlite.query("SELECT * FROM checks").get() as Record<string, unknown>;
+    // 최초 조회 직후 같은 날짜·revision의 행이 바뀐다. 각 조건을 독립적으로 검사한다.
+    const replaced = { ...original, [field]: field === "measurement_id" ? "new-measurement" : original.snapshot + " " };
+    let current = original;
+    const pg = records(async operations => operations.map(op => {
+      expect(op.mode).toBe("select");
+      const matches = op.filters.every(filter => current[filter.column] === filter.value);
+      const rows = matches ? [current] : [];
+      current = replaced;
+      return rows;
+    }));
+    const result = await Actions.settleEvaluation.handler({ ...ctx, postgres: { db: pg }, db: () => pg }, {
+      measurementId: check.measurementId!, revision: check.revision,
+    });
+    expect(result).toBeNull();
   });
 
   test.each(["timeout", "hybrid", "expired", "off", "withdraw"])("W2 저장 후 재조회와 확정 경합 %s", async order => {
