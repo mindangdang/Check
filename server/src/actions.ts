@@ -92,7 +92,7 @@ import {
   readStoredContent, projectContent, hasContent, finalizeRecommendations,
   adviceContext, ruleFixes, contentResultSchema,
   scoreContent, lunaContentSchema, lunaProviderSchema, materializeContent, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
-  salvageProviderContent, userAnalysis, sanitizeExperimentalEvidence,
+  salvageProviderContent, salvagedProviderSchema, userAnalysis, sanitizeExperimentalEvidence,
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
@@ -3930,7 +3930,8 @@ export const Actions = {
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
           const provider = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile, trusted),
+            ...options, schema: lunaProviderSchema, salvageSchema: salvagedProviderSchema,
+            salvage: raw => salvageProviderContent(raw, profile, trusted),
           });
           raw = materializeContent(provider);
         } catch (error) {

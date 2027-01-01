@@ -328,28 +328,35 @@ const providerRecommendation = recommendationFields.pick({
 const providerAnalysis = lunaContentSchema.shape.analysis.extend({
   recommendations: z.array(providerRecommendation).max(5),
 });
-export const lunaProviderSchema = z.object({
-  analysis: providerAnalysis,
-  experimental: lunaContentSchema.shape.experimental,
-}).strict().superRefine(({ analysis, experimental }, ctx) => {
-  const reject = (path: string) => ctx.addIssue({ code: "custom", path: [path], message: "unverified content" });
-  if (analysis.status === "unassessable" && (analysis.facts?.length || analysis.recommendations.length || analysis.tags.length ||
-      analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
-    reject("analysis");
-  }
-  for (const item of analysis.recommendations) {
-    if (!item.actions.length || item.category !== item.actions[0]!.category ||
-        !cardEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
-        (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
-  }
-  for (const c of Object.values(experimental.categories)) {
-    if (c.evidence === faceFacts.middle.observation) reject("categories");
-    if (c.level !== null && (analysis.status === "unassessable" || !userEvidence(c.evidence) ||
-        !isValidScoringEvidence(c.evidence))) reject("categories");
-    if (c.level === null && !userEvidence(c.evidence) && !userLimitation(c.evidence)) reject("categories");
-  }
-});
+function providerSchema(analysis: typeof providerAnalysis) {
+  return z.object({
+    analysis,
+    experimental: lunaContentSchema.shape.experimental,
+  }).strict().superRefine(({ analysis, experimental }, ctx) => {
+    const reject = (path: string) => ctx.addIssue({ code: "custom", path: [path], message: "unverified content" });
+    if (analysis.status === "unassessable" && (analysis.facts?.length || analysis.recommendations.length || analysis.tags.length ||
+        analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
+      reject("analysis");
+    }
+    for (const item of analysis.recommendations) {
+      if (!item.actions.length || item.category !== item.actions[0]!.category ||
+          !cardEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
+          (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
+    }
+    for (const c of Object.values(experimental.categories)) {
+      if (c.evidence === faceFacts.middle.observation) reject("categories");
+      if (c.level !== null && (analysis.status === "unassessable" || !userEvidence(c.evidence) ||
+          !isValidScoringEvidence(c.evidence))) reject("categories");
+      if (c.level === null && !userEvidence(c.evidence) && !userLimitation(c.evidence)) reject("categories");
+    }
+  });
+}
 
+// 원본의 일반 근거는 5개까지다. 부분 구제 후에는 검증된 카드 관찰을 함께 검사한다.
+export const lunaProviderSchema = providerSchema(providerAnalysis.extend({
+  currentStyle: storedFields.shape.currentStyle,
+}));
+export const salvagedProviderSchema = providerSchema(providerAnalysis);
 type ProviderResult = z.infer<typeof lunaProviderSchema>;
 export function materializeContent(raw: ProviderResult): z.infer<typeof lunaContentSchema> {
   return { ...raw, analysis: { ...raw.analysis, recommendations: raw.analysis.recommendations.map(item =>
@@ -1134,7 +1141,7 @@ export function salvageProviderContent(raw: unknown, profile: StylingProfile | n
     experimental: { categories },
   }, profile, context);
   if (!rescued) return null;
-  const result = lunaProviderSchema.safeParse({
+  const result = salvagedProviderSchema.safeParse({
     ...rescued, analysis: { ...rescued.analysis, recommendations: rescued.analysis.recommendations.map(item => {
       const { title, steps, recommendationReason, expectedVisualEffect, ...wire } = item;
       return wire;

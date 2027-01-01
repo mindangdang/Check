@@ -7,7 +7,7 @@ import {
   validateContentAnalysis, validateContentSemantics, CONTENT_SCHEMA_VERSION, lunaContentSchema,
   salvageLunaContent, validateContentResult, projectContent, finalizeRecommendations, recommendationsFor,
   type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
-  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema, userAnalysis,
+  lunaProviderSchema, salvagedProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema, userAnalysis,
 } from "../server/src/shared/viral";
 import { faceFacts } from "../server/src/shared/faceFacts";
 import { verdictTextFor, verdictPoolFor, reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
@@ -573,13 +573,22 @@ describe("content-1.5.0 통합 추천", () => {
     const mismatched = { ...payload, analysis: { ...payload.analysis, recommendations: [
       { ...card, observation: faceFacts.flat.observation },
     ] } };
+    const overflow = [faceFacts.cover, faceFacts.style, faceFacts.eyeBalance, faceFacts.browGap, faceFacts.even, faceFacts.lipFull]
+      .map(fact => fact.observation);
+    const oversized = [1, 5, 6].map(count => ({ ...payload, analysis: {
+      ...payload.analysis, currentStyle: { styleIds: [], evidence: [...evidence, ...overflow.slice(0, count)] },
+    } }));
     const cases = [
       { provider: salvageProviderContent(invalid, prefs, context)!, profile: prefs, observation: hair.observation },
       { provider: lunaProviderSchema.parse(payload), profile: prefs, observation: hair.observation },
       { provider: lunaProviderSchema.parse(mismatched), profile: null, observation: faceFacts.flat.observation },
+      ...oversized.map(raw => {
+        expect(lunaProviderSchema.safeParse(raw).success).toBe(false);
+        return { provider: salvageProviderContent(raw, prefs, context)!, profile: prefs, observation: hair.observation };
+      }),
     ];
     for (const { provider, profile, observation } of cases) {
-      const raw = materializeContent(lunaProviderSchema.parse(provider));
+      const raw = materializeContent(salvagedProviderSchema.parse(provider));
       const semantic = validateContentSemantics({ ...raw.analysis, status: "partial" }, context);
       const analysis = userAnalysis(semantic.analysis, profile);
       if (!("recommendations" in analysis)) throw new Error("expected unified");
@@ -591,6 +600,17 @@ describe("content-1.5.0 통합 추천", () => {
       expect(saved).not.toBeNull();
       expect(readStoredContent(saved, context)?.analysis).toEqual(analysis);
     }
+    const rejected = { ...payload, analysis: { ...payload.analysis, recommendations:
+      overflow.slice(0, 5).map(observation => ({ ...card, observation, actions: [] })),
+    } };
+    const salvaged = salvageProviderContent(rejected, prefs, context)!;
+    expect(salvaged.analysis.currentStyle.evidence).toEqual([...evidence, ...overflow.slice(0, 5)]);
+    expect(lunaProviderSchema.safeParse(salvaged).success).toBe(false);
+    expect(salvagedProviderSchema.safeParse(salvaged).success).toBe(true);
+    const raw = materializeContent(salvaged);
+    const saved = validateNewContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } }, context, [], prefs);
+    expect(readStoredContent(saved, context)?.analysis.currentStyle.evidence).toEqual(salvaged.analysis.currentStyle.evidence);
   });
 
   test("원시 근거는 신규 level을 구제하지 않으며 저장된 점수와 원본은 보존한다", () => {
