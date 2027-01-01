@@ -72,7 +72,7 @@ export function verdictPhotoTier(score: number): VerdictPhotoTier {
 
 /** 점수대 + 사용자 성별 풀에서 measurementId 해시로 결정론적으로 한 장 고른다.
  * 남 → 남자용+공통, 여·미설정 → 공통만 (여성 전용 문구 PENDING_OWNER).
- * 품질이 부족하거나 관찰 근거가 없으면 이미지 없이 안내한다. */
+ * 일반 반응은 사진 품질과 점수대로, 외모를 전제한 사진은 승인된 관찰까지 확인한다. */
 export function verdictPhotoFor(
   score: number,
   measurementId?: string | null,
@@ -80,13 +80,13 @@ export function verdictPhotoFor(
   context?: { reliableCapture: boolean; showLowMeme: boolean; hasObservation: boolean },
 ): string | null {
   const tier = verdictPhotoTier(score);
-  if (!context?.reliableCapture || (tier === "low" ? !context.showLowMeme : !context.hasObservation)) return null;
+  if (!Number.isFinite(score) || !context?.reliableCapture || (tier === "low" && !context.showLowMeme)) return null;
   // 원본 분류는 유지하고 저점은 반응 짤만 허용한다. H4는 성별 비하로 제외한다.
-  const reactions = ["L1", "L3", "L4", "L6", "L8"];
+  const reactions = ["L1", "L3", "L4", "L6", "L8", "M2", "M4", "H3", "H8"];
   const audience = gender === "male" ? "male" : "common";
   const pool = VERDICT_PHOTO_ENTRIES.filter(
     (e) => e.id !== "H4" && e.tier === tier && (e.audience === "common" || e.audience === audience) &&
-      (tier !== "low" || reactions.includes(e.id)),
+      (reactions.includes(e.id) || (tier !== "low" && context.hasObservation)),
   );
   if (pool.length === 0) return null;
   const seed = `${measurementId ?? "legacy"}|${tier}|${audience}|verdict-photo`;

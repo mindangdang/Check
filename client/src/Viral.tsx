@@ -6,14 +6,13 @@ import { trackAnalytics } from "./analytics";
 import { TAG_REGISTRY, pickPhrase, styleById, type ContentAnalysis } from "../../server/src/shared/viral";
 import { StyleAdvice, type StyleAdviceProps } from "./Advisor";
 
-function NumCard({ num, title, sub, open, onToggle, children }: {
-  num: number; title: string; sub: string; open: boolean;
+function NumCard({ title, sub, open, onToggle, children }: {
+  title: string; sub: string; open: boolean;
   onToggle: () => void; children: React.ReactNode;
 }) {
   return (
     <div className="hr-num-card">
       <button type="button" className="hr-num-head" aria-expanded={open} onClick={onToggle}>
-        <span className="hr-num">{num}</span>
         <span className="hr-num-txt"><b>{title}</b><small>{sub}</small></span>
         <span className="hr-num-chev" aria-hidden="true">⌄</span>
       </button>
@@ -66,7 +65,7 @@ export function ViralPanel({ advice, ...props }: StyleAdviceProps & { advice: Sh
   // 실제 flex 컨테이너(.hr-viral-panel)를 유지한다. docs/RETROSPECTIVE-2026-12-27.md
   return (
     <section aria-label="바이럴 콘텐츠" className="hr-viral-panel">
-      <NumCard num={3} title="숨은 느좋력 찾기" sub="사진 속 한 끗, 이렇게 살려봐"
+      <NumCard title="숨은 느좋력 찾기" sub="사진 속 한 끗, 이렇게 살려봐"
         open={open === "potential"} onToggle={() => toggle("potential", "potential_unlock_opened")}>
         <AdviceRequest advice={advice} />
         <StyleAdvice shared={advice} {...props} />

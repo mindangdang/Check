@@ -35,18 +35,22 @@ export function longerMiddle(s?: FaceSpans) {
   return !!s && faceSpansSchema.safeParse(s).success && s.middle - Math.max(s.upper, s.lower) >= 0.05;
 }
 
-export function spanObservation(value?: FaceSpans) {
+export function compareSpans(value?: FaceSpans) {
   const result = faceSpansSchema.safeParse(value);
   if (!result.success) return;
   const { upper, middle, lower } = result.data;
   const max = Math.max(upper, middle, lower);
   const min = Math.min(upper, middle, lower);
-  if (max - min < 0.05) return "상·중·하안부 길이가 비슷해 보여.";
-  if (longerMiddle(result.data)) return "중안부(눈썹~코 밑)가 상안부와 하안부보다 길어 보여.";
+  if (max - min < 0.05) return { kind: "similar", text: "상·중·하안부 길이가 비슷해 보여." };
+  if (longerMiddle(result.data)) return { kind: "middle", text: "중안부(눈썹~코 밑)가 상안부와 하안부보다 길어 보여." };
   if (max === middle) return;
   const labels = ["상안부", "중안부", "하안부"];
   const spans = [upper, middle, lower];
   const longest = labels[spans.indexOf(max)];
   const shortest = labels[spans.indexOf(min)];
-  return `${longest}가 ${shortest}보다 길어 보여.`;
+  return { kind: "other", text: `${longest}가 ${shortest}보다 길어 보여.` };
+}
+
+export function spanObservation(value?: FaceSpans) {
+  return compareSpans(value)?.text;
 }

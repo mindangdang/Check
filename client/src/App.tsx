@@ -3,9 +3,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
 import { faceFacts } from "../../server/src/shared/faceFacts";
-import { longerMiddle, spanObservation } from "../../server/src/shared/faceGeometry";
+import { longerMiddle } from "../../server/src/shared/faceGeometry";
 import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import { canvasToJpegBase64 } from "./image";
+import { FaceDetails } from "./Advisor";
+import { TrialEnd } from "./TrialEnd";
 import { LongTermSection } from "./LongTerm";
 import { ChallengeCard, ViralPanel, WrappedCard, type SharedAdvice } from "./Viral";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -80,6 +82,7 @@ import { excludedActionCategories } from "../../server/src/shared/contentPolicy"
 import {
   reliableVerdictCapture,
   verdictTextFor,
+  verdictPoolFor,
   verdictState,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
@@ -414,6 +417,15 @@ function hasCategoryEvidence(key: string, item: { scope?: string }) {
   return item.scope === key;
 }
 
+function VerdictPhoto({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false);
+  return failed ? null : (
+    <figure className="hr-verdict-photo" aria-label="밈 사진">
+      <img src={src} alt="밈 사진" onError={() => setFailed(true)} />
+    </figure>
+  );
+}
+
 function CauseBar({
   name,
   pctText,
@@ -568,7 +580,15 @@ export function App() {
     } catch { /* 저장소가 차단된 환경 */ }
   }, [guestSession]);
   const signup = useRef<HTMLDialogElement>(null);
-  const openSignup = () => signup.current?.showModal();
+  const [automaticSignup, setAutomaticSignup] = useState(false);
+  const openSignup = useCallback(() => {
+    setAutomaticSignup(false);
+    signup.current?.showModal();
+  }, []);
+  const showTrialSignup = useCallback(() => {
+    setAutomaticSignup(true);
+    signup.current?.showModal();
+  }, []);
   const trial = useQuery({
     queryKey: ["guestStatus"],
     enabled: guestSession || !!trialBinding,
@@ -791,8 +811,21 @@ export function App() {
   genderRef.current = effectiveGender;
   const [genderSheetOpen, setGenderSheetOpen] = useState(false);
   const pendingCheckRef = useRef<(() => void) | null>(null);
+  const blockNewCheck = useCallback(() => {
+    if (!guestSession) return false;
+    if (trial.data?.state === "completed") {
+      openSignup();
+      return true;
+    }
+    if (trial.data?.state === "running" || adviceRequest.current) {
+      toast("AI 분석 중이에요. 홈에서 결과를 확인할 수 있어요.");
+      return true;
+    }
+    return false;
+  }, [guestSession, trial.data?.state, openSignup, toast]);
   const requireGender = useCallback(
     (action: () => void) => {
+      if (blockNewCheck()) return;
       if (genderRef.current) {
         action();
         return;
@@ -804,7 +837,7 @@ export function App() {
       pendingCheckRef.current = action;
       setGenderSheetOpen(true);
     },
-    [guestSession, profileQuery.isPending, toast],
+    [guestSession, profileQuery.isPending, toast, blockNewCheck],
   );
   // 같은 측정은 목록의 순서나 페이지 경계에 영향을 받지 않는다.
   function verdictForRecordAt(index: number) {
@@ -1019,6 +1052,7 @@ export function App() {
         selectedLandmarks?: Landmark[][];
       },
     ) => {
+      if (blockNewCheck()) return;
       const source: CheckSource = opts?.source ?? "camera";
       const isPhoto = source === "photo-library";
       let canvas = canvasIn;
@@ -1435,7 +1469,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, data.refetch, guestSession, saveMutation, toast, cancelAdvice, aiOn],
+    [checks, data.data, data.refetch, guestSession, saveMutation, toast, cancelAdvice, aiOn, blockNewCheck],
   );
 
   const retryingSaveRef = useRef(false);
@@ -2829,6 +2863,7 @@ export function App() {
           });
           window.clearTimeout(deadline);
           settleFallback(measurementId, adviceFailureMessage(code, status));
+          if (guestSession && code === "TRIAL_USED") openSignup();
         } finally {
           if (guestSession && !signal.aborted) {
             setAiEnabled(false);
@@ -2854,7 +2889,7 @@ export function App() {
       ? trial.data?.state === "available"
         ? "첫 AI 분석 무료 · 켜면 외부 AI에 사진 한 장을 보내는 데 동의해요."
         : trial.data?.state === "running" ? "AI 분석 중이에요."
-          : trial.data ? "규칙 점수는 언제든 무료예요. 새 AI 분석은 로그인 후 이용할 수 있어요."
+          : trial.data ? "새 분석은 회원가입 또는 로그인 후 이용할 수 있어요."
             : "무료 체험 상태를 확인해주세요. 규칙 점수는 언제든 무료예요."
       : aiOn
         ? "켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"
@@ -2931,7 +2966,9 @@ export function App() {
   const impressionSummary = state?.reaction ? state.reaction + " " + summaryText : summaryText;
   const verdictPhoto = display?.score != null && !waiting && !busy
     ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
-        reliableCapture, hasObservation: !!verdictOf(display), showLowMeme: state?.showLowMeme ?? false,
+        reliableCapture,
+        hasObservation: verdictPoolFor(display.score, verdictGender, sharedAdvice.analysis, profile).length > 0,
+        showLowMeme: state?.showLowMeme ?? false,
       })
     : null;
 
@@ -3172,21 +3209,7 @@ export function App() {
               </p>
               {verdictOf(display) && <p className="hr-hero-verdict">{verdictOf(display)}</p>}
             </div>
-            {/* 팩폭 사진 슬롯 (목업 A 풀폭, 4:3, radius 26px) */}
-            <figure className="hr-verdict-photo" aria-label={verdictPhoto ? "밈 사진" : "사진 안내"}>
-              {verdictPhoto ? (
-                <img
-                  src={verdictPhoto}
-                  alt="밈 사진"
-                />
-              ) : (
-                <span className="hr-verdict-photo-empty">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" /></svg>
-                  <b>{reliableCapture ? "거울로도 한 번 봐봐" : "사진을 한 장 더 찍어볼까?"}</b>
-                  {!reliableCapture && <small>얼굴이 잘 보이게 빛과 각도를 맞춰 봐</small>}
-                </span>
-              )}
-            </figure>
+            {verdictPhoto && <VerdictPhoto key={verdictPhoto} src={verdictPhoto} />}
             {(guestSession || restored) && !sharedAdvice.busy && <p className="evidence" role="status">
               {display.evaluation?.scoring?.scoringMode === "hybrid" ? "규칙 30% + AI 70%" : "규칙 기반 점수"}
             </p>}
@@ -3196,7 +3219,7 @@ export function App() {
 
           {/* L4 상세 접기 — 점수 카드 밖 독립 카드 */}
           <details className="hr-num-card result-details">
-            <summary className="hr-num-head"><span className="hr-num">1</span><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
+            <summary className="hr-num-head"><span className="hr-num-txt"><b>점수 상세보기</b><small>어디서 점수가 오르고 내렸는지</small></span><span className="hr-num-chev" aria-hidden="true">⌄</span></summary>
                 <div className="hr-bar-meta">
                   <span>
                     {usualScore != null
@@ -3297,9 +3320,7 @@ export function App() {
                 )}
               </div>
             )}
-            {spanObservation(display.evaluation?.faceSpans) && <p className="evidence">
-              얼굴 구간 측정 · {spanObservation(display.evaluation?.faceSpans)}
-            </p>}
+            <FaceDetails analysis={sharedAdvice.analysis} spans={display.evaluation?.faceSpans} />
             {display.scoreKind !== "learned" && display.skinSubScores && Object.values(display.skinSubScores).some(isNum) && (
               <details className="hr-score-technical">
                 <summary>피부 표현 세부 점수</summary>
@@ -3647,10 +3668,16 @@ export function App() {
           >
             결과 문구 복사
           </button>
-          {/* 7. 친구 대결 (결과 화면 맨 아래) */}
+          {/* 7. 친구 대결 */}
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
             <ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
+          {guestSession && resultActive && !waiting && !sharedAdvice.busy &&
+            trial.data?.state === "completed" && trial.data.measurementId === display.measurementId &&
+            display.score != null && display.measurementId && sharedAdvice.analysis &&
+            sharedAdvice.analysis.status !== "unassessable" && (
+              <TrialEnd key={`trial-end-${display.measurementId}`} id={display.measurementId} onReach={showTrialSignup} />
+            )}
         </>
       )}
     </section>
@@ -5130,17 +5157,20 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       {guestSession && <dialog ref={signup} className="guest-signup" aria-labelledby="signupTitle">
         <h2 id="signupTitle">더 자세히 알고 싶다면?</h2>
-        <p>회원가입하고 내 숨은 느좋력과 맞춤 개선 팁을 계속 확인해 보세요.</p>
+        {!automaticSignup && <p>새 분석은 회원가입 또는 로그인 후 이용할 수 있어요.</p>}
         <button type="button" className="btn btn-primary" onClick={() => {
           try {
-            if (recovered && trial.data) sessionStorage.setItem("oemo-trial-binding", trial.data.binding);
+            if (trial.data && (recovered || (trial.data.state === "completed" && !withdrawing &&
+                (trial.data.expiresAt ?? 0) > Date.now()))) {
+              sessionStorage.setItem("oemo-trial-binding", trial.data.binding);
+            }
             else sessionStorage.removeItem("oemo-trial-binding");
           } catch { /* 로그인 후 재촬영 안내 */ }
           location.assign("/login");
         }}>
-          회원가입 / 로그인
+          {automaticSignup ? "회원가입" : "회원가입 / 로그인"}
         </button>
-        <button type="button" className="link-btn" onClick={() => signup.current?.close()}>나중에</button>
+        <button type="button" className="link-btn" onClick={() => signup.current?.close()}>닫기</button>
       </dialog>}
       <main className="wrap">
         {devRoute && devToolsEnabled ? (

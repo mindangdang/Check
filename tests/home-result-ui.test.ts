@@ -53,7 +53,7 @@ describe("결과 목업 구조", () => {
     );
     const order = [
       "hr-hero",
-      "hr-verdict-photo",
+      "<VerdictPhoto",
       "점수 상세보기",
       "<ViralPanel",
       "다시 찍어보기",
@@ -85,10 +85,10 @@ describe("결과 목업 구조", () => {
     expect(app).not.toContain("평소 72");
   });
 
-  test("통합 조언 제목·부위·시간 chip", () => {
+  test("통합 조언 제목·부위 유지 및 시간 배지 제거", () => {
     expect(advisor).toContain("recommendationsFor(aiAnalysis)");
     expect(advisor).toContain("hr-advice-meta");
-    expect(advisor).toContain("hr-advice-time");
+    expect(advisor).not.toContain("hr-advice-time");
   });
 });
 
@@ -139,7 +139,8 @@ describe("목업 CSS 규격 (hr- scope)", () => {
       ".result-details .evidence{margin-top:10px;font-size:14px;line-height:1.65;color:var(--hr-ink-2)",
     );
     expect(viral).not.toContain("num={2}");
-    expect(viral.match(/num=\{3\}/g)?.length).toBe(1); // 기존 카드 1·3·4 유지
+    expect(viral).not.toContain("num={3}");
+    expect(app).not.toContain('className="hr-num"');
     expect(app.match(/<ViralPanel/g)?.length).toBe(1);
   });
 
@@ -176,7 +177,7 @@ describe("목업 CSS 규격 (hr- scope)", () => {
     }
     // 메인 히어로: 점수·팩폭 사진만
     const main = result.slice(0, box1);
-    expect(main).toContain("hr-verdict-photo");
+    expect(main).toContain("<VerdictPhoto");
     expect(main).not.toContain("hr-today-summary");
     expect(main).not.toContain("explanation");
     // 오늘 상태 요약이 상세 explanation을 재사용하지 않음

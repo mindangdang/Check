@@ -133,6 +133,15 @@ describe("local advisor", () => {
     expect(now.length + later.length).toBeLessThanOrEqual(advice.recommendations.length);
   });
 
+  test("Rule 추천은 부위 다양성과 스타일 우선순위에 따라 최대 5개를 표시한다", () => {
+    const base = buildLocalAdvice(features(), colors(), user).recommendations[0]!;
+    const categories = ["fashion", "lip", "makeup", "brow", "hair", "hair"] as const;
+    const { now, later } = tierRecommendations(categories.map((category, index) => ({
+      ...base, category, targetRegion: category, priority: 1 - index / 10, estimatedTimeSeconds: 30,
+    })));
+    expect([...now, ...later].map(r => r.category)).toEqual(["hair", "brow", "lip", "makeup", "fashion"]);
+  });
+
   test("스키마 검증은 잘못된 hex·category를 거부한다", () => {
     const advice = buildLocalAdvice(features(), colors(), user);
     const bad = JSON.parse(JSON.stringify(advice)) as Record<string, unknown>;

@@ -702,6 +702,23 @@ function toPersonalized(rec: AdviceRecommendation): PersonalizedRecommendation {
   };
 }
 
+export function stylingTier(category: string | null, region: string): number {
+  if (category === "hair") return 0;
+  if (category === "brow" || category === "grooming") return 1;
+  if (category === "makeup" || category === "lip") return 2;
+  if (category === "fashion") return region === "outfit" || region === "neck" ? 4 : 3;
+  return 5;
+}
+
+function localOrder(profile?: StylingProfile | null, context?: StylingContext) {
+  const tier = (rec: AdviceRecommendation) => {
+    const category = toStylingCategoryKey(rec.category);
+    return explicitlyPreferred(category, profile, context) ? -1 : stylingTier(category, "outfit");
+  };
+  return (a: AdviceRecommendation, b: AdviceRecommendation) =>
+    tier(a) - tier(b) || b.priority - a.priority;
+}
+
 function finalize(
   candidates: Candidate[],
   profile: StylingProfile | null,
@@ -744,7 +761,7 @@ function finalize(
       };
       return enrichRecommendation(rec, profile, context);
     })
-    .sort((a, b) => b.priority - a.priority);
+    .sort(localOrder(profile, context));
 }
 
 /**
@@ -993,7 +1010,7 @@ export function buildLocalAdvice(
       return true;
     }
     // 메이크업 선호 미설정 + 남성 기본값이면 메이크업 후보를 만들지
-    // 않고 피부·그루밍 대안을 쓴다. 명시 선호/관심 표시는 위에서 이긴다.
+    // 않는다. 명시 선호/관심 표시는 위에서 이긴다.
     if (makeupPreference === "unspecified" && profile?.genderPreference === "male") {
       return false;
     }
@@ -1044,26 +1061,6 @@ export function buildLocalAdvice(
         feasibility: 0.9,
         effort: 0.3,
       });
-    } else {
-      candidates.push({
-        category: "skin",
-        observation: "오늘은 눈 밑 그림자가 평소보다 진해.",
-        title: "눈 밑에 시원한 물수건 30초",
-        targetRegion: "눈 밑",
-        reason: "눈 밑만 살짝 정리해도 눈매가 살아날 듯.",
-        instructions: [
-          "시원한 물수건을 눈 밑에 30초만 대봐.",
-          "비비지 말고 보습제만 얇게 발라줘.",
-        ],
-        expectedVisualEffect: "눈가가 한결 편안해 보일 듯.",
-        estimatedTimeSeconds: 45,
-        confidence: clamp01(0.45 + 0.4 * rel("underEyeDiff")),
-        priority: 0,
-        benefit: clamp01(0.42 + Math.abs(underEyeZ) * 0.2),
-        compatibility: 0.9,
-        feasibility: 0.9,
-        effort: 0.25,
-      });
     }
   }
 
@@ -1097,26 +1094,6 @@ export function buildLocalAdvice(
         compatibility: makeupKnown ? 1 : 0.65,
         feasibility: 0.9,
         effort: 0.3,
-      });
-    } else {
-      candidates.push({
-        category: "skin",
-        observation: "오늘 볼에 평소보다 컬러가 많이 올라왔네.",
-        title: "볼에 시원한 물수건 30초",
-        targetRegion: "볼",
-        reason: "볼 톤만 살짝 정리해보자.",
-        instructions: [
-          "시원한 물수건으로 볼을 30초만 눌러봐.",
-          "문지르지 말고 보습제만 얇게!",
-        ],
-        expectedVisualEffect: "볼 톤이 한결 차분해질 듯.",
-        estimatedTimeSeconds: 45,
-        confidence: clamp01(0.4 + 0.4 * rel("redness")),
-        priority: 0,
-        benefit: 0.52,
-        compatibility: 0.9,
-        feasibility: 0.9,
-        effort: 0.25,
       });
     }
   }
@@ -1172,29 +1149,6 @@ export function buildLocalAdvice(
         compatibility: makeupKnown ? 1 : 0.6,
         feasibility: 0.9,
         effort: 0.3,
-      });
-    } else {
-      candidates.push({
-        category: "skin",
-        observation: (skinLocal.rednessAreaRatio ?? 0) >= 0.045 ? "사진 속 붉은 영역이 넓어." : "볼에 색 차이가 보여.",
-        title: "붉은 부분에만 시원한 물수건",
-        targetRegion: "볼·코 주변",
-        reason: "붉은 경계만 살짝 잡으면 자연스러워.",
-        instructions: [
-          "붉은 부분에 시원한 물수건을 30초만 대봐.",
-          "건조한 곳엔 보습제를 얇게 발라줘.",
-          "문지르거나 짜는 건 금지!",
-        ],
-        expectedVisualEffect: "볼 톤이 한결 고르게 보일 듯.",
-        estimatedTimeSeconds: 45,
-        confidence: clamp01(
-          0.35 + 0.4 * Math.max(rel("rednessAreaRatio"), rel("blemishAreaRatio")),
-        ),
-        priority: 0,
-        benefit: 0.55,
-        compatibility: 0.9,
-        feasibility: 0.9,
-        effort: 0.25,
       });
     }
     limitations.push(
@@ -1254,21 +1208,16 @@ export function buildLocalAdvice(
     const eyeMakeup =
       makeupKnown === true ||
       (makeupPreference === "regular" && makeupCategoryAllowed("makeup"));
-    candidates.push({
-      category: eyeMakeup ? "makeup" : "grooming",
+    if (eyeMakeup && makeupCategoryAllowed("makeup")) candidates.push({
+      category: "makeup",
       observation: "오늘은 눈이 평소보다 살짝 덜 떠졌네.",
-      title: eyeMakeup ? "속눈썹 뿌리만 올려 눈매 열기" : "눈가를 차갑게 눌러 눈매 열기",
+      title: "속눈썹 뿌리만 올려 눈매 열기",
       targetRegion: "눈매",
       reason: "눈매만 살짝 열어도 분위기가 달라질 듯.",
-      instructions: eyeMakeup
-        ? [
-            "뷰러로 속눈썹 뿌리만 살짝 올려봐.",
-            "라인은 빈틈만 채우고 꼬리는 짧게!",
-          ]
-        : [
-            "시원한 물수건을 눈가에 30초만 대봐.",
-            "고개를 살짝 들고 시선은 위로!",
-          ],
+      instructions: [
+        "뷰러로 속눈썹 뿌리만 살짝 올려봐.",
+        "라인은 빈틈만 채우고 꼬리는 짧게!",
+      ],
       expectedVisualEffect: "눈매가 한결 또렷해질 듯.",
       estimatedTimeSeconds: 45,
       confidence: clamp01(0.4 + 0.4 * rel("eyeOpenness")),
@@ -1628,15 +1577,22 @@ export function validateAppearanceAdvice(v: unknown): AppearanceAdvice | null {
 }
 
 /** 추천을 시간대별 티어로 나눈다: 지금 바로(≤60초) / 시간이 조금 있다면. */
-export function tierRecommendations(recs: AdviceRecommendation[]): {
+export function tierRecommendations(recs: AdviceRecommendation[], profile?: StylingProfile | null): {
   now: AdviceRecommendation[];
   later: AdviceRecommendation[];
 } {
-  const sorted = recs
-    .filter((r) => isFiniteNum(r.priority))
-    .sort((a, b) => b.priority - a.priority);
+  const sorted = recs.filter((r) => isFiniteNum(r.priority)).sort(localOrder(profile));
+  const regions = new Set<string>();
+  const diverse: AdviceRecommendation[] = [];
+  const deferred: AdviceRecommendation[] = [];
+  for (const rec of sorted) {
+    if (regions.has(rec.targetRegion)) deferred.push(rec);
+    else diverse.push(rec);
+    regions.add(rec.targetRegion);
+  }
+  const selected = [...diverse, ...deferred].slice(0, 5);
   // 같은 카테고리가 TOP 3를 독점하지 않게 카테고리당 1개 우선
-  const quick = sorted.filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60);
+  const quick = selected.filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60);
   const now: AdviceRecommendation[] = [];
   for (const r of quick) {
     if (now.length >= 3) break;
@@ -1647,6 +1603,6 @@ export function tierRecommendations(recs: AdviceRecommendation[]): {
     if (!now.includes(r)) now.push(r);
   }
   const nowSet = new Set(now);
-  const later = sorted.filter((r) => !nowSet.has(r)).slice(0, 4);
+  const later = selected.filter((r) => !nowSet.has(r));
   return { now, later };
 }

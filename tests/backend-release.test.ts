@@ -24,6 +24,7 @@ mock.module("@hatch/space-sdk", () =>
 );
 const { createApp } = await import("../standalone/app");
 const { Actions } = await import("../server/src/actions");
+const { guestActions } = await import("../standalone/guest");
 import { openUserDb, userDbFileName } from "../standalone/db";
 import { UserDbLimitError } from "../standalone/db-shared";
 import {
@@ -242,6 +243,100 @@ function saveArgs(overrides: Record<string, unknown> = {}): any {
 
 
 describe("SEC-05/RT-03 Vision", () => {
+  test("게스트 첫 체험은 단일 호출로 확정하고 복원·재전송·다른 측정에서 추가 호출하지 않는다", async () => {
+    const { db } = openUserDb(mkdtempSync(join(tmpdir(), "oemo-guest-")), migrationsDir, "guest-test");
+    const binding = "b".repeat(64);
+    const measurementId = "measure-guest-0001";
+    const image = { dataBase64: "/9j/" + "x".repeat(200), mimeType: "image/jpeg" };
+    const imageSha256 = sha256Hex(Uint8Array.from(atob(image.dataBase64), c => c.charCodeAt(0)));
+    const input = saveArgs({ measurementId, imageSha256, faceSpans: { upper: 0.3, middle: 0.4, lower: 0.3 },
+      captureConditions: {
+        faceCount: 1, rollDeg: 0, yawDeg: 0, pitchDeg: 0, faceWidthRatio: 0.58, faceWidthPx: 420,
+        clipped: false, meanFaceL: 58, overFrac: 0.02, shadowDiff: 4, blurRatio: 0.04,
+        occlusion: 0.15, earMean: 0.3, mouthOpen: 0.1, hasColorRoi: true, inputSource: "photo",
+        landmarkStability: 0.9, clipRatio: 0,
+      },
+    });
+    const args = guestActions.guestAnalyze.request.parse({ binding, epoch: 0, consent: true, input, image });
+    const facts = ["arch", "middle", "lipFlakes", "cover", "coveredBrow", "eyeUp", "noseWidth", "even", "mood"]
+      .map(id => ({ id, confidence: "high" }));
+    const recommendations = [
+      ["hair", "hair", "앞머리가 눈썹을 대부분 덮고 있어.", "sweepBangs"],
+      ["brow", "brow", "눈썹 산이 높고 꼬리가 가늘어.", "softArch"],
+      ["lip", "lip", "입술 표면에 들뜬 각질이 보여.", "lipBalm"],
+      ["glasses", "fashion", "안경 윗선이 눈썹을 가리고 있어.", "lowerFrame"],
+    ].map(([region, category, observation, type]) => ({
+      region, category, observation, actions: [{ type, category }], confidence: "high",
+      timing: "now", estimatedSeconds: 30, limitations: null, colorHex: null,
+    }));
+    const categories = {
+      harmony: { level: 7, evidence: "눈썹 산이 높고 꼬리가 가늘어.", scope: "harmony" },
+      skin: { level: 7, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" },
+      styling: { level: 7, evidence: "헤어와 착장이 자연스럽게 이어져.", scope: "styling" },
+      vibe: { level: 7, evidence: "전체 분위기가 차분해 보여.", scope: "vibe" },
+    };
+    const response = {
+      analysis: {
+        schemaVersion: "content-1.5.0", status: "assessable", facts, recommendations,
+        currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
+        cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
+      },
+      experimental: { categories },
+    };
+    // PostgreSQL RPC와 공급자만 대역으로 두고 실제 체험 핸들러, 채점, 검증, 복원을 실행한다.
+    let ticket: any;
+    let display: object;
+    let calls = 0;
+    let state = "available";
+    const ctx = {
+      viewer: { isOwner: true, museId: "guest-test" }, db: () => db, invalidateQueries: () => {},
+      postgres: {
+        guest: { binding }, guestEpoch: () => 0,
+        guestStatus: async () => ({ state, epoch: 0, measurementId, settled: ticket?.settled }),
+        issue: async (_id: string, payloadHash: string, evaluation: object, revision: number | null) => {
+          ticket = { id: "test-ticket", payloadHash, revision, evaluation, settled: ticket?.settled };
+          return ticket.id;
+        },
+        preview: async () => ticket,
+        setGuestDisplay: (value: object) => { display = value; },
+        claim: async () => {
+          expect(state).toBe("available");
+          state = "running";
+          return { key: "content:" + measurementId, claim: "test" };
+        },
+        finish: async (_reservation: object, result: object) => {
+          expect(state).toBe("running");
+          ticket.settled = { ...result, display };
+          state = "completed";
+          return null;
+        },
+      },
+      inference: {
+        modelIdentity: "gpt-6-luna",
+        complete: async (_prompt: string, options: any) => {
+          expect(options.maxAttempts).toBe(1);
+          await options.beforeDispatch();
+          calls++;
+          return options.schema.parse(response);
+        },
+      },
+    } as any;
+    const first = await guestActions.guestAnalyze.handler(ctx, args);
+    expect(first.evaluation?.scoring).toMatchObject({
+      scoringMode: "hybrid", appliedWeights: { rule: 0.3, vlm: 0.7 }, vlmScore: 70,
+    });
+    expect(first.analysis).toMatchObject({ facts, recommendations: recommendations.map(({ region }) => ({ region })) });
+    const restored = await guestActions.guestStatus.handler(ctx, { binding });
+    expect(restored.recovered?.analysis).toEqual(first.analysis!);
+    expect(restored.recovered?.categories).toEqual(first.experimental?.categories);
+    expect(restored.recovered?.check.score).toEqual(first.evaluation?.score);
+    expect((await guestActions.guestAnalyze.handler(ctx, args)).cached).toBe(true);
+    await expect(guestActions.guestAnalyze.handler(ctx, { ...args, input: {
+      ...args.input, measurementId: "measure-guest-0002",
+    } })).rejects.toThrow("TRIAL_USED");
+    expect(calls).toBe(1);
+  });
+
   test("measurementId는 필수다", () => {
     const parsed = Actions.analyzeContent.request.safeParse({
       consent: true,
