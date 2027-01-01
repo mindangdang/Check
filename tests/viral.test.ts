@@ -9,7 +9,8 @@ import {
   type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
   lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema,
 } from "../server/src/shared/viral";
-import { reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
+import { faceFacts } from "../server/src/shared/faceFacts";
+import { verdictTextFor, verdictPoolFor, reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
 import { isUnsafeText } from "../server/src/shared/contentPolicy";
 import { SHARE_CARD_SPECS } from "../server/src/shared/production";
 
@@ -434,6 +435,74 @@ describe("content-1.5.0 통합 추천", () => {
     genderPreference: "unspecified" as const, preferredVibes: [], preferredCategories: [],
     excludedCategories: ["brow"], makeupPreference: "none" as const, availableTimeSeconds: 20,
   };
+  test("W1 · 실제 상태와 방향, 신뢰도, 제외 설정을 모두 만족한 문구만 선택한다", () => {
+    const analysis = { ...lunaContentSchema.parse(input).analysis, status: "partial" as const };
+    const general = verdictPoolFor(76, "male");
+    expect(verdictPoolFor(76, "male", analysis)).toEqual(general);
+    for (const id of ["frame", "neat", "eyeDown"] as const) {
+      expect(verdictPoolFor(76, "male", { ...analysis, facts: [{ id, confidence: "high" }] })).toEqual(general);
+    }
+    const wide = { ...analysis, facts: [{ id: "wide", confidence: "high" }] } as const;
+    const verified = { ...wide, facts: [...wide.facts] };
+    const args = { measurementId: "m", score: 76, gender: "male" as const, analysis: verified };
+    expect(verdictTextFor(args)).toBe("너 그 안경 진짜 좋아한다");
+    expect(verdictTextFor({ ...args, reliableCapture: false })).toBe("");
+    expect(verdictPoolFor(76, "male", verified, { ...profile, excludedCategories: ["fashion"] })).toEqual(general);
+    expect(verdictPoolFor(76, "male", { ...analysis, facts: [{ id: "wide", confidence: "medium" }] })).toEqual(general);
+    expect(verdictPoolFor(76, "male", { ...verified, cameraAnalysis: {
+      ...verified.cameraAnalysis, verdict: "insufficient_evidence",
+    } })).toEqual(general);
+    expect(verdictPoolFor(60, "male", { ...analysis, facts: [{ id: "glare", confidence: "high" }] }))
+      .toEqual(verdictPoolFor(60, "male"));
+    expect(verdictPoolFor(45, "male", { ...analysis, facts: [{ id: "lipFlakes", confidence: "high" }] }, profile))
+      .toEqual(verdictPoolFor(45, "male"));
+  });
+
+  test("W4 · 측정과 사진 상태가 뒷받침하는 행동만 부분 구제·통합·저장·복원한다", () => {
+    const context = { snapshotId: "m", modelVersion: "test", metrics: {}, features: {}, limitations: [],
+      faceSpans: { upper: 0.3, middle: 0.4, lower: 0.3 } };
+    const card = (id: "wide" | "arch" | "middle" | "lipFlakes") => {
+      const fact = faceFacts[id];
+      const category = { wide: "fashion", arch: "brow", middle: "hair", lipFlakes: "lip" }[id];
+      const later = id === "wide";
+      return { region: fact.region, category, observation: fact.observation, timing: later ? "later" : "now",
+        estimatedSeconds: later ? null : 30, confidence: "high", limitations: id === "middle" ? "정면 사진에서 보이는 인상이야." : null,
+        colorHex: null, actions: [{ type: fact.action, category }] };
+    };
+    const ids = ["wide", "arch", "middle", "lipFlakes"] as const;
+    const payload = { ...input, analysis: { ...input.analysis, recommendations: ids.map(card),
+      facts: ids.map(id => ({ id, confidence: "high" })) } };
+    const raw = materializeContent(lunaProviderSchema.parse(payload));
+    const candidate = { ...raw.analysis, status: "partial" as const };
+    const valid = validateContentSemantics(candidate, context).analysis;
+    if (!("recommendations" in valid)) throw new Error("expected unified");
+    expect(valid.recommendations.map(item => item.region)).toEqual(["glasses", "brow", "midface", "lip"]);
+    const step = valid.recommendations[2]!.steps[0]!;
+    const ungrounded = { ...candidate, styleRecommendations: [
+      { styleId: "nerd", reason: "눈썹 산이 높고 꼬리가 가늘어.", actions: [step], confidence: "high" as const },
+    ] };
+    expect(validateContentSemantics(ungrounded, context).analysis.styleRecommendations).toEqual([]);
+    const unmeasured = validateContentSemantics(candidate).analysis;
+    expect(recommendationsFor(unmeasured).map(item => item.region)).toEqual(["glasses", "brow", "lip"]);
+    const partial = salvageProviderContent({ ...payload, analysis: { ...payload.analysis, recommendations: [
+      ...payload.analysis.recommendations, { ...card("arch"), observation: "눈썹이 안 보여." },
+    ] } }, null, context)!;
+    expect(partial.analysis.recommendations).toHaveLength(4);
+    const removed: string[] = [];
+    finalizeRecommendations(valid, [], context, null, removed);
+    expect(valid.recommendations.at(-1)?.region).toBe("glasses");
+    const saved = validateNewContent({ ...raw, analysis: valid,
+      ranking: { generated: 4, selected: 4, rules: 0, removed } }, context, [], null)!;
+    const restored = readStoredContent(saved, context)!;
+    expect(restored.analysis).toEqual(saved.analysis);
+    const projected = projectContent(restored, { ...profile, excludedCategories: ["hair", "fashion", "brow"] }, true);
+    expect(recommendationsFor(projected.analysis)).toHaveLength(0);
+    expect(projected.analysis).toMatchObject({ facts: payload.analysis.facts });
+    expect(projected.experimental?.categories.harmony.level).toBe(7);
+    const altered = { ...valid, facts: [{ id: "wide", confidence: "medium" }] };
+    expect(validateContentAnalysis(altered, context)).toBeNull();
+  });
+
   test("신규 행동은 원문 전체를 검증하고 복원 시에도 현재 제외 정책을 다시 적용한다", () => {
     const prefs = { ...profile, excludedCategories: [], availableTimeSeconds: null };
     const context = { snapshotId: "snap", modelVersion: "test", metrics: {}, features: {}, limitations: [] };

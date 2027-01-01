@@ -2,11 +2,13 @@ import { rubricLevelTo100, ruleOnlyScore, scoringIdentity, VLM_CATEGORY_LABELS, 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { classifyAnalysisErrorCode, isAnalysisErrorCode } from "../../server/src/shared/analysisContract";
 import { memeMirrorUrl } from "./assets/memes";
+import { faceFacts } from "../../server/src/shared/faceFacts";
+import { longerMiddle, spanObservation } from "../../server/src/shared/faceGeometry";
 import { verdictPhotoFor } from "./assets/verdictLowPhotos";
 import { canvasToJpegBase64 } from "./image";
 import { LongTermSection } from "./LongTerm";
 import { ChallengeCard, ViralPanel, WrappedCard, type SharedAdvice } from "./Viral";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import {
   api,
@@ -240,7 +242,7 @@ function fromRecord(c: Omit<CheckRecord, "score"> & { score: number | null }): D
 function verdictFor(
   r: DisplayResult,
   gender: VerdictGender | null,
-  previousText?: string | null,
+  profile: StylingProfile | null,
   analysis?: SharedAdvice["analysis"],
 ): string {
   return verdictTextFor({
@@ -248,7 +250,7 @@ function verdictFor(
     reliableCapture: reliableVerdictCapture(r, analysis),
     gender,
     measurementId: r.measurementId,
-    previousText,
+    analysis, profile,
   });
 }
 
@@ -326,27 +328,6 @@ function relativeDayLabel(dateKey: string, todayKey: string): string {
   if (diff === 0) return "오늘";
   if (diff === 1) return "어제";
   return dateLabel(dateKey);
-}
-
-function CountUp({ target }: { target: number }) {
-  const [value, setValue] = useState(0);
-  useEffect(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setValue(target);
-      return;
-    }
-    let raf = 0;
-    let start: number | null = null;
-    const frame = (ts: number) => {
-      if (start == null) start = ts;
-      const p = clamp((ts - start) / 900, 0, 1);
-      setValue(Math.round(target * (1 - Math.pow(1 - p, 3))));
-      if (p < 1) raf = requestAnimationFrame(frame);
-    };
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [target]);
-  return <>{value}</>;
 }
 
 /** 점수 바 (목업 .bar): 0에서 점수 너비까지 채워진다 */
@@ -610,14 +591,22 @@ export function App() {
     setExtraChecks([]);
     setNextCursor(data.data?.nextCursor ?? null);
   }, [data.data]);
+  const [historyVisible, setHistoryVisible] = useState(5);
+  // 촬영 시점의 동의를 고정한다. 자동 저장된 Rule 행도 확정 전에는 목록에서 숨긴다.
+  const [pendingAi, setPendingAi] = useState<string | null>(null);
+  const [fallbackRow, setFallbackRow] = useState<CheckRecord>();
+  const capturedRule = useRef<CheckRecord | undefined>(undefined);
   const checks = useMemo(() => {
     const seen = new Set<string>();
-    return [...(data.data?.checks ?? []), ...extraChecks].filter((c) => {
+    return [...(data.data?.checks ?? []), ...extraChecks].map(row =>
+      fallbackRow && row.measurementId === fallbackRow.measurementId ? fallbackRow : row,
+    ).filter((c) => {
+      if (c.measurementId && c.measurementId === pendingAi) return false;
       if (seen.has(c.dateKey)) return false;
       seen.add(c.dateKey);
       return true;
     });
-  }, [data.data, extraChecks]);
+  }, [data.data, extraChecks, pendingAi, fallbackRow]);
   const [toastMsg, setToastMsg] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toast = useCallback((msg: string) => {
@@ -661,7 +650,7 @@ export function App() {
   // state closure만으로는 같은 tick의 중복 호출을 막지 못해 ref로도 가드한다
   const busyRef = useRef(false);
   const [scanning, setScanning] = useState(false);
-  const [scanHint, setScanHint] = useState("");
+
   const [session, setSession] = useState<{
     result: DisplayResult;
     extraction: Extraction | null;
@@ -818,21 +807,14 @@ export function App() {
     },
     [guestSession, profileQuery.isPending, toast],
   );
-  /* 문구 고정: 기록 목록에서 직전 기록 문구를 재귀 계산해
-   * 반복 방지까지 포함해 재조회 시에도 같은 문구가 나온다. */
-  const verdictForRecordAt = useCallback(
-    (index: number): string | null => {
-      const c = checks[index];
-      if (!c) return null;
-      const prev =
-        index + 1 < checks.length ? verdictForRecordAt(index + 1) : null;
-      return verdictFor(fromRecord(c), verdictGender, prev);
-    },
-    [checks, verdictGender],
-  );
+  // 같은 측정은 목록의 순서나 페이지 경계에 영향을 받지 않는다.
+  function verdictForRecordAt(index: number) {
+    const row = checks[index];
+    return row ? verdictOf(fromRecord(row)) : null;
+  }
   // 결과·복사·공유에서 판독이 어려운 사진을 셀카 추천으로 표시하지 않는다.
   function forecastFor(r: DisplayResult) {
-    if (!reliableVerdictCapture(r, r === display ? sharedAdvice.analysis : null)) return null;
+    if (!reliableVerdictCapture(r, analysisFor(r))) return null;
     return selfieForecast({
       score: r.score,
       conditionScore: r.conditionScore,
@@ -842,12 +824,16 @@ export function App() {
     });
   }
 
+  function analysisFor(r: DisplayResult) {
+    if (r.measurementId === display?.measurementId && r.revision === display?.revision) return sharedAdvice.analysis;
+    const index = recordAnalyses.findIndex(row => row.measurementId === r.measurementId && row.revision === r.revision);
+    return rowAnalyses[index]?.data?.analysis ?? null;
+  }
+
   function verdictOf(r: DisplayResult): string {
-    const idx = r.measurementId
-      ? checks.findIndex((c) => c.measurementId === r.measurementId)
-      : -1;
-    const previousText = verdictForRecordAt(idx >= 0 ? idx + 1 : 0);
-    return verdictFor(r, verdictGender, previousText, r === display ? sharedAdvice.analysis : null);
+    const analysis = analysisFor(r);
+    if (r.measurementId === pendingAi || (r.evaluation?.analysisKey && !analysis)) return "";
+    return verdictFor(r, verdictGender, profile, analysis);
   }
   const [profileDraft, setProfileDraft] = useState<StylingProfile>(() =>
     emptyProfile(),
@@ -1046,17 +1032,16 @@ export function App() {
           ? crypto.randomUUID()
           : `m-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
       const seq = ++captureSeqRef.current;
+      setPendingAi(aiOn ? measurementId : null);
+      capturedRule.current = undefined;
+      setResultOpen(true);
+      setShareOpen(false);
       cancelAdvice();
       setVlmFailure(null);
       setContent(null);
       const contextAtCapture = { ...contextRef.current };
       const imgUrl = canvas.toDataURL("image/jpeg", 0.85);
       setScanning(true);
-      setScanHint(
-        modelLoadStarted()
-          ? "얼굴 랜드마크 분석 중이에요…"
-          : "얼굴 분석 모델을 불러오는 중이에요. 첫 check만 시간이 걸려요…",
-      );
       setSession({
         result: {
           status: "retake",
@@ -1309,7 +1294,7 @@ export function App() {
                 )
               : null,
         });
-        if (guestSession || result.status === "retake") setScanning(false);
+        setScanning(false);
         if (result.score == null) return;
         const pendingSave: Parameters<typeof api.evaluateCheck>[0] = {
           dateKey: todayKey,
@@ -1326,6 +1311,7 @@ export function App() {
           visual: extraction.visual,
           quality: extraction.quality,
           captureConditions: extraction.conditions,
+          faceSpans: extraction.faceSpans,
           clientScore: result.score,
           imageSha256,
           visionImageSha256,
@@ -1351,6 +1337,9 @@ export function App() {
           const check = canonical.preview ?? canonical.check;
           if (epoch !== withdrawalEpoch.current) return;
           if (check.measurementId !== measurementId) throw new Error("측정 결과가 일치하지 않아요.");
+          if (!preview && !canonical.keptExisting && canonical.check.score != null && !canonical.check.evaluation?.analysisKey) {
+            capturedRule.current = { ...canonical.check, score: canonical.check.score };
+          }
           setSession((prev) => {
             if (!prev || prev.measurementId !== measurementId) return prev;
             // 서버 확정 기록을 그대로 적용한다.
@@ -1375,7 +1364,7 @@ export function App() {
             toast("이번 측정은 품질이 낮아 오늘의 기존 기록을 유지했어요");
           } else {
             toast(
-              `${check.scoreKind === "learned" ? "학습형 점수" : "기본 분석"} ${canonical.check.score}점 · 저장 완료`,
+              aiOn ? "기록을 저장했어요." : `${check.scoreKind === "learned" ? "학습형 점수" : "기본 분석"} ${canonical.check.score}점 · 저장 완료`,
             );
           }
         } catch (e) {
@@ -1420,7 +1409,7 @@ export function App() {
         setBusy(false);
       }
     },
-    [checks, data.data, guestSession, saveMutation, toast, cancelAdvice],
+    [checks, data.data, guestSession, saveMutation, toast, cancelAdvice, aiOn],
   );
 
   const retryingSaveRef = useRef(false);
@@ -2048,22 +2037,38 @@ export function App() {
   const viewingRecord =
     viewingId != null ? (checks.find((c) => c.id === viewingId) ?? null) : null;
 
+  const recordAnalyses = (tab === "history" ? checks.slice(0, historyVisible) : todayRecord ? [todayRecord] : [])
+    .filter(row => !!row.measurementId && !!row.evaluation?.analysisKey && row.id !== viewingId);
+  const rowAnalyses = useQueries({
+    queries: recordAnalyses.map(row => ({
+      queryKey: ["contentAnalysis", row.measurementId, row.revision, advicePreferences],
+      enabled: !guestSession && !withdrawing,
+      queryFn: ({ signal }: { signal: AbortSignal }) => api.getContentAnalysis({
+        measurementId: row.measurementId!, revision: row.revision,
+      }, { signal }),
+      retry: false,
+      staleTime: 60_000,
+    })),
+  });
+  const storedDisplay = viewingRecord ?? (session?.saved && session.result.evaluation?.analysisKey &&
+    !content?.analysis ? session.result : null);
   const historyAnalysis = useQuery({
-    queryKey: ["contentAnalysis", viewingRecord?.measurementId, viewingRecord?.revision, advicePreferences],
-    enabled: !!viewingRecord?.measurementId && !guestSession && !withdrawing,
+    queryKey: ["contentAnalysis", storedDisplay?.measurementId, storedDisplay?.revision, advicePreferences],
+    enabled: !!storedDisplay?.measurementId && !guestSession && !withdrawing,
     queryFn: ({ signal }) => api.getContentAnalysis({
-      measurementId: viewingRecord!.measurementId!, revision: viewingRecord!.revision,
+      measurementId: storedDisplay!.measurementId!, revision: storedDisplay!.revision!,
     }, { signal }),
     retry: false,
     gcTime: 0,
   });
+  const waiting = !!session && pendingAi === session.measurementId;
   const display: DisplayResult | null = viewingId != null
     ? viewingRecord && fromRecord(viewingRecord)
     : (session?.result ?? null);
   const displayImg = viewingId != null ? null : (session?.imgUrl || null);
 
   const todayDisplay: DisplayResult | null =
-    session && !viewingRecord && session.result.score != null
+    session && !waiting && !viewingRecord && session.result.score != null
       ? session.result
       : todayRecord
         ? fromRecord(todayRecord)
@@ -2245,7 +2250,6 @@ export function App() {
     useState(false);
   const [confirmDev, setConfirmDev] = useState(false);
   const [historyRange, setHistoryRange] = useState<7 | 30 | 0>(7);
-  const [historyVisible, setHistoryVisible] = useState(5);
   const [legalOpen, setLegalOpen] = useState<"terms" | "privacy" | null>(null);
   // 개발자 전용 경로: #/dev 해시로만 열린다 (일반 화면·하단 네비에 없음)
   const [devRoute, setDevRoute] = useState<boolean>(
@@ -2359,6 +2363,8 @@ export function App() {
     setVlmFailure(null);
     setContent(null);
     setStylingBefore(null);
+    setPendingAi(null);
+    setFallbackRow(undefined);
     setShareOpen(false);
     void queryClient.cancelQueries({ queryKey: ["checks"] });
     queryClient.removeQueries({ queryKey: ["contentAnalysis"] });
@@ -2508,8 +2514,39 @@ export function App() {
   const imageHash = session?.result.evaluation?.visionImageSha256 ?? session?.result.evaluation?.imageSha256 ??
     session?.snapshotInput?.visionImageSha256 ?? session?.snapshotInput?.imageSha256;
   const available = !!(resultActive && !pageSuspended && visionConfigured && session?.imageBase64 && imageHash);
+  const settleFallback = (measurementId: string, error: string) => {
+    const row = capturedRule.current;
+    if (row?.measurementId === measurementId) setFallbackRow(row);
+    setPendingAi(current => current === measurementId ? null : current);
+    setContent({ measurementId, busy: false, error, analysis: null });
+  };
+  useLayoutEffect(() => {
+    if (!pendingAi || busy) return;
+    if (!aiOn && adviceRequest.current) cancelAdvice();
+    if (!waiting || !session || session.result.score == null || session.result.status === "retake" ||
+        session.result.evaluation?.analysisKey || !aiOn) {
+      setPendingAi(null);
+      return;
+    }
+    if (!resultActive || pageSuspended) {
+      cancelAdvice();
+      if (capturedRule.current?.measurementId === pendingAi) setFallbackRow(capturedRule.current);
+      setSession(null);
+      setPendingAi(null);
+      return;
+    }
+    if (!available || (guestSession && !adviceRequest.current &&
+        (trial.isError || (trial.data && trial.data.state !== "available") || !session.snapshotInput?.imageSha256))) {
+      settleFallback(pendingAi, "AI 분석을 시작할 수 없어 기본 분석을 보여드려요.");
+    }
+  });
   // 프로필은 화면 진입 시에도 갱신된다. 자동 갱신만으로 실패한 요청을 반복하지 않는다.
   useLayoutEffect(() => {
+    if (adviceRequest.current && pendingAi) {
+      cancelAdvice();
+      settleFallback(pendingAi, "설정이 바뀌어 기본 분석을 보여드려요.");
+      return;
+    }
     cancelAdvice();
     setContent(prev => prev?.error || prev?.analysis ? prev : null);
   }, [advicePreferences, cancelAdvice]);
@@ -2577,35 +2614,44 @@ export function App() {
       leave();
     };
   }, [available, aiOn, cancelAdvice, clearAiResults, clearTrialResult, guestSession, invalidate, queryClient, trialBinding, trial.refetch]);
-  const restored = recovered && recovered.check.evaluation?.analysisKey === display?.evaluation?.analysisKey &&
-    recovered.check.measurementId === display?.measurementId ? recovered : null;
-  const categoryEvidence = restored?.categories ?? (viewingRecord ? historyAnalysis.data?.categories
-    : content?.measurementId === display?.measurementId ? content?.diagnostics?.experimental?.categories : null);
+  const restored = recovered && !!display?.evaluation?.analysisKey && recovered.check.evaluation?.analysisKey === display.evaluation.analysisKey &&
+    recovered.check.measurementId === display?.measurementId && recovered.check.revision === display.revision ? recovered : null;
+  const matchedContent = content?.measurementId === display?.measurementId &&
+    content?.diagnostics?.evaluation?.analysisKey === display?.evaluation?.analysisKey &&
+    (content?.diagnostics?.revision == null || content.diagnostics.revision === display?.revision) ? content : null;
+  const categoryEvidence = restored?.categories ?? (storedDisplay ? historyAnalysis.data?.categories
+    : matchedContent?.diagnostics?.experimental?.categories ?? null);
   const excluded = excludedActionCategories(profile);
-  const visibleAnalysis = restored?.analysis ?? (viewingRecord ? historyAnalysis.data?.analysis ?? null
-    : content?.measurementId === display?.measurementId ? content?.analysis ?? null : null);
+  const visibleAnalysis = restored?.analysis ?? (storedDisplay ? historyAnalysis.data?.analysis ?? null
+    : matchedContent?.analysis ?? null);
   const sharedAdvice: SharedAdvice = {
     guest: guestSession,
     guestSpent: trial.data?.state !== "available",
     historical: !!viewingRecord,
     analysis: visibleAnalysis ? userAnalysis(visibleAnalysis, profile) : null,
-    busy: viewingRecord ? historyAnalysis.isFetching : content?.busy || (guestSession && trial.data?.state === "running"),
-    error: restored ? null : viewingRecord ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
+    busy: storedDisplay ? historyAnalysis.isFetching : content?.busy || (waiting && guestSession && trial.data?.state === "running"),
+    error: restored ? null : storedDisplay ? historyAnalysis.isError ? "저장된 분석을 불러오지 못했어요." : null : content?.error ?? null,
     consent: aiOn,
-    available,
+    available: available && waiting,
     onConsent: handleAiToggle,
     request: () => {
-      if (guestSession && (!aiOn || content?.error || trial.isError || trial.data?.state !== "available")) {
-        handleAiToggle(true);
-        return;
-      }
-      if (!session?.imageBase64 || !aiOn || !available || withdrawing || adviceRequest.current || retryingSaveRef.current ||
+      if (!waiting || !session?.imageBase64 || !aiOn || !available || withdrawing || adviceRequest.current || retryingSaveRef.current ||
           content?.busy || content?.analysis) return;
       const { measurementId, imageBase64, signedSnapshot, snapshotInput } = session;
       const controller = new AbortController();
       adviceRequest.current = controller;
       const { signal } = controller;
       const startedAt = performance.now();
+      const deadline = window.setTimeout(() => {
+        if (adviceRequest.current !== controller || sessionRef.current?.measurementId !== measurementId) return;
+        cancelAdvice();
+        settleFallback(measurementId, "AI 분석 시간이 초과됐어요.");
+        if (guestSession) {
+          setAiEnabled(false);
+          void trial.refetch();
+        }
+      }, 65_000);
+      signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
       setVlmFailure(null);
       setContent({ measurementId, busy: true, error: null, analysis: null });
       trackAnalytics("content_analysis_requested");
@@ -2658,6 +2704,10 @@ export function App() {
               sessionRef.current?.measurementId !== measurementId ||
               sessionRef.current.result.revision !== session.result.revision) return;
           const evaluation = response.evaluation;
+          if (!evaluation || !response.analysis || response.failure || !evaluation.analysisKey || evaluation.score == null ||
+              evaluation.score !== evaluation.scoring?.finalScore || (session.saved && response.revision == null)) {
+            throw Object.assign(new Error("분석 결과를 확인할 수 없어요."), { code: response.failure?.code ?? "INVALID_RESPONSE" });
+          }
           if (evaluation && response.analysis) {
             if (evaluation.measurementId !== measurementId ||
                 (evaluation.visionImageSha256 ?? evaluation.imageSha256) !== imageHash ||
@@ -2686,17 +2736,10 @@ export function App() {
             }
           }
           adviceRequest.current = null;
-          const code = response.failure?.code ?? (response.analysis ? null : "INVALID_RESPONSE");
-          if (code) {
-            setVlmFailure({
-              code, category: isAnalysisErrorCode(code) ? classifyAnalysisErrorCode(code).category : "action",
-              stage: response.failure?.stage ?? "response",
-              issues: response.failure?.issues,
-              status: 200, providerStatus: response.failure?.providerStatus ?? null,
-            });
-          }
+          setPendingAi(null);
+          window.clearTimeout(deadline);
           setContent({
-            measurementId, busy: false, analysis: response.analysis, error: code ? adviceFailureMessage(code, 200) : null,
+            measurementId, busy: false, analysis: response.analysis, error: null,
             diagnostics: { ...response, totalMs: Math.round(performance.now() - startedAt) },
           });
         } catch (error: unknown) {
@@ -2722,9 +2765,10 @@ export function App() {
               ? "snapshot_validation" : stage),
             issues: failure?.issues, requestId: failure?.requestId,
           });
-          setContent({ measurementId, busy: false, error: adviceFailureMessage(code, status), analysis: null });
+          window.clearTimeout(deadline);
+          settleFallback(measurementId, adviceFailureMessage(code, status));
         } finally {
-          if (guestSession) {
+          if (guestSession && !signal.aborted) {
             setAiEnabled(false);
             void trial.refetch();
           }
@@ -2735,7 +2779,7 @@ export function App() {
   };
   // 실패도 완료 상태다. 같은 조건의 화면 재진입과 렌더링은 새 요청을 만들지 않는다.
   useEffect(() => {
-    if (aiOn && available && !content && !adviceRequest.current &&
+    if (waiting && aiOn && available && !content && !adviceRequest.current &&
         (!guestSession || (!trial.isError && trial.data?.state === "available" && session?.snapshotInput?.imageSha256))) {
       sharedAdvice.request();
     }
@@ -2817,13 +2861,13 @@ export function App() {
       ? display.score - prevRecord.score
       : null;
   // 점수만으로 부위를 추측하지 않는다. 표시·복사에 동일한 제외 필터 적용 결과를 쓴다.
-  const reliableCapture = !!display && reliableVerdictCapture(display, sharedAdvice.analysis);
+  const reliableCapture = !!display && !waiting && !busy && (!display.evaluation?.analysisKey || !!sharedAdvice.analysis) && reliableVerdictCapture(display, sharedAdvice.analysis);
   const state = display?.score != null
-    ? verdictState(display.score, reliableCapture, sharedAdvice.analysis, verdictGender)
+    ? verdictState(display.score, reliableCapture, sharedAdvice.analysis, verdictGender, { profile })
     : null;
   const summaryText = state?.styleEvidence ? state.summary + " · 스타일 " + state.styleEvidence : state?.summary;
   const impressionSummary = state?.reaction ? state.reaction + " " + summaryText : summaryText;
-  const verdictPhoto = display?.score != null
+  const verdictPhoto = display?.score != null && !waiting && !busy
     ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
         reliableCapture, showLowMeme: state?.showLowMeme ?? false,
       })
@@ -2904,9 +2948,9 @@ export function App() {
           <div className="scanline" />
         </div>
       )}
-      {scanning ? (
+      {scanning || (!viewingRecord && (waiting || busy)) ? (
         <p className="hint" role="status">
-          {scanHint || "얼굴을 분석하고 있어요…"}
+          {scanning ? "얼굴 분석 중" : busy ? "결과 정리 중" : "얼굴 분석 완료 · 스타일 분석 중"}
         </p>
       ) : display.status === "retake" ? (
         <div className="retake-box" role="alert">
@@ -3062,7 +3106,7 @@ export function App() {
             <div className="hr-hero-score">
               <p className="hr-hero-label">오늘의 느좋력</p>
               <p className="hr-hero-num">
-                <CountUp target={display.score ?? 0} /><small>점</small>
+                {display.score}<small>점</small>
               </p>
               {verdictOf(display) && <p className="hr-hero-verdict">{verdictOf(display)}</p>}
             </div>
@@ -3084,8 +3128,7 @@ export function App() {
             {(guestSession || restored) && !sharedAdvice.busy && <p className="evidence" role="status">
               {display.evaluation?.scoring?.scoringMode === "hybrid" ? "규칙 30% + AI 70%" : "규칙 기반 점수"}
             </p>}
-            {sharedAdvice.busy && !viewingRecord && <p role="status" className="evidence">규칙 기반 점수 · AI 분석 중이에요.</p>}
-            {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">AI 분석을 완료하지 못해 규칙 기반 점수를 유지했어요.</p>}
+            {sharedAdvice.error && !viewingRecord && <p role="status" className="evidence">{sharedAdvice.error}</p>}
           </section>}
           {display.score == null && <p role="status">평가 범위가 부족해 종합 점수를 산출하기 어려워요.</p>}
 
@@ -3192,6 +3235,9 @@ export function App() {
                 )}
               </div>
             )}
+            {spanObservation(display.evaluation?.faceSpans) && <p className="evidence">
+              얼굴 구간 측정 · {spanObservation(display.evaluation?.faceSpans)}
+            </p>}
             {display.scoreKind !== "learned" && display.skinSubScores && Object.values(display.skinSubScores).some(isNum) && (
               <details className="hr-score-technical">
                 <summary>피부 표현 세부 점수</summary>
@@ -3269,6 +3315,10 @@ export function App() {
             onClick={restoreTrial}>무료 AI 결과 다시 보기</button>}
           <ViralPanel key={`viral-${display.measurementId}-${display.revision}`}
             advice={sharedAdvice} measurementId={display.measurementId}
+            scoreEvidence={[
+              ...Object.values(categoryEvidence ?? {}).map(item => item.evidence),
+              ...(longerMiddle(display.evaluation?.faceSpans) ? [faceFacts.middle.observation] : []),
+            ]}
             reaction={state?.reaction ? { text: state.reaction, evidence: state.summary } : undefined}
             localAdvice={viewingRecord ? null : session?.advice ?? null}
             profile={profile}

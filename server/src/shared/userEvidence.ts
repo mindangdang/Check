@@ -1,5 +1,7 @@
 // 내부 측정값과 분리한 표시용 관찰 어휘. 문장 전체가 허용된 관찰이어야 한다.
 // 숫자 치환이나 부분 문자열 추출로 원문을 다시 조립하지 않는다.
+import { faceFacts } from "./faceFacts";
+
 const observations = [
   "눈썹과 안경 윗선이 나란해 보여.", "눈썹 산이 높고 꼬리가 가늘어.",
   "눈 밑과 코끝 사이가 이마보다 길어 보여.", "눈썹과 눈 사이가 좁아 보여.",
@@ -38,7 +40,7 @@ const observationForm = new RegExp(
   `^(?:사진에서 |사진 속 )?(?:${subjects.join("|")})(?:이|가|은|는) (?:살짝 |조금 |비교적 )?(?:${features.join("|")}) 보여\\.?$`,
   "u",
 );
-const approved = new Set(observations);
+const approved = new Set([...observations, ...Object.values(faceFacts).map(fact => fact.observation)]);
 export const observationGuide = [
   `관찰은 다음 예문 중 사진에서 확인한 것만 그대로 쓰거나, [주어]이/가 [특징] 보여. 형식으로 쓴다.`,
   `주어: ${subjects.join(", ")} / 특징: ${features.join(", ")}`,

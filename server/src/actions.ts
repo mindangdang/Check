@@ -96,6 +96,7 @@ import {
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
+import { canCompareSpans, faceSpansSchema } from "./shared/faceGeometry";
 import { buildEvaluation, SNAPSHOT_VERSION, type EvaluationSnapshot } from "./shared/scoringVNext";
 const categoryScores = z.object({
   puffiness: z.number().min(0).max(100).nullable(),
@@ -1433,6 +1434,7 @@ const evaluateCheck = defineAction({
         expectedBaselineRevision: z.number().int().min(0).optional(),
         forceReplace: z.boolean().optional(),
         captureConditions: captureConditionsSchema.optional(),
+        faceSpans: faceSpansSchema.optional(),
         /** 촬영 전 Vision 동의 여부 (snapshot 상태 기록용, payload hash 제외) */
         visionConsent: z.boolean().optional(),
         imageSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -1530,6 +1532,7 @@ const evaluateCheck = defineAction({
         visual: args.visual,
         quality: args.quality,
         captureConditions: args.captureConditions ?? null,
+        faceSpans: args.faceSpans,
         imageSha256: args.imageSha256,
         visionImageSha256: args.visionImageSha256,
       });
@@ -1635,6 +1638,7 @@ const evaluateCheck = defineAction({
         result, measured: args.measured, visual: args.visual,
         measurementId: args.measurementId, imageSha256: args.imageSha256,
       });
+      if (args.faceSpans && canCompareSpans(args.captureConditions)) evaluation.faceSpans = args.faceSpans;
       if (args.visionImageSha256) evaluation.visionImageSha256 = args.visionImageSha256;
       evaluation.rules = ruleFixes(evaluation, await loadStylingProfile(ctx), args.quality.lighting);
       evaluation.scoring = representativeScore(evaluation.score, CONFIG_VERSION);
@@ -3798,7 +3802,7 @@ export const Actions = {
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
           const provider = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile),
+            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile, trusted),
           });
           raw = materializeContent(provider);
         } catch (error) {

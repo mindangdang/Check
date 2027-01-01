@@ -1,5 +1,6 @@
 // UX 5가지 요구사항 검증: 점수 문구·성별 필수·사진 완화·초록 가이드·단순화.
 // 합성 조건 grid 기준이며 실사진 성공률이 아니다 (실사진 미검증).
+import { measureSpans, spanObservation } from "../server/src/shared/faceGeometry";
 import { describe, expect, mock, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -181,6 +182,19 @@ const photo = (over: Partial<CaptureConditions>): CaptureConditions => ({
   landmarkStability: 0.9,
   clipRatio: 0,
   ...over,
+});
+
+test("얼굴 구간은 눈썹선 양쪽을 평균하고 자세·가림·잘림·역순 좌표에서는 비교를 보류한다", () => {
+  const y = (i: number) => ({ 10: 0, 105: 0.25, 334: 0.35, 2: 0.7, 152: 1 } as Record<number, number>)[i]!;
+  const spans = measureSpans(y, photo({}))!;
+  expect(spans.upper).toBeCloseTo(0.3);
+  expect(spans.middle).toBeCloseTo(0.4);
+  expect(spans.lower).toBeCloseTo(0.3);
+  expect(spanObservation(spans)).toContain("중안부");
+  for (const conditions of [{ yawDeg: 25 }, { clipRatio: 0.1 }, { occlusion: 0.3 }, { faceWidthRatio: 0.9 }]) {
+    expect(measureSpans(y, photo(conditions))).toBeUndefined();
+  }
+  expect(measureSpans(i => i === 2 ? 0.1 : y(i), photo({}))).toBeUndefined();
 });
 
 describe("사진 가져오기 완화 게이트", () => {

@@ -3,6 +3,11 @@ import { ACTION_CATEGORIES, type ActionCategory } from "./contentPolicy";
 
 // 한 가지 행동에 여러 제외 정책이 적용될 수 있다. 관찰 부위는 이 표에 관여하지 않는다.
 const catalog = {
+  sideVolume: ["hair", "옆머리에 볼륨을 더해봐", "광대 옆 머리카락을 손끝으로 가볍게 들어 올려봐.", "얼굴 양옆에 가로선이 생겨.", "세로로 긴 느낌이 줄어들 수 있어."],
+  softArch: ["brow", "완만한 눈썹 라인", "눈썹 산 바로 아래만 펜슬로 살짝 채워봐.", "눈썹 산의 각도가 완만해져.", "눈매가 부드러워 보여.", "makeup"],
+  narrowFrame: ["fashion", "얼굴 폭에 맞는 테", "안경 양 끝이 관자놀이 안쪽에 오는 테를 골라봐.", "테가 얼굴 윤곽 밖으로 덜 나와.", "윤곽과 안경이 자연스럽게 이어져 보여."],
+  lowerFrame: ["fashion", "눈썹 선이 보이는 테", "안경 윗선이 눈썹 바로 아래에 오는 테를 써봐.", "눈썹과 테 사이에 여백이 생겨.", "눈매가 또렷해 보여."],
+  lipBalm: ["lip", "립밤 얇게 발라봐", "립밤을 입술 중앙부터 양끝까지 얇게 발라봐.", "들뜬 부분에 윤기가 돌아.", "입술 표면이 한결 매끈해 보여."],
   sweepBangs: ["hair", "앞머리 옆으로 넘겨봐", "앞머리를 옆으로 넘겨봐.", "눈썹 위의 공간이 열려.", "눈매가 더 또렷해 보여."],
   liftBangs: ["hair", "앞머리 살짝 올려봐", "앞머리를 눈썹 위로 올려봐.", "이마가 살짝 드러나.", "이마가 더 넓어 보여."],
   tuckHair: ["hair", "옆머리 한쪽만 넘겨봐", "옆머리를 귀 뒤로 넘겨봐.", "볼 옆에 여백이 생겨.", "턱선이 더 또렷해 보여."],
@@ -23,7 +28,9 @@ const catalog = {
   blot: ["grooming", "코 옆 광택만 눌러봐", "코 옆을 티슈로 가볍게 눌러봐.", "코 옆 반사가 줄어.", "피부가 한결 차분해 보여."],
 } as const satisfies Record<string, readonly [ActionCategory, string, string, string, string, ActionCategory?]>;
 
-type ActionType = keyof typeof catalog;
+export type ActionType = keyof typeof catalog;
+// 이 행동들은 구조화 관찰을 대조할 수 있는 추천 카드에서만 허용한다.
+export const factActions = new Set<ActionType>(["sideVolume", "softArch", "narrowFrame", "lowerFrame", "lipBalm"]);
 const types = Object.keys(catalog) as [ActionType, ...ActionType[]];
 export const actionSchema = z.object({
   type: z.enum(types), category: z.enum(ACTION_CATEGORIES),
@@ -52,11 +59,11 @@ export function actionForStep(step: string): Action | undefined {
 
 export function allowedStep(step: string, excluded: Set<string>) {
   const action = actionForStep(step);
-  return !!action && categories(action.type).every(key => !excluded.has(key));
+  return !!action && !factActions.has(action.type) && categories(action.type).every(key => !excluded.has(key));
 }
 
 export function allowedImprovement(text: string, excluded: Set<string>) {
-  return types.some(type => (catalog[type][1] === text || catalog[type][2] === text) &&
+  return types.some(type => !factActions.has(type) && (catalog[type][1] === text || catalog[type][2] === text) &&
     categories(type).every(key => !excluded.has(key)));
 }
 
@@ -92,7 +99,9 @@ const legacySteps: Record<string, ActionType> = {
   "가르마 벌리기": "partHair", "중앙에 톡톡 찍어.": "roseLip",
 };
 function legacyType(step: string) {
-  return actionForStep(step)?.type ?? (Object.hasOwn(legacySteps, step) ? legacySteps[step] : undefined);
+  const action = actionForStep(step);
+  if (action && factActions.has(action.type)) return undefined;
+  return action?.type ?? (Object.hasOwn(legacySteps, step) ? legacySteps[step] : undefined);
 }
 
 export function legacyActions(card: ActionCard, excluded: Set<string>) {

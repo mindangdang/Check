@@ -1,5 +1,5 @@
 import { actionGuide, actionList, actionForStep, allowedImprovement, allowedStep, describeActions,
-  legacyActions, legacyDisplay, validActions } from "./styleActions";
+  factActions, legacyActions, legacyDisplay, validActions } from "./styleActions";
 import { captureTips, observationGuide, userEvidence, userLimitation } from "./userEvidence";
 import { CHECK_TONE, STYLE_OBSERVATION_TONE } from "./tone";
 // Viral Content & Social Growth — deterministic content layer + registries.
@@ -16,9 +16,12 @@ import {
   normalizeActionText, unsafeInPreviousStorage, unsafeUnit, type ActionCategory,
 } from "./contentPolicy";
 
+import { faceFacts, factGuide, factList, factFor } from "./faceFacts";
+import { longerMiddle, spanObservation, type FaceSpans } from "./faceGeometry";
+
 export const LEGACY_CONTENT_SCHEMA_VERSION = "content-1.4.0";
 export const CONTENT_SCHEMA_VERSION = "content-1.5.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-2.3.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-2.4.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -251,12 +254,13 @@ const unifiedFields = storedFields.pick({
 }).extend({
   schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
   status: storedAnalysis.shape.status,
+  facts: factList.optional(),
   recommendations: z.array(z.union([recommendation, ruleRecommendation])).max(5),
 });
 const unifiedAnalysis = unifiedFields.superRefine((value, ctx) => {
   const count = value.recommendations.length;
   const invalid = value.status === "unassessable"
-    ? count || value.tags.length || value.currentStyle.styleIds.length ||
+    ? count || value.facts?.length || value.tags.length || value.currentStyle.styleIds.length ||
       value.currentStyle.evidence.length || value.styleRecommendations.length
     : (value.status === "success") !== (count >= 3);
   if (invalid) ctx.addIssue({ code: "custom", path: ["status"], message: "inconsistent recommendations" });
@@ -285,7 +289,7 @@ const providerAssessment = assessment.extend({ scope: evidenceScope });
 const observation = text(80).nullable();
 const sharedContent = unifiedFields.pick({
   schemaVersion: true, currentStyle: true, tags: true, styleRecommendations: true,
-  cameraAnalysis: true, limitations: true,
+  cameraAnalysis: true, limitations: true, facts: true,
 }).shape;
 export const lunaContentSchema = z.object({
   analysis: z.object({
@@ -299,7 +303,7 @@ export const lunaContentSchema = z.object({
     }).strict(),
   }).strict(),
 }).strict().superRefine(({ analysis, experimental }, ctx) => {
-  if (analysis.status === "unassessable" && (analysis.recommendations.length ||
+  if (analysis.status === "unassessable" && (analysis.facts?.length || analysis.recommendations.length ||
       analysis.tags.length || analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
     ctx.addIssue({ code: "custom", path: ["analysis", "recommendations"], message: "unassessable requires empty recommendations" });
   }
@@ -324,7 +328,7 @@ export const lunaProviderSchema = z.object({
   experimental: lunaContentSchema.shape.experimental,
 }).strict().superRefine(({ analysis, experimental }, ctx) => {
   const reject = (path: string) => ctx.addIssue({ code: "custom", path: [path], message: "unverified content" });
-  if (analysis.status === "unassessable" && (analysis.recommendations.length || analysis.tags.length ||
+  if (analysis.status === "unassessable" && (analysis.facts?.length || analysis.recommendations.length || analysis.tags.length ||
       analysis.currentStyle.styleIds.length || analysis.currentStyle.evidence.length || analysis.styleRecommendations.length)) {
     reject("analysis");
   }
@@ -334,6 +338,7 @@ export const lunaProviderSchema = z.object({
         (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
   }
   for (const c of Object.values(experimental.categories)) {
+    if (c.evidence === faceFacts.middle.observation) reject("categories");
     if (c.level !== null && (analysis.status === "unassessable" || !userEvidence(c.evidence) ||
         !isValidScoringEvidence(c.evidence))) reject("categories");
     if (c.level === null && !userEvidence(c.evidence) && !userLimitation(c.evidence)) reject("categories");
@@ -421,6 +426,7 @@ export interface AdviceMetricContextFeature {
   reliability?: number | null;
 }
 export interface AdviceMetricContext {
+  faceSpans?: FaceSpans;
   engine?: string;
   registryVersion?: string;
   regionVisibility?: Record<string, string>;
@@ -479,6 +485,7 @@ export function normalizeAdviceMetricContext(context: AdviceMetricContext) {
     calibrationVersion: context.calibrationVersion ?? null,
     metrics,
     features,
+    faceSpans: context.faceSpans,
     limitations: [...new Set(context.limitations ?? [])].sort(),
   };
 }
@@ -635,8 +642,10 @@ function checkSemantics(
     .filter((v, i) => !unsafe(`currentStyle.evidence[${i}]`, v));
   analysis.styleRecommendations = analysis.styleRecommendations.flatMap((r, i) => {
     if (unsafe(`styleRecommendations[${i}].reason`, r.reason)) return [];
-    const actions = r.actions.filter((v, j) =>
-      !unsafe(`styleRecommendations[${i}].actions[${j}]`, v));
+    const actions = r.actions.filter((v, j) => {
+      const action = actionForStep(v);
+      return !(action && factActions.has(action.type)) && !unsafe(`styleRecommendations[${i}].actions[${j}]`, v);
+    });
     if (!actions.length) return [];
     if (unsafe(`styleRecommendations[${i}]`, r.reason, ...actions)) return [];
     return [{ ...r, actions }];
@@ -662,9 +671,20 @@ function checkSemantics(
   if ("recommendations" in analysis) {
     if (analysis.status === "unassessable") {
       analysis.recommendations = [];
+      delete analysis.facts;
       analysis.styleRecommendations = [];
       analysis.tags = [];
       analysis.currentStyle = { styleIds: [], evidence: [] };
+    }
+    // 측정에 의존하는 관찰은 모델 선언만으로 인정하지 않는다.
+    const measured = longerMiddle(context?.faceSpans);
+    if (analysis.facts) {
+      analysis.facts = analysis.facts.filter(fact => fact.id !== "middle" || measured);
+    }
+    if (!measured) {
+      analysis.currentStyle.evidence = analysis.currentStyle.evidence.filter(text => text !== faceFacts.middle.observation);
+      analysis.cameraAnalysis.observations = analysis.cameraAnalysis.observations.filter(text => text !== faceFacts.middle.observation);
+      analysis.styleRecommendations = analysis.styleRecommendations.filter(item => item.reason !== faceFacts.middle.observation);
     }
     // 후보 검증에서는 순서와 중복을 유지한다. 제외·시간 조건을 통과한 후보만 비교한다.
     analysis.recommendations = analysis.recommendations.flatMap((item, i) => {
@@ -673,7 +693,10 @@ function checkSemantics(
       const reason = "recommendationReason" in item ? item.recommendationReason : undefined;
       const limitations = "limitations" in item ? item.limitations : undefined;
       if (unsafe(path, item.title, item.observation, ...item.steps, reason, item.expectedVisualEffect, limitations)) return [];
-      if (!validRecommendation(item)) {
+      const fact = factFor(item.observation);
+      const grounded = analysis.facts?.some(f => f.confidence === "high" && faceFacts[f.id] === fact);
+      const needsFact = item.observation === faceFacts.middle.observation || item.actions?.some(action => factActions.has(action.type));
+      if (!validRecommendation(item) || (needsFact && !grounded)) {
         warn("FIELD_SALVAGED", path, "missing or inconsistent evidence");
         return [];
       }
@@ -761,7 +784,7 @@ const salvageEnumArray = <T extends string>(v: unknown, ids: readonly T[], count
     ? [...new Set(v.map((item) => salvageEnum(item, ids)).filter((item): item is T => item !== null))].slice(0, count)
     : [];
 /** 파싱된 Luna 분석에서만 단위별로 구조를 복구한다. */
-function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean, profile: StylingProfile | null) {
+function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: boolean, profile: StylingProfile | null, context?: AdviceMetricContext) {
   const excluded = excludedActionCategories(profile);
   const currentStyle = isRecord(raw.currentStyle) ? raw.currentStyle : {};
   const camera = isRecord(raw.cameraAnalysis) ? raw.cameraAnalysis : {};
@@ -831,6 +854,7 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
   const candidate: z.infer<typeof unifiedAnalysis> = {
     schemaVersion: CONTENT_SCHEMA_VERSION,
     status: unassessable ? "unassessable" : "partial",
+    facts: unassessable ? undefined : factList.safeParse(raw.facts).data,
     currentStyle: unassessable ? { styleIds: [], evidence: [] } : {
       styleIds: salvageEnumArray(currentStyle.styleIds, STYLE_IDS, 3) as ContentAnalysis["currentStyle"]["styleIds"],
       evidence: evidenceFull,
@@ -846,7 +870,7 @@ function salvageContentAnalysis(raw: Record<string, unknown>, unassessable: bool
     },
     limitations: limitationsFull,
   };
-  const { analysis } = validateContentSemantics(candidate);
+  const { analysis } = validateContentSemantics(candidate, context);
   analysis.currentStyle.evidence = analysis.currentStyle.evidence.slice(0, 5);
   analysis.styleRecommendations = analysis.styleRecommendations
     .filter((r, i, arr) => arr.findIndex((x) => x.styleId === r.styleId) === i).slice(0, 3);
@@ -1015,7 +1039,7 @@ export function sanitizeExperimentalEvidence<T extends {
  * 두어 기존 규칙 점수 fallback을 유지하고, 분석 콘텐츠가 깨지면 그
  * 단위만 버린다. 둘 다 객체가 아니면 null(기존 실패 경로).
  */
-export function salvageLunaContent(raw: unknown, profile: StylingProfile | null = null): z.infer<typeof lunaContentSchema> | null {
+export function salvageLunaContent(raw: unknown, profile: StylingProfile | null = null, context?: AdviceMetricContext): z.infer<typeof lunaContentSchema> | null {
   if (!isRecord(raw)) return null;
   const rawAnalysis = isRecord(raw.analysis) ? raw.analysis : null;
   const rawExperimental = isRecord(raw.experimental) ? raw.experimental : null;
@@ -1028,7 +1052,7 @@ export function salvageLunaContent(raw: unknown, profile: StylingProfile | null 
     return null;
   }
   const unassessable = statusRaw === "unassessable";
-  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable, profile);
+  const salvaged = salvageContentAnalysis(rawAnalysis, unassessable, profile, context);
   const rawCategories = isRecord(rawExperimental?.categories) ? rawExperimental.categories : {};
   const category = (key: string) => {
     const value = isRecord(rawCategories[key]) ? rawCategories[key] : {};
@@ -1054,6 +1078,7 @@ export function salvageLunaContent(raw: unknown, profile: StylingProfile | null 
       currentStyle: salvaged.currentStyle,
       tags: salvaged.tags,
       styleRecommendations: salvaged.styleRecommendations,
+      facts: "facts" in salvaged ? salvaged.facts : undefined,
       recommendations: salvaged.recommendations,
       cameraAnalysis: salvaged.cameraAnalysis,
       limitations: salvaged.limitations,
@@ -1072,7 +1097,7 @@ export function salvageLunaContent(raw: unknown, profile: StylingProfile | null 
 }
 
 // 구제 전에 전체 원문을 검사한다. 잘린 문구나 누락된 행동이 정상 후보로 바뀌지 않는다.
-export function salvageProviderContent(raw: unknown, profile: StylingProfile | null): ProviderResult | null {
+export function salvageProviderContent(raw: unknown, profile: StylingProfile | null, context?: AdviceMetricContext): ProviderResult | null {
   if (!isRecord(raw) || !isRecord(raw.analysis)) return null;
   const input = raw.analysis;
   const evidence: string[] = [];
@@ -1096,12 +1121,12 @@ export function salvageProviderContent(raw: unknown, profile: StylingProfile | n
   const original = Array.isArray(current.evidence) ? current.evidence.filter(userEvidence) : [];
   const categories = isRecord(raw.experimental) && isRecord(raw.experimental.categories)
     ? Object.fromEntries(Object.entries(raw.experimental.categories).map(([key, item]) =>
-        [key, isRecord(item) && (userEvidence(item.evidence) ||
+        [key, isRecord(item) && item.evidence !== faceFacts.middle.observation && (userEvidence(item.evidence) ||
           (item.level === null && userLimitation(item.evidence))) ? item : null])) : {};
   const rescued = salvageLunaContent({
     analysis: { ...input, recommendations, currentStyle: { ...current, evidence: [...new Set([...original, ...evidence])] } },
     experimental: { categories },
-  }, profile);
+  }, profile, context);
   if (!rescued) return null;
   const result = lunaProviderSchema.safeParse({
     ...rescued, analysis: { ...rescued.analysis, recommendations: rescued.analysis.recommendations.map(item => {
@@ -1235,7 +1260,7 @@ function validEnvelope(result: ContentResult, previous: boolean): boolean {
   }
   return !!experimental && !!ranking && ranking.selected === recommendationsFor(analysis).length &&
     ranking.selected <= ranking.generated + ranking.rules && !experimental.observations && !experimental.topFixes &&
-    Object.entries(experimental.categories).every(([key, c]) => !unsafe(c.evidence) &&
+    Object.entries(experimental.categories).every(([key, c]) => c.evidence !== faceFacts.middle.observation && !unsafe(c.evidence) &&
       (c.improvement == null || ("recommendations" in analysis && c.level !== null &&
         validImprovement(c.improvement, c.evidence, new Set(), key))) &&
       (c.level === null || (analysis.status !== "unassessable" &&
@@ -1437,10 +1462,14 @@ export function buildContentPrompt(
     "analysis.status는 assessable 또는 unassessable. 얼굴을 판단할 수 없으면 모든 level은 null, recommendations·tags·styleRecommendations·currentStyle.styleIds와 evidence는 비우고 cameraAnalysis와 limitations에만 촬영 안내와 한계를 쓴다.",
     "currentStyle.styleIds는 보이는 스타일 최대 3개, currentStyle.evidence는 그 근거 관찰 최대 5개. tags는 근거 있는 키워드만 최대 4개.",
     "근거 구분: 측정은 아래 snapshot의 유효한 값만 해석에 쓴다. 사진에서 직접 보이는 형태·위치·방향·색·질감과 이들이 만드는 인상을 구분한다. 수치·비율·백분위·평균 비교·뼈 구조를 추정하지 않는다. 빛·표정·각도·가림에 따라 관찰 범위를 좁히거나 생략한다.",
-    "상안부·중안부·하안부의 상대적 길이감은 눈썹·눈·코·입·턱·헤어라인 등 보이는 기준점과 비교 근거를 함께 쓸 때만 시각 인상으로 다뤄. 얼굴형은 가로·세로 인상과 윤곽 흐름을 봐. 이상적 비율, 타인 비교, 선천적 결함 판단은 금지.",
+    "얼굴 비율은 촬영 각도나 원근 왜곡이 의심되면 생략. 이상적 비율, 타인 비교, 선천적 결함 판단 금지.",
     "눈썹의 일자·아치, 산 위치·굵기·길이, 눈매 방향과 눈썹 사이 거리, 이마 노출과 앞머리, 코 주변의 빛, 광대·턱선과 옆머리, 입술 형태·색·건조해 보이는 부분을 살펴.",
     "피부 톤 균일도·붉은기·표현, 헤어 길이·가르마·볼륨 위치와 얼굴형, 안경 프레임 형태·크기·착용 위치, 의상·메이크업 조합도 봐. 잘 보이고 바꿔볼 만한 부위만 골라.",
     "recommendations 한 배열에 지금 할 손질과 평소 스타일링을 함께 담아. 가능하면 즉시 행동부터, 서로 다른 부위와 방법으로 3~5개. 근거가 적으면 실제 개수만. 같은 행동, 상식, 칭찬만 반복하지 마.",
+    "facts는 사진에서 직접 확인한 현재 상태만 최대 8개. 각 항목은 {id,confidence}이고 high는 가림·빛·각도·원근에 의한 오해 없이 명확한 경우만, 나머지는 medium 또는 생략. 가정·부정·과거·추천은 관찰이 아님. 상태가 서로 모순되면 생략. 안경·앞머리는 실제 착용·존재를 확인하고, glare는 camera_likely일 때만. 불명확하면 [].",
+    "아래 id/관찰/행동에서 high인 관찰과 행동이 일치할 때만 해당 문장을 추천의 observation으로 그대로 쓰고 해당 행동 1개를 골라. middle은 아래 측정이 허용할 때 추천에만 쓰고 limitations에 정면 사진에서 보이는 인상이야. 를 넣어. 채점 근거로 쓰지 마.",
+    factGuide,
+    trusted?.faceSpans ? `정면 랜드마크 비교: ${spanObservation(trusted.faceSpans)} middle 허용: ${longerMiddle(trusted.faceSpans)}` : "얼굴 구간 측정 없음. middle 금지.",
     observationGuide,
     "region은 관찰 부위, category는 첫 행동의 분류야. actions는 아래 목록에서 골라 {type,category} 객체를 순서대로 1~2개 넣어. 실행 문구, 이유와 효과는 앱에서 구성해. 관찰과 어울리는 행동만 골라.",
     actionGuide,
@@ -1452,7 +1481,7 @@ export function buildContentPrompt(
       ? "styleRecommendations는 빈 배열로 둔다."
       : "styleRecommendations는 최대 1개. styleId, 추구미와 어울리는 이유(reason), actions, confidence를 짧게 쓴다.",
     "cameraAnalysis는 verdict(camera_likely·mixed_factors·no_major_issue·insufficient_evidence), observations, recommendations, limitations를 쓴다. 촬영 조언은 cameraAnalysis.recommendations에만 둔다.",
-    "limitations는 사진 한 장의 한계만 최대 5개. improvement는 행동 목록의 단계 문구 그대로 또는 null. styleRecommendations의 actions도 단계 문구 그대로 쓰고 reason은 관찰 문구로 써.",
+    "limitations는 사진 한 장의 한계만 최대 5개. improvement는 행동 목록의 단계 문구 그대로 또는 null. sideVolume·softArch·narrowFrame·lowerFrame·lipBalm은 recommendations에서만 써. styleRecommendations의 actions도 단계 문구 그대로 쓰고 reason은 관찰 문구로 써.",
     `촬영 안내는 다음 중에서만 골라: ${captureTips.join(" ")}`,
     "선호·제외·시간은 추천에만 반영한다. availableTimeSeconds가 있으면 now는 그 안에 끝낼 수 있는 행동만 제안한다. 명시 선호가 기본 카테고리보다 우선한다. makeupPreference가 none이면 makeup·lip 모두 제외한다. 제외 행동은 모든 필드에서 빼되 부위 관찰과 촬영 조언은 유지한다. region은 관찰 부위, category는 실제 행동 종류다.",
     "2000 토큰 안에 완결된 JSON 한 개만 쓴다. 채점과 필수 구조 → 구체적 recommendations → 부가 설명 순으로 분량을 배정한다. 각 문구는 20자 안팎. 반복을 줄이고 선택 항목 수를 조절한다.",
@@ -1485,7 +1514,7 @@ export function adviceContext(snapshot: EvaluationSnapshot): AdviceMetricContext
   return {
     version: snapshot.version, snapshotId: snapshot.measurementId, engine: snapshot.engine,
     registryVersion: aggregate?.version ?? VNEXT_VERSION, modelVersion: snapshot.modelVersion, calibrationVersion: snapshot.calibrationVersion,
-    metrics, features, limitations: snapshot.limitations,
+    metrics, features, faceSpans: snapshot.faceSpans, limitations: snapshot.limitations,
     regionVisibility: {
       skin: features.skinUniformity || features.skinTexture ? "client-observed" : "unknown",
       contour: features.contour ? "client-observed" : "unknown",
@@ -1607,6 +1636,9 @@ function validRecommendation(item: StyleRecommendation): boolean {
     return !!item.metricRefs?.length && !!item.featureRefs?.length && actionableFix(item);
   }
   const { observation, region, steps, title, recommendationReason, expectedVisualEffect } = item;
+  const fact = factFor(observation);
+  if (item.actions?.some(action => factActions.has(action.type)) &&
+      (item.actions.length !== 1 || fact?.action !== item.actions[0]?.type || fact?.region !== region)) return false;
   const fields = [observation, title, ...steps, recommendationReason, expectedVisualEffect];
   if (!fields.every(hasEvidenceText) || !isValidScoringEvidence(observation) ||
       !OBSERVED_REGIONS[region]?.test(observation)) return false;
