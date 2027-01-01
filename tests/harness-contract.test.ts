@@ -207,7 +207,7 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: "{display.score}<small>점</small>", count: 1, why: "Owner W2 확정 점수 직접 표시" },
   { file: "Advisor.tsx", source: advisor, needle: "<b>측정</b> {measured}", count: 1, why: "Owner W2 세부 얼굴 분석의 검증된 구간 비교" },
   { file: "Advisor.tsx", source: advisor, needle: "remaining.map(fact =>", count: 1, why: "Owner W4 추천과 중복되지 않는 관찰" },
-  { file: "Advisor.tsx", source: advisor, needle: "fact?.impression &&", count: 1, why: "Owner W4 시각적 인상" },
+  { file: "Advisor.tsx", source: advisor, needle: "fact?.impression &&", count: 2, why: "Owner W2 세부 분석과 W4 조언의 시각적 인상" },
   { file: "App.tsx", source: app, needle: "rubricLevelTo100(item.level)", count: 1, why: "Owner B — 실제 Luna 항목별 점수" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },

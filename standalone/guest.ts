@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { Actions } from "../server/src/actions";
-import { contentResultSchema, readStoredContent, projectContent, adviceContext } from "../server/src/shared/viral";
+import { projectedContentSchema, readStoredContent, projectContent, adviceContext } from "../server/src/shared/viral";
 import { defineAction, z, type Ctx } from "./shims/space-sdk";
 
 const cookieName = "__Host-check-guest";
@@ -34,7 +34,7 @@ const trialStatus = consentContext.extend({
   expiresAt: z.number().nullish(),
   recovered: z.object({
     check,
-    analysis: contentResultSchema.shape.analysis,
+    analysis: projectedContentSchema.shape.analysis,
     categories: analysis.shape.experimental.unwrap().shape.categories.nullable(),
   }).nullable(),
 });

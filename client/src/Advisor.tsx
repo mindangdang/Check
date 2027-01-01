@@ -1,5 +1,5 @@
 import { compareSpans, longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
-import { faceFacts, type Fact } from "../../server/src/shared/faceFacts";
+import { faceFacts, factFor, type Fact } from "../../server/src/shared/faceFacts";
 import { allowedStep } from "../../server/src/shared/styleActions";
 import { cardEvidence, userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
 // 숨은 느좋력 카드의 추천과 로컬 폴백. 피드백은 기존 카테고리 기준으로 전송한다.
@@ -113,21 +113,20 @@ export function FaceDetails({ analysis, spans }: { analysis: SharedAdvice["analy
         {middle ? faceFacts.middle.point[1] : similar ? "얼굴의 세로선이 균형 있게 이어져." : "헤어 볼륨의 위치에 따라 구간별 여백이 다르게 보여."}
       </p>
     </div>}
-    {extra.map(text => <div className="cause" key={text}>
-      <p className="evidence"><b>사진 관찰</b> {text}</p>
-    </div>)}
-    {observations.map(({ id, confidence }) => {
-      const fact = faceFacts[id];
-      if (!("point" in fact)) return null;
-      const [label, detail] = fact.point;
-      return <div className="cause" key={id}>
-        <b className="cause-name">{regionLabels[fact.region]}</b>
-        <p className="evidence"><b>{confidence === "medium" ? "사진 관찰 · 추정" : "사진 관찰"}</b> {fact.observation}</p>
-        <p className="evidence"><b>인상</b> {fact.impression}</p>
-        <p className="evidence"><b className="hr-point" data-point={label}>{label}</b>{detail}</p>
-      </div>;
-    })}
+    {observations.map(({ id, confidence }) =>
+      <Detail key={id} text={faceFacts[id].observation} fact={faceFacts[id]} uncertain={confidence === "medium"} />)}
+    {extra.map(text => <Detail key={text} text={text} fact={factFor(text)} />)}
   </section>;
+}
+
+function Detail({ text, fact, uncertain }: { text: string; fact?: Fact; uncertain?: boolean }) {
+  const point = fact?.point;
+  return <div className="cause">
+    {fact && <b className="cause-name">{regionLabels[fact.region]}</b>}
+    <p className="evidence"><b>{uncertain ? "사진 관찰 · 추정" : "사진 관찰"}</b> {text}</p>
+    {fact?.impression && <p className="evidence"><b>인상</b> {fact.impression}</p>}
+    {point && <p className="evidence"><b className="hr-point" data-point={point[0]}>{point[0]}</b>{point[1]}</p>}
+  </div>;
 }
 
 function AdviceHeading({ label, title, later }: {

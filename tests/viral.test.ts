@@ -7,7 +7,7 @@ import {
   validateContentAnalysis, validateContentSemantics, CONTENT_SCHEMA_VERSION, lunaContentSchema,
   salvageLunaContent, validateContentResult, projectContent, finalizeRecommendations, recommendationsFor,
   type AdviceMetricContext, applyContentExclusions, hasContent, scoreContent, allowedRecommendation,
-  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema,
+  lunaProviderSchema, materializeContent, salvageProviderContent, validateNewContent, ruleFixes, contentResultSchema, projectedContentSchema,
 } from "../server/src/shared/viral";
 import { faceFacts } from "../server/src/shared/faceFacts";
 import { verdictTextFor, verdictPoolFor, reliableVerdictCapture, verdictState } from "../server/src/shared/verdict";
@@ -752,6 +752,14 @@ describe("content-1.5.0 통합 추천", () => {
       expect(projected.experimental?.categories.harmony.improvement).toBeNull();
     }
     expect(recommendationsFor(restored.analysis)).toHaveLength(3);
+    const evidence = [faceFacts.red, faceFacts.eyeUp, faceFacts.neat, faceFacts.noseWidth, faceFacts.frame]
+      .map(fact => fact.observation);
+    const full = { ...restored, analysis: { ...restored.analysis, currentStyle: { styleIds: [], evidence } } };
+    const projected = projectContent(full, all, true);
+    expect(projected.analysis.currentStyle.evidence).toEqual([
+      ...evidence, ...recommendationsFor(restored.analysis).map(item => item.observation),
+    ]);
+    expect(projectedContentSchema.safeParse(projected).success).toBe(true);
     const withCamera = { ...restored, analysis: { ...restored.analysis,
       cameraAnalysis: { ...restored.analysis.cameraAnalysis, recommendations: ["자연광에서 찍어봐."] } } };
     expect(projectContent(withCamera, prefs, true).analysis.cameraAnalysis.recommendations)
@@ -781,7 +789,7 @@ describe("content-1.5.0 통합 추천", () => {
       ...input.analysis, recommendations: [], facts: [{ id: "red", confidence: "high" }],
     } }));
     const towel = { ...hair, region: "skin", category: "skin", title: "붉은 부분에만 시원한 물수건",
-      steps: ["붉은 부분에 시원한 물수건을 30초만 대봐."], observation: "볼에 붉은기가 보여.",
+      steps: ["붉은 부분에 시원한 물수건을 30초만 대봐."], observation: "사진 속 붉은 영역이 넓어.",
       recommendationReason: "붉은 부분만 가볍게 식혀줘.", expectedVisualEffect: "볼 톤이 한결 고르게 보일 듯.",
       actions: [{ type: "coolTowel", category: "skin" }] };
     const old = { ...raw, analysis: { ...raw.analysis, status: "partial", recommendations: [towel] },
@@ -791,6 +799,29 @@ describe("content-1.5.0 통합 추천", () => {
     expect(restored.analysis).toMatchObject({ recommendations: [], facts: raw.analysis.facts,
       currentStyle: { evidence: [towel.observation] } });
     expect(restored.experimental).toEqual(raw.experimental);
+    const experimental = { categories: Object.fromEntries(Object.keys(input.experimental.categories)
+      .map(key => [key, { level: null, evidence: "판단 근거가 부족해요.", scope: "mixed" }])) };
+    const previous = { ...old, experimental };
+    const observationOnly = readStoredContent(previous)!;
+    expect(projectContent(observationOnly, null, true).analysis).toMatchObject({
+      recommendations: [], facts: raw.analysis.facts, currentStyle: { evidence: [towel.observation] },
+    });
+    expect(validateContentResult(observationOnly)).toBeNull();
+    expect(readStoredContent(observationOnly)).toBeNull();
+    const evidence = [hair.observation, brow.observation, frame.observation, lip.observation, faceFacts.eyeUp.observation];
+    const full = { ...old, analysis: { ...old.analysis, currentStyle: { styleIds: [], evidence } } };
+    const projected = projectContent(readStoredContent(full)!, null, true);
+    expect(projected.analysis.currentStyle.evidence).toEqual([...evidence, towel.observation]);
+    expect(projectedContentSchema.safeParse(projected).success).toBe(true);
+    expect(validateContentResult(projected)).toBeNull();
+    expect(full.analysis.currentStyle.evidence).toHaveLength(5);
+    for (const invalid of [
+      { ...towel, observation: faceFacts.red.observation },
+      { ...towel, confidence: "low" },
+      { ...towel, colorHex: "#B4656F" },
+    ]) {
+      expect(readStoredContent({ ...previous, analysis: { ...previous.analysis, recommendations: [invalid] } })).toBeNull();
+    }
     expect(readStoredContent({ ...old, analysis: { ...old.analysis,
       recommendations: [{ ...towel, steps: ["얼굴을 마사지해봐."] }] } })).toBeNull();
   });

@@ -257,14 +257,15 @@ const unifiedFields = storedFields.pick({
   facts: factList.optional(),
   recommendations: z.array(z.union([recommendation, ruleRecommendation])).max(5),
 });
-const unifiedAnalysis = unifiedFields.superRefine((value, ctx) => {
+function checkUnifiedStatus(value: z.infer<typeof unifiedFields>, ctx: z.RefinementCtx) {
   const count = value.recommendations.length;
   const invalid = value.status === "unassessable"
     ? count || value.facts?.length || value.tags.length || value.currentStyle.styleIds.length ||
       value.currentStyle.evidence.length || value.styleRecommendations.length
     : (value.status === "success") !== (count >= 3);
   if (invalid) ctx.addIssue({ code: "custom", path: ["status"], message: "inconsistent recommendations" });
-});
+}
+const unifiedAnalysis = unifiedFields.superRefine(checkUnifiedStatus);
 export const contentAnalysisSchema = z.union([unifiedAnalysis, storedAnalysis]);
 export type ContentAnalysis = z.infer<typeof contentAnalysisSchema>;
 export type StyleRecommendation = z.infer<typeof unifiedAnalysis>["recommendations"][number];
@@ -384,6 +385,17 @@ export const contentResultSchema = z.object({
   usage: visionUsageSchema.optional(),
 }).strict();
 export type ContentResult = z.infer<typeof contentResultSchema>;
+
+// 조회 시에만 기존 근거 5개와 제외된 카드의 관찰 최대 5개를 함께 전달한다.
+const projectedEvidenceLimit = 10;
+const projectedAnalysis = unifiedFields.extend({
+  currentStyle: storedFields.shape.currentStyle.extend({
+    evidence: z.array(text(200)).max(projectedEvidenceLimit),
+  }),
+}).superRefine(checkUnifiedStatus);
+export const projectedContentSchema = contentResultSchema.extend({
+  analysis: z.union([projectedAnalysis, storedAnalysis]),
+});
 
 // SQLite와 PostgreSQL 모두 검증된 Luna 결과와 서버의 규칙 점수로만 확정한다.
 export function scoreContent(snapshot: EvaluationSnapshot, result: ContentResult, model: string, configVersion: string) {
@@ -684,11 +696,8 @@ function checkSemantics(
       const reason = "recommendationReason" in item ? item.recommendationReason : undefined;
       const limitations = "limitations" in item ? item.limitations : undefined;
       if (unsafe(path, item.title, item.observation, ...item.steps, reason, item.expectedVisualEffect, limitations)) return [];
-      if (previous && retiredCard(item) && ("source" in item
-        ? !!item.metricRefs?.length && !!item.featureRefs?.length && !!cardEvidence(item.observation)
-        : !!cardEvidence(item.observation) && !!OBSERVED_REGIONS[item.region]?.test(item.observation) &&
-          (!item.limitations || !!userLimitation(item.limitations)))) return [item];
-      if (!validRecommendation(item) || !groundedCard(item, analysis.facts, context?.faceSpans)) {
+      const retired = previous && retiredCard(item);
+      if (!validRecommendation(item, retired) || !groundedCard(item, analysis.facts, context?.faceSpans, retired)) {
         warn("FIELD_SALVAGED", path, "missing or inconsistent evidence");
         return [];
       }
@@ -930,6 +939,18 @@ export function validateContentAnalysis(
   failureIssues?: { code: string; path: string }[],
   experimental?: ContentResult["experimental"],
 ): ContentAnalysis | null {
+  const analysis = canonicalAnalysis(raw, context, failureIssues);
+  if (!analysis) return null;
+  if (!hasContent(analysis, experimental)) {
+    failureIssues?.push({ code: "empty_content", path: "analysis" });
+    return null;
+  }
+  return analysis;
+}
+
+function canonicalAnalysis(
+  raw: unknown, context?: AdviceMetricContext | null, failureIssues?: { code: string; path: string }[],
+): ContentAnalysis | null {
   const parsed = contentAnalysisSchema.safeParse(raw);
   if (!parsed.success) {
     failureIssues?.push(...parsed.error.issues.slice(0, 20).map(({ code, path }) => ({
@@ -943,10 +964,6 @@ export function validateContentAnalysis(
     return null;
   }
   if ("recommendations" in parsed.data && !canonicalOrder(parsed.data)) return null;
-  if (!hasContent(parsed.data, experimental)) {
-    failureIssues?.push({ code: "empty_content", path: "analysis" });
-    return null;
-  }
   return parsed.data;
 }
 
@@ -1183,6 +1200,7 @@ export function allowedRecommendation(item: StyleRecommendation | Fix, profile: 
 export function applyContentExclusions(
   input: ContentAnalysis,
   profile: StylingProfile | null,
+  evidenceLimit = 5,
 ): ContentAnalysis {
   const analysis: ContentAnalysis = JSON.parse(JSON.stringify(input));
   const excluded = excludedActionCategories(profile);
@@ -1196,7 +1214,7 @@ export function applyContentExclusions(
       const observation = item.observation?.trim();
       if (observation && hasEvidenceText(observation) &&
           (userEvidence(observation) || !excludedAdviceText(observation, excluded)) &&
-          analysis.currentStyle.evidence.length < 5 &&
+          analysis.currentStyle.evidence.length < evidenceLimit &&
           !analysis.currentStyle.evidence.includes(observation)) {
         analysis.currentStyle.evidence.push(observation.slice(0, 200));
       }
@@ -1341,8 +1359,9 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
     // 구 통합본에서 측정 또는 관찰 연결이 없는 카드만 격리한다. 원래 순서,
     // 중복, 상태, 나머지 근거는 엄격한 저장 검증으로 다시 확인한다.
     const cleaned = structuredClone(analysis);
-    if (!canonicalOrder(analysis)) return null;
+    if (!ranking || !canonicalOrder(analysis)) return null;
     const retired = analysis.recommendations.filter(retiredCard);
+    const extra: string[] = [];
     // 등록된 관리 행동이라도 단계가 일치하지 않으면 관찰 격리로 우회하지 않는다.
     if (analysis.recommendations.some(item => item.actions && !actionList.safeParse(item.actions).success &&
         !retiredCard(item))) return null;
@@ -1351,10 +1370,10 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
       if (!previous.ok || JSON.stringify(previous.analysis) !== JSON.stringify(analysis)) return null;
       cleaned.recommendations = cleaned.recommendations.filter(item => !retiredCard(item));
       for (const item of retired) {
-        if (userEvidence(item.observation) && cleaned.currentStyle.evidence.length < 5 &&
-            !cleaned.currentStyle.evidence.includes(item.observation)) {
-          cleaned.currentStyle.evidence.push(item.observation);
-        }
+        const observation = userEvidence(item.observation);
+        if (!observation || cleaned.currentStyle.evidence.includes(observation) || extra.includes(observation)) continue;
+        if (cleaned.currentStyle.evidence.length < 5) cleaned.currentStyle.evidence.push(observation);
+        else extra.push(observation);
       }
     }
     filterMeasuredObservations(cleaned, context?.faceSpans);
@@ -1362,8 +1381,17 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
       groundedCard(item, cleaned.facts, context?.faceSpans));
     if (JSON.stringify(cleaned) === JSON.stringify(analysis)) return null;
     updateStatus(cleaned);
-    return validateContentResult({ ...stored.data, analysis: cleaned,
-      ranking: { ...ranking, selected: cleaned.recommendations.length } }, context);
+    const restored = { ...stored.data, analysis: cleaned,
+      ranking: { ...ranking, selected: cleaned.recommendations.length } };
+    // 이전에 검증된 모델 카드가 유일한 성공 근거였다면 조회용 관찰만 복원한다.
+    // 신규 저장과 캐시는 계속 hasContent를 요구한다.
+    const observationOnly = retired.some(item => !("source" in item)) && !hasContent(cleaned, restored.experimental);
+    if (observationOnly) {
+      if (!cleaned.facts?.length && !cleaned.currentStyle.evidence.some(userEvidence) && !extra.length) return null;
+      if (!validEnvelope(restored, false) || !canonicalAnalysis(cleaned, context)) return null;
+    } else if (!validateContentResult(restored, context)) return null;
+    cleaned.currentStyle.evidence.push(...extra);
+    return restored;
   }
   if (stored.success && "topFixes" in stored.data.analysis) {
     const { analysis, experimental, ranking } = stored.data;
@@ -1421,7 +1449,7 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
   // 구 기록도 미검증 후보가 중복 판정에서 정상 후보를 가리지 않도록 먼저 거른다.
   const analysis = applyContentExclusions("topFixes" in input
     ? { ...input, currentStyle, topFixes: input.topFixes.filter(item => displayableCard(item, excluded)) }
-    : { ...input, currentStyle }, profile);
+    : { ...input, currentStyle }, profile, projectedEvidenceLimit);
   const camera = analysis.cameraAnalysis;
   camera.observations = camera.observations.filter(userEvidence);
   camera.limitations = camera.limitations.filter(userLimitation);
@@ -1434,7 +1462,8 @@ export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | n
     analysis.recommendations = analysis.recommendations.filter(item => {
       if (displayableCard(item, excluded, spans)) return true;
       const observation = userEvidence(item.observation);
-      if (observation && analysis.currentStyle.evidence.length < 5 && !analysis.currentStyle.evidence.includes(observation)) {
+      if (observation && analysis.currentStyle.evidence.length < projectedEvidenceLimit &&
+          !analysis.currentStyle.evidence.includes(observation)) {
         analysis.currentStyle.evidence.push(observation);
       }
       return false;
@@ -1656,13 +1685,13 @@ const CARE_ACTION = /물수건|냉찜질|온찜질|마사지|지압|보습제|�
 
 const CAPTURE_ACTION = /(?:촬영|카메라|렌즈|조명|사진|셀카|플래시|노출|각도|역광|자연광|창가)[^.。\n]{0,14}(?:찍|바꿔|바꾸|맞추|맞춰|조절|켜|끄|꺼|옮겨|이동|돌려|올려|내려|두기|들어|설정|조정|피하|피해|향해|사용|활용)|(?:다시|정면에서|밝은 곳에서)\s*찍/;
 
-function actionableFix(fix: Fix): boolean {
+function actionableFix(fix: Fix, retired = false): boolean {
   const observation = normalizeActionText(fix.observation);
   const effect = normalizeActionText(fix.expectedVisualEffect);
   if (!hasEvidenceText(fix.observation) || !hasEvidenceText(fix.expectedVisualEffect) ||
       !fix.steps.some(hasEvidenceText) || observation === effect) return false;
   const actions = [fix.title, ...fix.steps];
-  if (CARE_ACTION.test(normalizeActionText(actions.join(" ")))) return false;
+  if (!retired && CARE_ACTION.test(normalizeActionText(actions.join(" ")))) return false;
   if (actions.some(text => CAPTURE_ACTION.test(text) || normalizeActionText(text) === observation)) return false;
   if (actions.every(text => GENERIC_ACTION.test(methodKey(text)))) return false;
   // 관찰과 행동에 모두 명시적인 대상이 있는 경우만 불일치를 판정한다.
@@ -1688,28 +1717,29 @@ const OBSERVED_REGIONS: Partial<Record<InsightRegion, RegExp>> = {
 // 사진의 진위를 판정할 수 없으므로 부위와 구체적 단서가 있는지만 보수적으로 검사한다.
 // Rule은 snapshot의 metric/feature 참조로 검증한다. Luna의 등록 관찰은
 // 행동 종류와 무관하게 동일한 사진의 high fact에 연결해야 한다.
-function groundedCard(item: StyleRecommendation, facts: z.infer<typeof factList> | undefined, spans?: FaceSpans) {
+function groundedCard(item: StyleRecommendation, facts: z.infer<typeof factList> | undefined, spans?: FaceSpans, retired = false) {
   const fact = factFor(item.observation);
   if (item.region === "midface" || fact === faceFacts.middle) {
     if (item.region !== "midface" || fact !== faceFacts.middle || !longerMiddle(spans) || "source" in item || !item.actions) return false;
   }
   if ("source" in item || !fact || !item.actions) return true;
-  return fact.region === item.region && item.actions.length === 1 && fact.action === item.actions[0]?.type &&
+  const action = retired && fact === faceFacts.texture ? "moisturize" : fact.action;
+  return fact.region === item.region && item.actions.length === 1 && action === item.actions[0]?.type &&
     !!facts?.some(f => f.confidence === "high" && faceFacts[f.id] === fact);
 }
 
-function validRecommendation(item: StyleRecommendation): boolean {
-  if (item.actions !== undefined && (!validActions(item) || !cardEvidence(item.observation) ||
+function validRecommendation(item: StyleRecommendation, retired = false): boolean {
+  if (item.actions !== undefined && ((!retired && !validActions(item)) || !cardEvidence(item.observation) ||
       ("limitations" in item && item.limitations && !userLimitation(item.limitations)))) return false;
   if ("source" in item) {
-    return !!item.metricRefs?.length && !!item.featureRefs?.length && actionableFix(item);
+    return !!item.metricRefs?.length && !!item.featureRefs?.length && actionableFix(item, retired);
   }
   const { observation, region, steps, title, recommendationReason, expectedVisualEffect } = item;
   const fact = factFor(observation);
   if (item.actions?.some(action => factActions.has(action.type as ActionType)) &&
       (item.actions.length !== 1 || fact?.action !== item.actions[0]?.type || fact?.region !== region)) return false;
   const fields = [observation, title, ...steps, recommendationReason, expectedVisualEffect];
-  if (CARE_ACTION.test(normalizeActionText(fields.join(" ")))) return false;
+  if (!retired && CARE_ACTION.test(normalizeActionText(fields.join(" ")))) return false;
   if (!fields.every(hasEvidenceText) || !isValidScoringEvidence(observation) ||
       !OBSERVED_REGIONS[region]?.test(observation)) return false;
   const detail = /푸석|각질|칙칙|번들|울퉁|처진|뾰족|둥근|매끈|거칠|윤기|생기|또렷|흐릿|선명|답답|가벼|무거|길|짧|좁|넓|두껍|굵|얇|가늘|진|옅|높|낮|밝|어두|붉|색|톤|광택|건조|질감|균일|산|각|모양|형|볼륨|선|방향|위치|간격|거리|겹|가려|가리|쏠|눌|들뜬|감싸|닿|덮|흐르|이어|끝|꼬리|사이|옆|뒤|위|아래|밑|쪽|중앙|반사|아치|둥|곡|직선|수평|세로|가로|밀도|뭉쳐|비쳐|드러|노출|갈라|뻗|올라|내려|일자|비대칭/;
