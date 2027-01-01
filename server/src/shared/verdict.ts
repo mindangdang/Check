@@ -1,4 +1,4 @@
-import { hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
+import { FACE_CONTENT_VERSION, hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
 import { faceFacts, factList, type Fact, type FactId } from "./faceFacts";
@@ -111,7 +111,12 @@ function eligibleFacts(analysis: ContentAnalysis | null | undefined, profile?: S
   if (!analysis || !("facts" in analysis) || analysis.status === "unassessable" ||
       analysis.cameraAnalysis.verdict === "insufficient_evidence") return [];
   const excluded = excludedActionCategories(profile ?? null);
-  return (factList.safeParse(analysis.facts).data ?? []).filter(({ id, confidence }) => {
+  const facts = factList.safeParse(analysis.facts).data ?? [];
+  if (analysis.schemaVersion === FACE_CONTENT_VERSION && analysis.cameraAnalysis.verdict === "camera_likely" &&
+      analysis.cameraAnalysis.observationRef && analysis.cameraAnalysis.observations.includes(faceFacts.glare.observation)) {
+    facts.push(analysis.cameraAnalysis.observationRef);
+  }
+  return facts.filter(({ id, confidence }) => {
     const { reaction }: Fact = faceFacts[id];
     return confidence === "high" && reaction && !excluded.has(reaction.category) &&
       (reaction.category !== "capture" || analysis.cameraAnalysis.verdict === "camera_likely");

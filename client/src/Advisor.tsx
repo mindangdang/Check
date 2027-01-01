@@ -1,4 +1,5 @@
 import { compareSpans, longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
+import { faceRegions, groundedRelations, interpretations, observationList, relationId, resolveObservation } from "../../server/src/shared/faceOntology";
 import { faceFacts, factFor, type Fact } from "../../server/src/shared/faceFacts";
 import { allowedStep } from "../../server/src/shared/styleActions";
 import { cardEvidence, userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
@@ -15,7 +16,7 @@ import {
 } from "../../server/src/shared/contentPolicy";
 import type { SharedAdvice } from "./Viral";
 import {
-  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey, displayableCard,
+  FACE_CONTENT_VERSION, DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey, displayableCard,
   pickPhrase, recommendationsFor, sanitizeColorHex, type StoredAnalysis, type ContentRegion, type InsightRegion,
 } from "../../server/src/shared/viral";
 import {
@@ -93,6 +94,9 @@ export function FaceDetails({ analysis, spans }: { analysis: SharedAdvice["analy
   const observations = analysis && "facts" in analysis && analysis.status !== "unassessable"
     ? (analysis.facts ?? []).filter(({ id }) => id !== "middle" && id !== "glare")
     : [];
+  const face = analysis?.schemaVersion === FACE_CONTENT_VERSION ? analysis : null;
+  const verified = observationList.safeParse(face?.facts).data?.filter(item => resolveObservation(item, spans)) ?? [];
+  const relations = groundedRelations(face?.relations ?? [], verified);
   const extra = analysis && "recommendations" in analysis && analysis.status !== "unassessable"
     ? [...new Set(analysis.currentStyle.evidence)].filter(text =>
         userEvidence(text) && !observations.some(({ id }) => faceFacts[id].observation === text) &&
@@ -113,16 +117,27 @@ export function FaceDetails({ analysis, spans }: { analysis: SharedAdvice["analy
         {middle ? faceFacts.middle.point[1] : similar ? "얼굴의 세로선이 균형 있게 이어져." : "헤어 볼륨의 위치에 따라 구간별 여백이 다르게 보여."}
       </p>
     </div>}
-    {observations.map(({ id, confidence }) =>
-      <Detail key={id} text={faceFacts[id].observation} fact={faceFacts[id]} uncertain={confidence === "medium"} />)}
+    {observations.map(({ id, confidence }) => {
+      const item = verified.find(f => f.id === id);
+      const detail = item && resolveObservation(item, spans);
+      return <Detail key={id} text={faceFacts[id].observation} fact={faceFacts[id]}
+        label={detail && faceRegions[detail.region][0]} uncertain={confidence === "medium"} />;
+    })}
+    {relations.length > 0 && <div className="cause face-relations">
+      <b className="cause-name">부위별 특징이 어우러지는 모습</b>
+      {relations.map(id => <p key={id} className="evidence">
+        <b>{interpretations[id].regions.map(region => faceRegions[region][0]).join(" · ")}</b>
+        {" "}{interpretations[id].visualImpression}
+      </p>)}
+    </div>}
     {extra.map(text => <Detail key={text} text={text} fact={factFor(text)} />)}
   </section>;
 }
 
-function Detail({ text, fact, uncertain }: { text: string; fact?: Fact; uncertain?: boolean }) {
+function Detail({ text, fact, uncertain, label }: { text: string; fact?: Fact; uncertain?: boolean; label?: string }) {
   const point = fact?.point;
   return <div className="cause">
-    {fact && <b className="cause-name">{regionLabels[fact.region]}</b>}
+    {fact && <b className="cause-name">{label ?? regionLabels[fact.region]}</b>}
     <p className="evidence"><b>{uncertain ? "사진 관찰 · 추정" : "사진 관찰"}</b> {text}</p>
     {fact?.impression && <p className="evidence"><b>인상</b> {fact.impression}</p>}
     {point && <p className="evidence"><b className="hr-point" data-point={point[0]}>{point[0]}</b>{point[1]}</p>}
@@ -295,7 +310,10 @@ export function StyleAdvice({
         (item.id !== "middle" || longerMiddle(faceSpans))).map(item => faceFacts[item.id])
     : [];
   const displayed = new Set([...scoreEvidence, reaction?.evidence].map(text => normalizeActionText(text ?? "")));
-  const remaining = facts.filter(fact => fact.region !== "capture" &&
+  const relations = aiAnalysis?.schemaVersion === FACE_CONTENT_VERSION
+    ? groundedRelations(aiAnalysis.relations ?? [], observationList.safeParse(aiAnalysis.facts).data ?? [])
+    : [];
+  const remaining = aiAnalysis?.schemaVersion === FACE_CONTENT_VERSION ? [] : facts.filter(fact => fact.region !== "capture" &&
     !displayed.has(normalizeActionText(fact.observation)) && !shown.has(normalizeActionText(fact.observation)));
   const keepDetail = (text: string | null | undefined): text is string =>
     !!text && !!userEvidence(text) && !shown.has(normalizeActionText(text));
@@ -347,6 +365,8 @@ export function StyleAdvice({
         };
         const observation = unique(f.observation) && !displayed.has(normalizeActionText(f.observation));
         const fact = facts.find(item => item.observation === f.observation && item.region === f.region);
+        const ref = "interpretationRef" in f && relationId.safeParse(f.interpretationRef).data;
+        const impression = ref && relations.includes(ref) ? interpretations[ref].visualImpression : fact?.impression;
         const steps = f.steps.filter(unique);
         const effect = [f.reason, f.expectedVisualEffect].filter(unique).join(" ");
         return (
@@ -355,7 +375,7 @@ export function StyleAdvice({
               title={f.title} later={f.later} />
             <div className="hr-advice-txt">
               {observation && <p>{f.observation}</p>}
-              {fact?.impression && <p>인상 · {fact.impression}</p>}
+              {impression && <p>인상 · {impression}</p>}
               {steps.length === 1 ? <p>{steps[0]}</p> : steps.length > 1 &&
                 <ol className="advice-steps">{steps.map(step => <li key={step}>{step}</li>)}</ol>}
               {effect && <p className="advice-effect">{effect}</p>}

@@ -13,7 +13,46 @@ export type Fact = {
   reaction?: { direction: "positive" | "negative"; category: ActionCategory | "capture" };
 };
 
+function visual(region: InsightRegion, observation: string, impression: string, point: string, action?: ActionType): Fact {
+  return { region, observation, impression, point: ["잘된 점", point], action };
+}
+
 export const faceFacts = {
+  wideFace: visual("contour", "얼굴의 가로 폭이 세로에 비해 넓어 보여.", "가로선이 먼저 눈에 들어와.", "양쪽 윤곽이 넓게 이어져."),
+  axis: visual("contour", "코끝과 턱끝이 얼굴 중앙에 나란히 보여.", "얼굴 중심선이 또렷해 보여.", "코와 턱의 방향이 자연스럽게 이어져."),
+  round: visual("contour", "볼에서 턱으로 둥근 윤곽이 이어져.", "얼굴선이 부드러워 보여.", "볼과 턱의 곡선이 자연스럽게 이어져."),
+  angular: visual("contour", "광대 아래에서 턱선이 각져 보여.", "윤곽이 선명해 보여.", "볼과 턱의 경계가 또렷해."),
+  balancedSides: visual("contour", "양쪽 볼의 윤곽이 비슷한 높이에서 굽어.", "좌우 배치가 안정적으로 보여.", "양쪽 볼의 곡선이 고르게 이어져."),
+  temple: visual("forehead", "이마 양옆의 헤어라인이 둥글게 이어져.", "얼굴 윗부분이 부드럽게 보여.", "관자놀이 쪽 곡선이 자연스러워."),
+  broadForehead: visual("forehead", "이마 양옆까지 넓게 드러나 있어.", "얼굴 위쪽이 시원해 보여.", "눈썹 위 여백이 잘 보여."),
+  denseBrow: visual("brow", "눈썹 앞쪽의 결이 촘촘해 보여.", "눈가가 선명해 보여.", "눈썹 앞쪽의 윤곽이 또렷해."),
+  thinBrow: visual("brow", "눈썹이 끝까지 가늘게 이어져.", "눈가가 가볍게 보여.", "눈썹 꼬리까지 선이 고르게 이어져."),
+  shortBrow: visual("brow", "눈썹 꼬리가 눈꼬리 안쪽에서 끝나.", "눈가의 여백이 넓어 보여.", "눈꼬리의 방향이 잘 드러나."),
+  browSpace: visual("brow", "눈과 눈썹 사이에 여백이 넓어 보여.", "눈매가 시원해 보여.", "눈썹과 눈매가 각각 또렷해."),
+  eyeGap: visual("eye", "두 눈 사이가 한쪽 눈의 폭보다 넓어 보여.", "눈매가 여유롭게 느껴져.", "눈 안쪽의 여백이 잘 드러나."),
+  eyeRound: visual("eye", "눈매의 위아래 폭이 가로에 비해 넓어 보여.", "눈매가 둥글게 느껴져.", "눈동자 주변의 곡선이 또렷해."),
+  lid: visual("eye", "눈꺼풀 선이 눈꼬리까지 이어져.", "눈매의 윤곽이 뚜렷해 보여.", "눈꺼풀과 눈꼬리의 선이 자연스럽게 이어져."),
+  shadow: visual("underEye", "눈 밑에 그림자가 보여.", "눈 아래쪽에 명암이 생겨 보여.", "눈 밑의 경계가 잘 드러나."),
+  lowerLid: visual("underEye", "눈 바로 아래에 가느다란 곡선이 보여.", "눈매가 부드럽게 느껴져.", "눈 밑의 선이 눈매를 따라 이어져."),
+  upperLid: visual("eye", "눈두덩이 중앙에 빛이 더 밝게 비쳐.", "눈가에 입체감이 느껴져.", "눈꺼풀을 따라 빛이 자연스럽게 이어져."),
+  bridge: visual("nose", "콧대 양옆에 가느다란 그림자가 보여.", "코의 세로선이 또렷해 보여.", "얼굴 중앙의 명암이 잘 드러나."),
+  tip: visual("nose", "코끝의 윤곽이 둥글게 보여.", "얼굴 중앙이 부드럽게 느껴져.", "콧방울과 코끝의 곡선이 이어져."),
+  cheeks: visual("cheek", "볼 중앙이 볼 바깥쪽보다 밝게 보여.", "볼에 입체감이 느껴져.", "볼의 명암이 자연스럽게 이어져."),
+  corners: visual("lip", "입꼬리가 입술 중앙보다 살짝 올라가 있어.", "입매가 밝게 느껴져.", "입술선의 방향이 또렷해."),
+  philtrum: visual("lip", "코끝과 입술 사이가 짧아 보여.", "코와 입술이 가까워 보여.", "윗입술의 윤곽이 잘 드러나."),
+  chin: visual("jaw", "턱끝이 둥글게 이어져.", "하관이 부드럽게 보여.", "턱끝의 곡선이 자연스러워."),
+  jawWidth: visual("jaw", "하관이 턱끝 쪽으로 갈수록 좁아 보여.", "턱끝으로 시선이 모여.", "턱선의 방향이 또렷해."),
+  chinSpace: visual("jaw", "아랫입술과 턱끝 사이에 여백이 넓어 보여.", "하관의 세로선이 강조돼.", "입술과 턱끝의 경계가 또렷해."),
+  volume: visual("hair", "옆머리가 볼 양옆에서 둥글게 퍼져 있어.", "얼굴 양옆에 볼륨이 느껴져.", "옆머리의 곡선이 얼굴을 감싸 줘."),
+  length: visual("hair", "머리카락 끝이 턱선 아래까지 내려와.", "얼굴 양옆의 세로선이 길게 보여.", "옆머리가 턱선을 따라 이어져."),
+  beard: visual("jaw", "턱선을 따라 수염이 짧게 정돈돼 있어.", "하관이 선명해 보여.", "수염의 경계가 턱선을 따라 이어져."),
+  liner: visual("eye", "아이라인이 눈꼬리까지 가늘게 이어져.", "눈매가 선명하게 느껴져.", "눈매를 따라 선이 고르게 이어져."),
+  base: visual("skin", "볼에 베이스가 얇게 펴져 보여.", "피부 표현이 자연스러워 보여.", "볼의 색이 고르게 이어져."),
+  lipstick: visual("lip", "립 컬러가 입술선 안쪽에 진하게 보여.", "입술에 시선이 모여.", "입술 중앙의 색이 또렷해."),
+  neckline: visual("neck", "목선에 둥근 옷깃이 보여.", "턱 아래에 부드러운 곡선이 생겨.", "목선과 옷깃의 곡선이 자연스러워."),
+  earrings: visual("outfit", "귀걸이가 턱선 옆에서 반짝여.", "얼굴 양옆에 시선이 모여.", "귀걸이가 윤곽을 살려 줘."),
+  muted: visual("outfit", "셔츠에 채도가 낮은 색이 보여.", "얼굴 쪽에 시선이 모여.", "상의 색이 은은하게 이어져."),
+  softStyle: visual("overall", "헤어와 옷깃에 둥근 선이 반복돼.", "전체 인상이 부드러워 보여.", "헤어와 착장의 선이 자연스럽게 이어져."),
   middle: { point: ["개선 여지", "앞머리와 옆머리의 볼륨에 따라 세로선이 다르게 보여."], region: "midface", observation: "눈썹부터 코끝 아래까지의 간격이 다른 두 구간보다 길어.", impression: "얼굴 중앙의 세로선이 강조돼.", action: "sideVolume" },
   longFace: { point: ["개선 여지", "옆머리 볼륨에 따라 가로 폭이 다르게 보여."], region: "contour", observation: "얼굴 세로 길이가 가로 폭보다 길어 보여.", impression: "세로선이 먼저 눈에 들어와.", action: "sideVolume" },
   cheekLine: { point: ["개선 여지", "옆머리가 광대를 얼마나 덮는지에 따라 볼의 폭이 달라 보여."], region: "cheek", observation: "광대 쪽이 턱선보다 넓어 보여.", impression: "시선이 볼 바깥쪽으로 모여.", action: "tuckHair" },
@@ -33,7 +72,7 @@ export const faceFacts = {
   noseLight: { point: ["개선 여지", "코 옆 광택이 주변보다 눈에 띄어."], region: "nose", observation: "코 옆에 빛이 반사돼.", impression: "얼굴 중앙에 시선이 모여.", action: "blot" },
   lipFull: { point: ["잘된 점", "위아래 입술의 두께 차이가 입술 모양을 살려 줘."], region: "lip", observation: "아랫입술이 윗입술보다 두꺼워 보여.", impression: "입술 아래쪽에 시선이 모여." },
   lipLine: { point: ["잘된 점", "윗입술의 윤곽이 잘 드러나."], region: "lip", observation: "윗입술 중앙의 입술선이 또렷해 보여.", impression: "입술 모양이 선명해 보여." },
-  lipPale: { point: ["개선 여지", "옷 색에 따라 입술선이 더 옅게 보일 수 있어."], region: "lip", observation: "입술 색이 연하게 보여.", impression: "입술선이 은은해 보여." },
+  lipPale: { point: ["개선 여지", "옷 색에 따라 입술선이 더 옅게 보일 수 있어."], region: "lip", observation: "입술 색이 연하게 보여.", impression: "입술선이 은은해 보여.", action: "roseLip" },
   lipFlakes: { point: ["개선 여지", "들뜬 부분에서 광택이 고르지 않아."], region: "lip", observation: "입술 표면에 들뜬 각질이 보여.", impression: "빛이 입술 위에서 고르지 않게 반사돼.", action: "lipBalm", reaction: { direction: "negative", category: "lip" } },
   forehead: { point: ["개선 여지", "앞머리 방향에 따라 이마의 여백이 달라 보여."], region: "forehead", observation: "이마 중앙의 헤어라인이 드러나 있어.", impression: "이마 쪽 여백이 넓어 보여.", action: "sweepBangs" },
   fringe: { point: ["잘된 점", "앞머리가 이마 쪽 여백을 줄여 눈매가 잘 보여."], region: "forehead", observation: "앞머리가 이마를 가리고 있어.", impression: "눈매에 시선이 모여.", action: "liftBangs" },
@@ -45,7 +84,7 @@ export const faceFacts = {
   part: { point: ["개선 여지", "가르마 위치에 따라 양쪽 볼륨이 달라 보여."], region: "hair", observation: "가르마가 한쪽으로 쏠려 있어.", impression: "한쪽에 볼륨이 더 커 보여.", action: "partHair" },
   flat: { point: ["개선 여지", "볼 옆 여백이 좁아 세로선이 강조돼."], region: "hair", observation: "옆머리가 양쪽 볼에 붙었네.", impression: "얼굴의 세로선이 강조돼.", action: "sideVolume" },
   bangs: { point: ["개선 여지", "앞머리 사이의 간격이 한쪽에 몰려 있어."], region: "hair", observation: "앞머리가 한쪽으로 뭉쳐 있어.", impression: "이마 한쪽만 가려져 보여.", action: "sweepBangs", reaction: { direction: "negative", category: "hair" } },
-  neat: { point: ["잘된 점", "옆머리와 턱선이 자연스럽게 이어져."], region: "hair", observation: "옆머리가 턱선을 따라 깔끔하게 정리돼 있어.", impression: "얼굴 윤곽이 또렷해 보여.", reaction: { direction: "positive", category: "hair" } },
+  neat: { action: "keepLine", point: ["잘된 점", "옆머리와 턱선이 자연스럽게 이어져."], region: "hair", observation: "옆머리가 턱선을 따라 깔끔하게 정리돼 있어.", impression: "얼굴 윤곽이 또렷해 보여.", reaction: { direction: "positive", category: "hair" } },
   frame: { point: ["잘된 점", "각진 테가 눈가의 직선을 살려 줘."], region: "glasses", observation: "안경테가 각져 있어.", impression: "눈가의 직선이 강조돼.", action: "roundFrame" },
   wide: { point: ["개선 여지", "테 양끝이 얼굴 윤곽보다 바깥에 있어."], region: "glasses", observation: "안경테가 얼굴 폭보다 넓어 보여.", impression: "얼굴 윤곽이 상대적으로 작아 보여.", action: "narrowFrame", reaction: { direction: "negative", category: "fashion" } },
   cover: { point: ["개선 여지", "테와 눈썹 사이에 여백이 적어."], region: "glasses", observation: "안경 윗선이 눈썹을 가리고 있어.", impression: "눈썹 선이 묻혀 보여.", action: "lowerFrame", reaction: { direction: "negative", category: "fashion" } },
@@ -58,11 +97,16 @@ export const faceFacts = {
 
 export type FactId = keyof typeof faceFacts;
 const ids = Object.keys(faceFacts) as [FactId, ...FactId[]];
-const factSchema = z.object({
+export const factSchema = z.object({
   id: z.enum(ids), confidence: z.enum(["medium", "high"]),
 }).strict();
 const conflicts: [FactId, FactId][] = [
   ["eyeUp", "eyeDown"], ["neat", "flat"], ["straight", "arch"], ["cover", "alignedFrame"],
+];
+export const faceConflicts: [FactId, FactId][] = [
+  ...conflicts, ["wideFace", "longFace"], ["round", "angular"], ["angular", "jawLine"], ["shortBrow", "longBrow"],
+  ["browGap", "browSpace"], ["eyeRound", "eyeWide"], ["volume", "flat"],
+  ["lipPale", "lipstick"], ["forehead", "fringe"], ["forehead", "coveredBrow"],
 ];
 const maxFacts = 12;
 export const factList = z.array(factSchema).max(maxFacts).refine(items => {
@@ -71,7 +115,7 @@ export const factList = z.array(factSchema).max(maxFacts).refine(items => {
 });
 
 // provider 부분 구제 전용. 중복되는 신뢰도는 낮은 쪽을 쓰고 상충하는 쌍은 모두 제외한다.
-export function salvageFacts(raw: unknown) {
+export function salvageFacts(raw: unknown, limit = maxFacts, incompatible = conflicts) {
   if (!Array.isArray(raw)) return;
   const facts = new Map<FactId, z.infer<typeof factSchema>>();
   for (const entry of raw) {
@@ -80,13 +124,15 @@ export function salvageFacts(raw: unknown) {
     const fact = parsed.data;
     if (facts.get(fact.id)?.confidence !== "medium") facts.set(fact.id, fact);
   }
-  for (const [a, b] of conflicts) {
+  const rejected = new Set<FactId>();
+  for (const [a, b] of incompatible) {
     if (facts.has(a) && facts.has(b)) {
-      facts.delete(a);
-      facts.delete(b);
+      rejected.add(a);
+      rejected.add(b);
     }
   }
-  return [...facts.values()].slice(0, maxFacts);
+  for (const id of rejected) facts.delete(id);
+  return [...facts.values()].slice(0, limit);
 }
 
 export const factGuide = ids.map(id => {

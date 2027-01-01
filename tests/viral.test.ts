@@ -458,6 +458,16 @@ describe("content-1.5.0 통합 추천", () => {
       .toEqual(verdictPoolFor(45, "male"));
   });
 
+  test("1.5 저장본의 이마와 앞머리 관찰은 W6 충돌 규칙과 독립적으로 복원한다", () => {
+    const raw = materializeContent(lunaProviderSchema.parse({ ...input, analysis: {
+      ...input.analysis, recommendations: [], facts: [{ id: "forehead", confidence: "high" }, { id: "fringe", confidence: "high" }],
+    } }));
+    const saved = validateNewContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } }, { features: {}, metrics: {} }, [], null);
+    expect(saved).toBeTruthy();
+    expect(readStoredContent(saved)?.analysis).toMatchObject({ facts: raw.analysis.facts });
+  });
+
   test("W4 · 측정과 사진 상태가 뒷받침하는 행동만 부분 구제·통합·저장·복원한다", () => {
     const context = { snapshotId: "m", modelVersion: "test", metrics: {}, features: {}, limitations: [],
       faceSpans: { upper: 0.3, middle: 0.4, lower: 0.3 } };

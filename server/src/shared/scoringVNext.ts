@@ -107,6 +107,7 @@ export const SNAPSHOT_VERSION = "evaluation-1.0.0";
 import type { FaceSpans } from "./faceGeometry";
 
 export interface EvaluationSnapshot {
+  photoQuality?: Pick<FaceScoreResult["qualitySummary"], "poseQuality" | "lightingQuality">;
   faceSpans?: FaceSpans;
   version: typeof SNAPSHOT_VERSION;
   scoring?: import("./vlmEngine").RepresentativeScore;

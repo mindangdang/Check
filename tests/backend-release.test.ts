@@ -4,6 +4,7 @@
 // production env validation, health/readiness, Evaluation 제한.
 
 import { describe, expect, mock, test } from "bun:test";
+import { faceAnalysis } from "./fixtures/faceAnalysis";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import {
@@ -258,31 +259,8 @@ describe("SEC-05/RT-03 Vision", () => {
       },
     });
     const args = guestActions.guestAnalyze.request.parse({ binding, epoch: 0, consent: true, input, image });
-    const facts = ["arch", "middle", "lipFlakes", "cover", "coveredBrow", "eyeUp", "noseWidth", "even", "mood"]
-      .map(id => ({ id, confidence: "high" }));
-    const recommendations = [
-      ["hair", "hair", "앞머리가 눈썹을 대부분 덮고 있어.", "sweepBangs"],
-      ["brow", "brow", "눈썹 산이 높고 꼬리가 가늘어.", "softArch"],
-      ["lip", "lip", "입술 표면에 들뜬 각질이 보여.", "lipBalm"],
-      ["glasses", "fashion", "안경 윗선이 눈썹을 가리고 있어.", "lowerFrame"],
-    ].map(([region, category, observation, type]) => ({
-      region, category, observation, actions: [{ type, category }], confidence: "high",
-      timing: "now", estimatedSeconds: 30, limitations: null, colorHex: null,
-    }));
-    const categories = {
-      harmony: { level: 7, evidence: "눈썹 산이 높고 꼬리가 가늘어.", scope: "harmony" },
-      skin: { level: 7, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" },
-      styling: { level: 7, evidence: "헤어와 착장이 자연스럽게 이어져.", scope: "styling" },
-      vibe: { level: 7, evidence: "전체 분위기가 차분해 보여.", scope: "vibe" },
-    };
-    const response = {
-      analysis: {
-        schemaVersion: "content-1.5.0", status: "assessable", facts, recommendations,
-        currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
-        cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
-      },
-      experimental: { categories },
-    };
+    const response = faceAnalysis();
+    const { facts, relations } = response.analysis;
     // PostgreSQL RPC와 공급자만 대역으로 두고 실제 체험 핸들러, 채점, 검증, 복원을 실행한다.
     let ticket: any;
     let display: object;
@@ -325,7 +303,7 @@ describe("SEC-05/RT-03 Vision", () => {
     expect(first.evaluation?.scoring).toMatchObject({
       scoringMode: "hybrid", appliedWeights: { rule: 0.3, vlm: 0.7 }, vlmScore: 70,
     });
-    expect(first.analysis).toMatchObject({ facts, recommendations: recommendations.map(({ region }) => ({ region })) });
+    expect(first.analysis).toMatchObject({ facts, relations, recommendations: ["hair", "brow", "lip", "glasses"].map(region => ({ region })) });
     const restored = await guestActions.guestStatus.handler(ctx, { binding });
     expect(restored.recovered?.analysis).toEqual(first.analysis!);
     expect(restored.recovered?.categories).toEqual(first.experimental?.categories);
@@ -429,24 +407,16 @@ describe("SEC-05/RT-03 Vision", () => {
       viewer: { isOwner: true, museId: "vision-user" }, db: () => db, invalidateQueries: () => {},
       inference: {
         modelIdentity: "gpt-6-luna",
-        complete: async () => {
+        complete: async (_prompt: string, options: any) => {
           calls++;
           started();
           await gate;
-          const evidence = "눈썹과 안경 윗선이 나란해 보여.";
-          return {
-            analysis: {
-              schemaVersion: "content-1.5.0", status: "assessable", recommendations: [],
-              currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
-              cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
-            },
-            experimental: { categories: {
-              harmony: { level: 7, evidence, scope: "harmony" },
-              skin: { level: 9, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" },
-              styling: { level: 7, evidence, scope: "styling" },
-              vibe: { level: 7, evidence, scope: "mixed" },
-            } },
-          };
+          const response = faceAnalysis();
+          response.analysis.facts = response.analysis.facts.filter(f => ["arch", "even", "style", "mood"].includes(f.id));
+          response.analysis.recommendations = [];
+          response.analysis.relations = [];
+          response.experimental.categories.skin.level = 9;
+          return options.schema.parse(response);
         },
       },
     } as any;

@@ -3,6 +3,7 @@ import { ACTION_CATEGORIES, type ActionCategory } from "./contentPolicy";
 
 // 한 가지 행동에 여러 제외 정책이 적용될 수 있다. 관찰 부위는 이 표에 관여하지 않는다.
 const catalog = {
+  keepLine: ["hair", "옆머리 라인을 유지해봐", "옆머리 끝을 턱선을 따라 손끝으로 정리해봐.", "옆머리가 턱선을 따라 자연스럽게 이어져.", "얼굴 윤곽이 또렷하게 보여."],
   sideVolume: ["hair", "옆머리에 볼륨을 더해봐", "광대 옆 머리카락을 손끝으로 가볍게 들어 올려봐.", "얼굴 양옆에 가로선이 생겨.", "세로로 긴 느낌이 줄어들 수 있어."],
   softArch: ["brow", "완만한 눈썹 라인", "눈썹 산 바로 아래만 펜슬로 살짝 채워봐.", "눈썹 산의 각도가 완만해져.", "눈매가 부드러워 보여.", "makeup"],
   narrowFrame: ["fashion", "얼굴 폭에 맞는 테", "안경 양 끝이 관자놀이 안쪽에 오는 테를 골라봐.", "테가 얼굴 윤곽 밖으로 덜 나와.", "윤곽과 안경이 자연스럽게 이어져 보여."],
@@ -34,8 +35,10 @@ const retired = {
 
 export type ActionType = keyof typeof catalog;
 // 이 행동들은 구조화 관찰을 대조할 수 있는 추천 카드에서만 허용한다.
-export const factActions = new Set<ActionType>(["sideVolume", "softArch", "narrowFrame", "lowerFrame", "lipBalm"]);
+export const factActions = new Set<ActionType>(["keepLine", "sideVolume", "softArch", "narrowFrame", "lowerFrame", "lipBalm"]);
 const types = Object.keys(catalog) as [ActionType, ...ActionType[]];
+export const actionType = z.enum(types);
+export const actionByType = (type: ActionType) => ({ type, category: catalog[type][0] });
 export const actionSchema = z.object({
   type: z.enum(types), category: z.enum(ACTION_CATEGORIES),
 }).strict().refine(a => catalog[a.type][0] === a.category);
