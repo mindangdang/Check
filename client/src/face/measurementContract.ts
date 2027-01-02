@@ -209,8 +209,16 @@ export interface ComponentDef {
   dualNormalization:
     | "IED_AND_FACE_W" | "IED_INV_AND_FACE_W_INV"
     | "SELF_REFERENCE" | "NOT_APPLICABLE";
-  // (0,∞)는 null + 유한·양수 불변식으로 표현한다. 상한 임의 설정 금지.
+  // validRange 인코딩 (FEATURE_REGISTRY §0.2 + PR #43 감사 P1-2):
+  // - (0,∞) 유한·양수는 null + positiveOnly=true로 표현한다 (상한 임의
+  //   설정 금지). 벡터는 원소마다 적용한다 (SHAPE-01.width_profile).
+  // - [0,∞) 유한은 [0, Number.POSITIVE_INFINITY], (-∞,0] 유한은
+  //   [Number.NEGATIVE_INFINITY, 0], 0 고정은 [0, 0]이다. 무한 경계는
+  //   부호 경계 표시일 뿐이며 값 자체는 항상 유한해야 한다. 벡터는
+  //   원소마다 적용한다 (SHAPE-04.curvature_profile 각 원소 [0,∞)).
+  // - 그 외 유한 구간은 [lo, hi] 그대로다.
   validRange: [number, number] | null;
+  positiveOnly?: boolean;
   enumValues: string[] | null;
   thresholdStatus: "CALIBRATED" | "UNCALIBRATED" | "NOT_APPLICABLE";
   required: boolean;
@@ -250,8 +258,25 @@ export interface ComponentDef {
     method: "mean_of_sides" | "circular_mean_of_sides";
     sourceKeys: [string, string];
     signNormalization: "mirror_q_canonical" | "none";
+    // 벡터 mean의 원소별 집계 방식 (vectorLabels와 같은 순서·길이).
+    // BROW-05.head_offset_mean은 |dx| 평균 + dy 산술평균이라
+    // ["abs_mean", "mean"]으로 명시한다. 생략 시 전 원소 산술평균이다.
+    elementAggregation?: ("mean" | "abs_mean")[];
   };
-  derivation?: { formulaId: DerivationFormulaId; inputs: ComponentRef[] };
+  derivation?: {
+    formulaId: DerivationFormulaId;
+    inputs: ComponentRef[];
+    // 입력이 component가 아니라 landmark span인 파생 (비율/share 22개).
+    // inputs=[]만으로는 "입력 없음"으로 읽히므로 landmark 입력임을
+    // 명시한다. landmarkIndices는 동결 표 계산식에 등장하는 인덱스이며
+    // declaration은 그 계산식 원문이다 (trichion처럼 index UNKNOWN인
+    // 입력은 declaration에 UNKNOWN으로 남고 인덱스를 발명하지 않는다).
+    landmarkInputs?: {
+      kind: "landmark_span";
+      landmarkIndices: number[];
+      declaration: string;
+    }[];
+  };
   internalOnly?: boolean;
   stateLabelMap?: Record<
     string,

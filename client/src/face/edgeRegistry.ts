@@ -31,18 +31,28 @@ const prim = (primitiveId: string): EdgeInput => ({ kind: "primitive", primitive
 type EdgeSeed = Omit<EdgeDef, "edgeId" | "formulaId" | "edgeFactor" | "inputRequirements">
   & { inputRequirements: Partial<EdgeDef["inputRequirements"]> };
 
+function inputIdOf(input: EdgeInput): string {
+  switch (input.kind) {
+    case "component": return `${input.ref.featureId}.${input.ref.componentKey}`;
+    case "primitive": return input.primitiveId;
+    case "derived_scalar": return input.derivedId;
+    case "segment_target": return `segment:${input.segment}`;
+  }
+}
+
+// edgeId는 gating_enum 입력을 제외하고 만든다 (EDGE_REGISTRY §3 표:
+// E18–E23 edgeId에 gating ACC-06/ACC-01/GROOM-01이 들어가지 않는다).
+// gating 입력 선언 자체와 GraphEdge.inputStates 기록은 유지한다.
+export function edgeIdInputIds(def: Pick<EdgeDef, "inputs">): string[] {
+  return def.inputs
+    .filter((input) => !(input.kind === "component" && input.role === "gating_enum"))
+    .map(inputIdOf);
+}
+
 function edge(seed: EdgeSeed): EdgeDef {
-  const inputIds = seed.inputs.map((input) => {
-    switch (input.kind) {
-      case "component": return `${input.ref.featureId}.${input.ref.componentKey}`;
-      case "primitive": return input.primitiveId;
-      case "derived_scalar": return input.derivedId;
-      case "segment_target": return `segment:${input.segment}`;
-    }
-  });
   return {
     ...seed,
-    edgeId: `${seed.relationKind}:${inputIds.join("+")}`,
+    edgeId: `${seed.relationKind}:${edgeIdInputIds(seed).join("+")}`,
     formulaId: `${seed.relationKind}@1`,
     edgeFactor: 1,
     inputRequirements: {
@@ -314,29 +324,30 @@ export const EDGE_DEFS: EdgeDef[] = [
 export const EXCLUDED_RELATIONS: ReadonlyArray<{
   id: string;
   name: string;
-  disposition: "폐기" | "대체" | "중복" | "비호환" | "입력 부재";
+  disposition: "폐기" | "대체" | "중복" | "비호환" | "입력 부재"
+    | "비호환·대체" | "중복·입력 부재" | "비호환·입력 부재";
 }> = [
   { id: "X01", name: "relative_size: NOSE-03(파생)", disposition: "중복" },
   { id: "X02", name: "relative_size: JAW-01(파생)", disposition: "중복" },
   { id: "X03", name: "relative_size: PROP-02 내부 쌍", disposition: "입력 부재" },
   { id: "X04", name: "relative_position: BROW-05", disposition: "중복" },
   { id: "X05", name: "relative_position: PROP-06 쌍", disposition: "입력 부재" },
-  { id: "X06", name: "shape_similarity: BROW-02↔SHAPE-04(턱 구간)", disposition: "비호환" },
+  { id: "X06", name: "shape_similarity: BROW-02↔SHAPE-04(턱 구간)", disposition: "비호환·대체" },
   { id: "X07", name: "shape_similarity: EYE-02↔LIP-04 곡선", disposition: "비호환" },
   { id: "X08", name: "shape_contrast: BROW-02↔JAW-02", disposition: "비호환" },
   { id: "X09", name: "shape_contrast: SHAPE-04 상단↔하단 구간", disposition: "입력 부재" },
   { id: "X10", name: "color_contrast: BROW-07", disposition: "중복" },
-  { id: "X11", name: "color_contrast: GROOM-03", disposition: "중복" },
+  { id: "X11", name: "color_contrast: GROOM-03", disposition: "중복·입력 부재" },
   { id: "X12", name: "color_contrast: PERI-02", disposition: "중복" },
   { id: "X13", name: "visual_density: BROW-01 두께↔SKIN-05", disposition: "비호환" },
-  { id: "X14", name: "visual_density: GROOM-01↔JAW-05", disposition: "비호환" },
-  { id: "X15", name: "framing: HAIR-08→face_shape", disposition: "비호환" },
-  { id: "X16", name: "silhouette_interaction: HAIR-03↔SHAPE-01", disposition: "비호환" },
+  { id: "X14", name: "visual_density: GROOM-01↔JAW-05 (REL-12 후보)", disposition: "비호환" },
+  { id: "X15", name: "framing: HAIR-08→face_shape", disposition: "비호환·대체" },
+  { id: "X16", name: "silhouette_interaction: HAIR-03↔SHAPE-01", disposition: "비호환·대체" },
   { id: "X17", name: "silhouette_interaction: OUTFIT-04(enum)↔JAW-01", disposition: "비호환" },
-  { id: "X18", name: "silhouette_interaction: HAIR-02↔PROP-03", disposition: "비호환" },
-  { id: "X19", name: "REL-10 광택 총량 합산", disposition: "입력 부재" },
-  { id: "X20", name: "REL-11 눈밑×프레임", disposition: "비호환" },
-  { id: "X21", name: "REL-13 블러셔×광대", disposition: "비호환" },
+  { id: "X18", name: "silhouette_interaction: HAIR-02↔PROP-03", disposition: "비호환·대체" },
+  { id: "X19", name: "REL-10 광택 총량 (FORE-05+NOSE-06+CHEEK-04+SKIN-06)", disposition: "입력 부재" },
+  { id: "X20", name: "REL-11 눈밑×프레임 (PERI-01×ACC-02)", disposition: "비호환" },
+  { id: "X21", name: "REL-13 블러셔×광대 (GROOM-03×CHEEK-01/04)", disposition: "비호환·입력 부재" },
   { id: "X22", name: "share_vector_difference: PHIL-03↔PROP-05", disposition: "비호환" },
   { id: "X23", name: "enum_ordinal_difference: ACC-03 두께", disposition: "입력 부재" },
   { id: "X24", name: "framing: HAIR-04→forehead", disposition: "대체" },
@@ -356,13 +367,8 @@ export function edgeDef(edgeId: string): EdgeDef | undefined {
   return edgeById.get(edgeId);
 }
 
+// 전 입력(gating_enum 포함)의 ID. GraphEdge.inputIds/inputStates 기록용이며
+// edgeId 생성에는 edgeIdInputIds(gating 제외)를 쓴다.
 export function edgeInputIds(def: EdgeDef): string[] {
-  return def.inputs.map((input) => {
-    switch (input.kind) {
-      case "component": return `${input.ref.featureId}.${input.ref.componentKey}`;
-      case "primitive": return input.primitiveId;
-      case "derived_scalar": return input.derivedId;
-      case "segment_target": return `segment:${input.segment}`;
-    }
-  });
+  return def.inputs.map(inputIdOf);
 }
