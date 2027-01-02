@@ -366,6 +366,34 @@ describe("W6 사진 관찰과 참조", () => {
     }
   });
 
+  test("P1-01 · level-null technical/mixed limitation은 scope 보존으로 저장 경계를 통과한다", () => {
+    for (const scope of ["technical", "mixed"] as const) {
+      const raw = faceAnalysis();
+      (raw.experimental.categories as Record<string, unknown>).harmony = {
+        level: null, observationRef: null, scope,
+        limitation: "사진이 흐리거나 압축되면 달라져요.", improvement: null,
+      };
+      // wire 계약 통과 + materialize 후 projection 동일성(저장 경계) 유지.
+      const saved = save(raw);
+      expect(saved.experimental?.categories.harmony).toMatchObject({
+        level: null, scope, evidence: "사진이 흐리거나 압축되면 달라져요.",
+      });
+      expect(projectContent(saved, null, true, context.faceSpans)
+        .experimental?.categories.harmony.scope).toBe(scope);
+    }
+    // 카테고리 scope + level-null은 canonical 형태가 아니므로 wire에서 거부된다.
+    const raw = faceAnalysis();
+    (raw.experimental.categories as Record<string, unknown>).harmony = {
+      level: null, observationRef: null, scope: "harmony",
+      limitation: "사진이 흐리거나 압축되면 달라져요.", improvement: null,
+    };
+    expect(schema.safeParse(raw).success).toBe(false);
+    const salvaged = salvageFaceContent(raw, context)!;
+    expect(salvaged.experimental.categories.harmony).toMatchObject({
+      level: null, scope: "mixed", observationRef: null,
+    });
+  });
+
   test("P1-01 · 등록 근거의 등록 행동 improvement는 키워드 주제와 달라도 보존한다", () => {
     const raw = faceAnalysis();
     raw.analysis.facts = [high("cheekLine"), high("even"), high("style"), high("mood")];

@@ -470,7 +470,12 @@ function faceAction(id: ObservationId, action: ActionType, facts: Observation[])
 
 function linkedScore(key: ScoreCategory, score: FaceScore, facts: Observation[]) {
   if (score.level === null) {
-    return score.observationRef === null && score.improvement === null && !!userLimitation(score.limitation);
+    // level-null 단일 계약: scope는 mixed(근거 혼합·불명확) 또는
+    // technical(측정)뿐이다. 카테고리 scope와 함께 level만 null인
+    // 형태는 프롬프트 계약에 없으므로 wire에서 거부하고, 부분 구제는
+    // mixed 빈 항목으로 대체한다.
+    return (score.scope === "mixed" || score.scope === "technical") &&
+      score.observationRef === null && score.improvement === null && !!userLimitation(score.limitation);
   }
   const id = score.observationRef;
   return id !== null && score.scope === key && score.limitation === null && scoreGrounded(key, id, facts) &&
@@ -1721,6 +1726,8 @@ function validFaceScores(analysis: ContentAnalysis, experimental: ContentResult[
     const c = experimental.categories[key];
     const id = c.observationRef;
     if (!c.scope || c.improvement === undefined) return false;
+    // 저장본은 scope 표기가 달라도 읽는다. canonical 정규화는 wire
+    // (linkedScore)와 projection이 담당하고, 과거 기록을 소급 거부하지 않는다.
     if (c.level === null) return !id && c.improvement === null && !!userLimitation(c.evidence);
     if (!id || c.scope !== key || !scoreGrounded(key, id, facts) || c.evidence !== faceFacts[id].observation) return false;
     const action = (faceFacts[id] as Fact).action;
@@ -1992,6 +1999,18 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
         (evidenceId !== undefined && rejectedFacts.has(evidenceId)) ||
         (!userEvidence(category.evidence) &&
           !(category.level === null && userLimitation(category.evidence)));
+      // level-null 단일 계약(mixed/technical + limitation)은 이미 확정된
+      // 무점수 상태다. scope를 mixed로 다시 쓰면 technical 결과가 저장
+      // 경계 동일성 검사를 통과하지 못해 유효한 Luna 결과가 통째로
+      // 거부된다. 점수 연결(improvement·observationRef)만 끊고
+      // scope·limitation 문장은 그대로 보존한다.
+      if (!evidenceInvalid && category.level === null &&
+          (category.scope === "mixed" || category.scope === "technical") &&
+          userLimitation(category.evidence)) {
+        category.improvement = null;
+        delete category.observationRef;
+        continue;
+      }
       if (evidenceInvalid || !evidenceScoreAllowed(key, category) ||
           (category.scope !== undefined && category.scope !== key) ||
           !scopeConsistent(key, category.evidence)) {

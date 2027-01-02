@@ -251,18 +251,49 @@ describe("Rule claim 응답 유실 복구", () => {
   test("커밋 후 응답이 유실돼도 재조회로 확인되면 결과를 표시할 수 있다", async () => {
     let claims = 0;
     await claimGuestRuleRecovering({
-      measurementId: "m-1",
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
       claim: async () => { claims++; throw unavailable(); },
-      status: async () => ({ ruleMeasurementId: "m-1" }),
+      status: async () => ({ epoch: 2, state: "available", ruleMeasurementId: "m-1",
+        ruleImageSha256: "1".repeat(64), ruleVisionImageSha256: null }),
       sleep: noSleep,
     });
     expect(claims).toBe(1);
   });
 
+  test("커밋 뒤 다른 탭 철회가 끼면 epoch 불일치로 복구 확인하지 않는다", async () => {
+    let claims = 0;
+    await expect(claimGuestRuleRecovering({
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
+      claim: async () => { claims++; throw unavailable(); },
+      // 철회로 epoch가 오르고 상태가 cancelled다. measurementId와
+      // 해시가 같아도 철회된 결과를 표시하면 안 된다.
+      status: async () => ({ epoch: 3, state: "cancelled", ruleMeasurementId: "m-1",
+        ruleImageSha256: "1".repeat(64), ruleVisionImageSha256: null }),
+      attempts: 2,
+      sleep: noSleep,
+    })).rejects.toThrow("STORAGE_UNAVAILABLE");
+    expect(claims).toBe(2);
+  });
+
+  test("해시가 다른 소비는 복구 확인으로 인정하지 않는다", async () => {
+    await expect(claimGuestRuleRecovering({
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
+      claim: async () => { throw unavailable(); },
+      status: async () => ({ epoch: 2, state: "available", ruleMeasurementId: "m-1",
+        ruleImageSha256: "2".repeat(64), ruleVisionImageSha256: null }),
+      attempts: 1,
+      sleep: noSleep,
+    })).rejects.toThrow("STORAGE_UNAVAILABLE");
+  });
+
   test("커밋 전 실패는 같은 measurement로 멱등 재시도한다", async () => {
     let claims = 0;
     await claimGuestRuleRecovering({
-      measurementId: "m-1",
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
       claim: async () => { if (++claims < 3) throw unavailable(); },
       status: async () => ({ ruleMeasurementId: null }),
       sleep: noSleep,
@@ -273,7 +304,8 @@ describe("Rule claim 응답 유실 복구", () => {
   test("확정 거부는 재시도하지 않는다", async () => {
     let claims = 0;
     await expect(claimGuestRuleRecovering({
-      measurementId: "m-1",
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
       claim: async () => {
         claims++;
         throw Object.assign(new Error("TRIAL_USED: 이미 사용했어요."),
@@ -288,7 +320,8 @@ describe("Rule claim 응답 유실 복구", () => {
   test("끝내 확인이 안 되면 실패로 남겨 pending 보관 복원에 맡긴다", async () => {
     let claims = 0;
     await expect(claimGuestRuleRecovering({
-      measurementId: "m-1",
+      measurementId: "m-1", epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null,
       claim: async () => { claims++; throw unavailable(); },
       status: async () => { throw unavailable(); },
       attempts: 3,

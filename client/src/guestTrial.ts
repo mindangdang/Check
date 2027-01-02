@@ -213,8 +213,17 @@ export function guestClaimErrorCode(error: unknown): string {
 
 export async function claimGuestRuleRecovering(input: {
   measurementId: string;
+  epoch: number;
+  imageSha256: string | null;
+  visionImageSha256: string | null;
   claim: () => Promise<unknown>;
-  status: () => Promise<{ ruleMeasurementId?: string | null } | null | undefined>;
+  status: () => Promise<{
+    epoch?: number;
+    state?: string;
+    ruleMeasurementId?: string | null;
+    ruleImageSha256?: string | null;
+    ruleVisionImageSha256?: string | null;
+  } | null | undefined>;
   attempts?: number;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<void> {
@@ -231,7 +240,15 @@ export async function claimGuestRuleRecovering(input: {
       if (TERMINAL_CLAIM_CODES.has(guestClaimErrorCode(error))) throw error;
       // 응답만 유실되고 커밋됐을 수 있다. 재조회로 확인되면 성공이다.
       const current = await input.status().catch(() => null);
-      if (current?.ruleMeasurementId === input.measurementId) return;
+      // measurementId 일치만으로는 부족하다. claim 커밋 뒤 다른 탭의
+      // 동의 철회가 끼면 epoch가 바뀌고, 그 결과를 표시하면 철회된
+      // 결과가 노출된다. epoch·사진 해시·상태까지 모두 일치할 때만
+      // 커밋 확인으로 인정한다.
+      if (current?.ruleMeasurementId === input.measurementId &&
+          current.epoch === input.epoch &&
+          current.state !== "cancelled" &&
+          (current.ruleImageSha256 ?? null) === input.imageSha256 &&
+          (current.ruleVisionImageSha256 ?? null) === input.visionImageSha256) return;
       if (attempt + 1 < attempts) await sleep(700 * 2 ** attempt);
     }
   }

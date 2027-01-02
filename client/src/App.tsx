@@ -1399,7 +1399,9 @@ export function App() {
               }));
             } catch { /* 보관 실패 시에도 재시도·재조회 복구는 유지한다 */ }
             await claimGuestRuleRecovering({
-              measurementId,
+              measurementId, epoch: trialNow.epoch,
+              imageSha256: imageSha256 ?? null,
+              visionImageSha256: visionImageSha256 ?? null,
               claim: () => guestApi.guestClaimRule({
                 binding: trialNow.binding, epoch: trialNow.epoch, measurementId,
                 imageSha256: imageSha256 ?? null,
@@ -2675,11 +2677,21 @@ export function App() {
           ruleVisionImageSha256: pending.visionImageSha256 } : prev);
     };
     if (trial.data.ruleMeasurementId === pending.measurementId) {
+      // 해시까지 일치해야 같은 사진의 소비다. 다르면 다른 사진의
+      // 소비에 이 결과를 붙이지 않고 폐기한다.
+      if ((trial.data.ruleImageSha256 ?? null) !== pending.imageSha256 ||
+          (trial.data.ruleVisionImageSha256 ?? null) !== pending.visionImageSha256 ||
+          trial.data.state === "cancelled") {
+        clearPending();
+        return;
+      }
       showPending();
       return;
     }
     void claimGuestRuleRecovering({
-      measurementId: pending.measurementId,
+      measurementId: pending.measurementId, epoch: pending.epoch,
+      imageSha256: pending.imageSha256,
+      visionImageSha256: pending.visionImageSha256,
       claim: () => guestApi.guestClaimRule({
         binding: pending.binding, epoch: pending.epoch,
         measurementId: pending.measurementId,
