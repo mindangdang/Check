@@ -82,13 +82,14 @@ import { excludedActionCategories } from "../../server/src/shared/contentPolicy"
 import {
   reliableVerdictCapture,
   verdictTextFor,
-  verdictPhotoPremisesFor,
+  verdictPhotoFactIdsFor,
   verdictState,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import {
   guestNewCheckDecision,
   guestReconciliation,
+  guestSignupPopupReady,
   type GuestReconcileRequest,
 } from "./guestTrial";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
@@ -591,7 +592,10 @@ export function App() {
   const showSignup = useCallback((automatic: boolean): boolean => {
     const dialog = signup.current;
     if (!dialog) return false;
-    if (dialog.open) return true;
+    // 수동으로 이미 열린 다이얼로그는 자동 표시 성공이 아니다. true를
+    // 반환하면 TrialEnd가 자동 표시 완료로 기록해 이후 자동 팝업이
+    // 영원히 오지 않는다. 닫힌 뒤 하단 상태에서 다시 시도한다.
+    if (dialog.open) return false;
     try {
       setAutomaticSignup(automatic);
       dialog.showModal();
@@ -3107,7 +3111,7 @@ export function App() {
   const verdictPhoto = display?.score != null && !waiting && !busy
     ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
         reliableCapture,
-        premises: verdictPhotoPremisesFor(sharedAdvice.analysis, profile),
+        eligibleFactIds: verdictPhotoFactIdsFor(sharedAdvice.analysis, profile),
         showLowMeme: state?.showLowMeme ?? false,
       })
     : null;
@@ -3812,11 +3816,18 @@ export function App() {
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
             <ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
-          {guestSession && trial.data?.state === "completed" &&
-            trial.data.measurementId === display.measurementId && display.measurementId && (
+          {/* 가입 팝업 ready는 유효한 terminal 결과 기준이다. Rule-only·AI
+              실패 fallback·unassessable도 확정 점수가 있으면 하단 도달 시
+              안내한다. 미완료·로딩은 waiting/busy가 막는다. */}
+          {guestSession && display.measurementId && (
               <TrialEnd key={`trial-end-${display.measurementId}`} id={display.measurementId}
-                ready={resultActive && !waiting && !sharedAdvice.busy && display.score != null &&
-                  !!sharedAdvice.analysis && sharedAdvice.analysis.status !== "unassessable"}
+                ready={guestSignupPopupReady({
+                  guest: guestSession, measurementId: display.measurementId,
+                  trialState: trial.isError ? null : trial.data?.state,
+                  trialMeasurementId: trial.data?.measurementId,
+                  resultActive, waiting, busy: busy || sharedAdvice.busy,
+                  score: display.score,
+                })}
                 onReach={showTrialSignup} />
             )}
         </>

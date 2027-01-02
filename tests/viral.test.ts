@@ -726,9 +726,10 @@ describe("content-1.5.0 통합 추천", () => {
     for (const guest of [false, true]) {
       const visible = projectContent(saved, null, guest);
       expect(contentResultSchema.safeParse(visible).success).toBe(true);
-      expect(visible.experimental?.categories.skin).toMatchObject({ level: 9, evidence: "판단 근거가 부족해요." });
+      expect(visible.experimental?.categories.skin).toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
       expect(visible.experimental?.categories.harmony).toMatchObject({ ...score, scope: "harmony" });
-      expect(visible.experimental?.categories.vibe).toMatchObject({ ...vibe, scope: "mixed" });
+      // 분류 불일치 근거의 level은 projection에서 유효하게 남지 않는다.
+      expect(visible.experimental?.categories.vibe).toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
     }
     expect(saved.experimental?.categories.skin.evidence).toBe(evidence);
     expect(saved.experimental?.categories.vibe).toEqual(vibe);

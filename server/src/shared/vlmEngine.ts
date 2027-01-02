@@ -5,7 +5,7 @@
  * 서버가 0~100으로 변환한다 (level×10). 가중치·rubric은 초기
  * 실험값이며 객관적으로 검증된 외모 평가 공식이 아니다.
  * ================================================================ */
-export const VLM_RUBRIC_VERSION = "vlm-rubric-1.0.0";
+export const VLM_RUBRIC_VERSION = "vlm-rubric-1.1.0";
 // 기존 대표 점수를 0~100 기준으로 사용한다. 가중치는 초기 실험 설정이다.
 export const HYBRID_CONFIG = {
   version: "hybrid-1.0.0",
@@ -146,7 +146,7 @@ export function computeVlmScore(evaluation: Pick<VisionEvaluation, "assessable" 
 export const VLM_RUBRIC = [
   "평가 카테고리 (각 0~10 rubric level, 분석 불가면 null):",
   "- harmony: 얼굴 조화 (이목구비와 윤곽의 시각적 균형. 수학적 대칭·특정 얼굴형 선호 금지)",
-  "- skin: 피부 표현 (붉은기·잡티·베이스 표현. 피부색 밝기 자체는 기준 아님)",
+  "- skin: 피부 표현 (붉은기·잡티·결·광택. 베이스·메이크업은 styling 근거이며 피부색 밝기 자체는 기준 아님)",
   "- styling: 헤어·메이크업·그루밍·착장의 조화 (보이는 범위만)",
   "- vibe: 전체 분위기와 스타일 완성도 (감각·일관성·개성)",
   "level 기준: 0~2 조화가 매우 제한적, 3~4 개선 여지 큼, 5~6 일반적으로 조화로움, 7~8 높은 조화, 9~10 매우 뛰어난 조화(희소해야 한다). 보통의 좋은 상태는 5~6이다.",

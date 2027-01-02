@@ -178,9 +178,21 @@ describe("local advisor", () => {
       rec({ title: "unknown-a", targetRegion: "라벨A", priority: 0.7 }),
       rec({ title: "unknown-b", targetRegion: "라벨B", priority: 0.6 }),
     ]);
-    // 볼 중복과 라벨만 다른 unknown 중복이 각각 하나로 접힌다.
+    // 알려진 볼 중복은 하나로 접히지만, 모르는 라벨끼리는 중복 여부를
+    // 확정할 수 없어 고유 정보를 보존한다(카테고리 키 대용 금지).
     expect([...legacy.now, ...legacy.later].map((r) => r.title))
-      .toEqual(["붉은 경계에만 컨실러 톡", "unknown-a"]);
+      .toEqual(["붉은 경계에만 컨실러 톡", "unknown-a", "unknown-b"]);
+    // 부분 ID: regionId만 알려진 추천이 ID 없는 같은 카테고리 추천에
+    // 카테고리 키 충돌로 제거되지 않는다.
+    const partial = tierRecommendations([
+      rec({ title: "unknown-a", targetRegion: "라벨A", priority: 0.9 }),
+      rec({ title: "cheek-known", targetRegion: "뺨", regionId: "cheek", priority: 0.8 }),
+      rec({ category: "hair", title: "hair-unknown", targetRegion: "앞머리", priority: 0.7 }),
+      rec({ category: "hair", title: "hair-known", targetRegion: "옆머리",
+        regionId: "hair", actionId: "tuckHair", priority: 0.6 }),
+    ]);
+    expect([...partial.now, ...partial.later].map((r) => r.title))
+      .toEqual(expect.arrayContaining(["unknown-a", "cheek-known", "hair-unknown", "hair-known"]));
   });
 
   test("카테고리가 많아도 fashion이 탈락하지 않고 제외 설정은 유지된다", () => {

@@ -5,6 +5,7 @@ import { Window } from "happy-dom";
 import {
   guestNewCheckDecision,
   guestReconciliation,
+  guestSignupPopupReady,
   type GuestReconcileRequest,
 } from "../client/src/guestTrial";
 import { trialEndReached } from "../client/src/TrialEnd";
@@ -30,6 +31,32 @@ describe("Owner Decision B: 비로그인 전체 서비스 1회", () => {
     // 회원은 게스트 제한을 받지 않는다 (로그인 후 복원·신규 분석 유지).
     expect(decide({ guest: false, state: "completed" })).toBe("allow");
     expect(decide({ guest: false, state: null })).toBe("allow");
+  });
+});
+
+describe("가입 팝업 ready: 유효한 terminal 결과 기준", () => {
+  const ready = (over: Partial<Parameters<typeof guestSignupPopupReady>[0]> = {}) =>
+    guestSignupPopupReady({
+      guest: true, measurementId: "m-1", trialState: "available",
+      trialMeasurementId: null, resultActive: true, waiting: false,
+      busy: false, score: 72, ...over,
+    });
+  test("Rule-only·실패 fallback·unassessable·만료 복원도 analysis 없이 안내한다", () => {
+    expect(ready()).toBe(true); // available + Rule 점수
+    expect(ready({ trialState: "completed", trialMeasurementId: "m-1" })).toBe(true);
+    expect(ready({ trialState: "failed", trialMeasurementId: "m-1" })).toBe(true);
+    expect(ready({ trialState: "uncertain", trialMeasurementId: "m-1" })).toBe(true);
+    expect(ready({ trialState: null })).toBe(true);
+  });
+  test("미완료·로딩·철회·다른 측정 결과는 안내하지 않는다", () => {
+    expect(ready({ score: null })).toBe(false);
+    expect(ready({ waiting: true })).toBe(false);
+    expect(ready({ busy: true })).toBe(false);
+    expect(ready({ resultActive: false })).toBe(false);
+    expect(ready({ trialState: "running", trialMeasurementId: "m-1" })).toBe(false);
+    expect(ready({ trialState: "cancelled", trialMeasurementId: "m-1" })).toBe(false);
+    expect(ready({ trialState: "completed", trialMeasurementId: "m-2" })).toBe(false);
+    expect(ready({ guest: false })).toBe(false);
   });
 });
 

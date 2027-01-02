@@ -297,7 +297,7 @@ describe("W6 사진 관찰과 참조", () => {
   test("P1-02 · 금지 관찰은 관찰·추천만 허용하고 점수·라벨·관계 연결을 차단한다", () => {
     for (const id of scoreExcludedObservations) {
       expect(observationPermissions[id]).toMatchObject({ observe: true, expose: true, score: [] });
-      if (id !== "middle") expect((faceFacts[id] as Fact).point).toBeUndefined();
+      expect((faceFacts[id] as Fact).point).toBeUndefined();
       for (const key of SCORE_CATEGORIES) {
         const raw = faceAnalysis();
         raw.analysis.facts = [high(id)];
@@ -328,6 +328,34 @@ describe("W6 사진 관찰과 참조", () => {
       for (const key of SCORE_CATEGORIES) (raw.experimental.categories as Record<string, unknown>)[key] = { ...empty };
       expect(save(raw).analysis.recommendations[0]).toMatchObject({ observationRef: id });
     }
+  });
+
+  test("잔여 P1-01/02/03 · 동의 표현·분류 불일치·상충 근거의 level은 projection에서 제한된다", () => {
+    const saved = save(faceAnalysis());
+    // 금지 차원의 동의 표현(미등록 자유 문장)도 점수 근거가 되지 않는다.
+    for (const evidence of [
+      "얼굴 윤곽이 길어 보여.", "코와 입술 사이가 길어 보여.",
+      "눈썹과 눈 간격이 좁아 보여.", "중안부가 길어 보여.",
+    ]) {
+      const mutated = structuredClone(saved);
+      (mutated.experimental!.categories.harmony as Record<string, unknown>) =
+        { level: 7, scope: "harmony", evidence, improvement: null };
+      const visible = projectContent(mutated, null, true, context.faceSpans);
+      expect(visible.experimental?.categories.harmony)
+        .toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
+      // 저장 원본은 projection이 바꾸지 않는다.
+      expect(mutated.experimental?.categories.harmony.evidence).toBe(evidence);
+    }
+    // 상충 관찰(straight+arch)에 기댄 level도 표시 복사본에서 제한된다.
+    const conflicted = structuredClone(saved);
+    conflicted.analysis.facts = [high("straight"), high("arch")] as typeof conflicted.analysis.facts;
+    (conflicted.experimental!.categories.styling as Record<string, unknown>) =
+      { level: 7, scope: "styling", observationRef: "arch",
+        evidence: faceFacts.arch.observation, improvement: null };
+    const visible = projectContent(conflicted, null, true, context.faceSpans);
+    expect(visible.experimental?.categories.styling)
+      .toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
+    expect(conflicted.experimental?.categories.styling.level).toBe(7);
   });
 
   test("P1-01 · 등록 근거의 등록 행동 improvement는 키워드 주제와 달라도 보존한다", () => {

@@ -37,6 +37,35 @@ export function guestNewCheckDecision(input: {
   return "signup";
 }
 
+/**
+ * 가입 팝업 ready 판정. 유효한 terminal 결과면 analysis 존재 여부와
+ * 무관하게 안내한다: Rule-only(AI OFF·실패 fallback), unassessable,
+ * 만료 후 Rule 복원도 확정 점수가 있으면 대상이다. 미완료·로딩·
+ * reconcile 중·철회(cancelled)에서는 띄우지 않는다. 소비된 trial은
+ * 같은 measurement 결과일 때만, available(Rule-only)은 현재 결과에
+ * 대해 안내한다.
+ */
+export function guestSignupPopupReady(input: {
+  guest: boolean;
+  measurementId: string | null | undefined;
+  trialState: GuestTrialState | null | undefined;
+  trialMeasurementId: string | null | undefined;
+  resultActive: boolean;
+  waiting: boolean;
+  busy: boolean;
+  score: number | null | undefined;
+}): boolean {
+  if (!input.guest || !input.measurementId) return false;
+  if (!input.resultActive || input.waiting || input.busy) return false;
+  if (input.score == null || !Number.isFinite(input.score)) return false;
+  if (input.trialState === "available" || input.trialState == null) return true;
+  if (input.trialState === "completed" || input.trialState === "failed" ||
+      input.trialState === "uncertain") {
+    return input.trialMeasurementId === input.measurementId;
+  }
+  return false;
+}
+
 export interface GuestReconcileRequest {
   measurementId: string;
   binding: string;

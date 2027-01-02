@@ -112,9 +112,11 @@ export function FaceDetails({ analysis, spans }: { analysis: SharedAdvice["analy
       <p className="evidence"><b>측정</b> {measured}</p>
       <p className="evidence"><b>인상</b> {middle ? faceFacts.middle.impression : similar
         ? "세 구간의 여백이 고르게 느껴져." : "구간별 여백의 차이가 눈에 들어와."}</p>
+      {/* 중안부 측정은 사실 관찰·인상·스타일링까지만 허용한다.
+          잘된 점/개선 여지 라벨은 등급 연결이라 붙이지 않는다. */}
       <p className="evidence">
-        <b className="hr-point" data-point={similar ? "잘된 점" : "개선 여지"}>{similar ? "잘된 점" : "개선 여지"}</b>
-        {middle ? faceFacts.middle.point[1] : similar ? "얼굴의 세로선이 균형 있게 이어져." : "헤어 볼륨의 위치에 따라 구간별 여백이 다르게 보여."}
+        {!middle && <b className="hr-point" data-point={similar ? "잘된 점" : "개선 여지"}>{similar ? "잘된 점" : "개선 여지"}</b>}
+        {middle ? "앞머리와 옆머리의 볼륨에 따라 세로선이 다르게 보여." : similar ? "얼굴의 세로선이 균형 있게 이어져." : "헤어 볼륨의 위치에 따라 구간별 여백이 다르게 보여."}
       </p>
     </div>}
     {observations.map(({ id, confidence }) => {

@@ -61,7 +61,7 @@ export const faceFacts = {
   earrings: visual("outfit", "귀걸이가 턱선 옆에서 반짝여.", "얼굴 양옆에 시선이 모여.", "귀걸이가 윤곽을 살려 줘."),
   muted: visual("outfit", "셔츠에 채도가 낮은 색이 보여.", "얼굴 쪽에 시선이 모여.", "상의 색이 은은하게 이어져."),
   softStyle: visual("overall", "헤어와 옷깃에 둥근 선이 반복돼.", "전체 인상이 부드러워 보여.", "헤어와 착장의 선이 자연스럽게 이어져."),
-  middle: { point: ["개선 여지", "앞머리와 옆머리의 볼륨에 따라 세로선이 다르게 보여."], region: "midface", observation: "눈썹부터 코끝 아래까지의 간격이 다른 두 구간보다 길어.", impression: "얼굴 중앙의 세로선이 강조돼.", action: "sideVolume" },
+  middle: { region: "midface", observation: "눈썹부터 코끝 아래까지의 간격이 다른 두 구간보다 길어.", impression: "얼굴 중앙의 세로선이 강조돼.", action: "sideVolume" },
   longFace: { region: "contour", observation: "얼굴 세로 길이가 가로 폭보다 길어 보여.", impression: "세로선이 먼저 눈에 들어와.", action: "sideVolume" },
   cheekLine: { point: ["개선 여지", "옆머리가 광대를 얼마나 덮는지에 따라 볼의 폭이 달라 보여."], region: "cheek", observation: "광대 쪽이 턱선보다 넓어 보여.", impression: "시선이 볼 바깥쪽으로 모여.", action: "tuckHair" },
   jawLine: { point: ["잘된 점", "턱선의 곡선이 끊기지 않고 이어져."], region: "jaw", observation: "턱선이 턱끝까지 둥글게 이어져.", impression: "하관 실루엣이 부드러워 보여.", action: "tuckHair" },

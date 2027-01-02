@@ -144,24 +144,17 @@ export function verdictPoolFor(
   return matched.sort();
 }
 
-// 밈 이미지 전제는 문구 풀과 별도로 검증한다. 일반 반응 이미지는 점수 구간과
-// 촬영 품질만으로 후보가 되지만, 외모 방향을 전제한 이미지는 그 방향과 직접
-// 연결된 유효 관찰이 있을 때만 후보가 된다. 촬영(조명) 관찰은 외모 전제의
-// 근거가 아니며, 긍정·부정 관찰이 함께 있으면 상충으로 보아 어느 쪽도 열지
-// 않는다. 결측·저신뢰(medium)·상충·제외 카테고리는 eligibleFacts에서 이미
-// 걸러진다.
-export type VerdictPhotoPremise = "positiveAppearance" | "negativeAppearance";
-
-export function verdictPhotoPremisesFor(
+// 밈 이미지 전제는 문구 풀과 별도로 검증한다. 방향(긍정/부정)으로
+// 접지 않고 검증된 개별 관찰 ID를 그대로 넘긴다. 이미지 registry가
+// 요구하는 premiseFactIds와 직접 일치할 때만 특징 전제형이 열린다.
+// 촬영(조명) 관찰은 외모 전제 근거가 아니며, 결측·저신뢰(medium)·
+// 상충·제외 카테고리는 eligibleFacts에서 이미 걸러진다.
+export function verdictPhotoFactIdsFor(
   analysis?: ContentAnalysis | null, profile?: StylingProfile | null,
-): VerdictPhotoPremise[] {
-  const directions = new Set(
-    eligibleFacts(analysis, profile)
-      .filter(({ id }) => (faceFacts[id] as Fact).reaction?.category !== "capture")
-      .map(({ id }) => (faceFacts[id] as Fact).reaction?.direction),
-  );
-  if (directions.size !== 1) return [];
-  return directions.has("positive") ? ["positiveAppearance"] : ["negativeAppearance"];
+): string[] {
+  return eligibleFacts(analysis, profile)
+    .filter(({ id }) => (faceFacts[id] as Fact).reaction?.category !== "capture")
+    .map(({ id }) => id);
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */

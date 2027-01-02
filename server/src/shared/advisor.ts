@@ -1617,8 +1617,11 @@ export function validateAppearanceAdvice(v: unknown): AppearanceAdvice | null {
 }
 
 // 구 기록·외부 추천처럼 canonical ID가 없을 때만 알려진 로컬 라벨을 ID로
-// 옮긴다. 모르는 라벨은 카테고리 ID를 키로 써서 같은 카테고리 중복을
-// 라벨 차이로 우회하지 못하게 한다.
+// 옮긴다. 모르는 라벨은 중복 여부를 확정할 수 없으므로 키를 만들지
+// 않는다(null). 카테고리를 region/action 키로 대용하면 서로 다른 추천이
+// 과잉 제거되고 canonical region ID와 충돌한다. 불확실하면 고유 정보를
+// 보존한다(AGENTS.md 보수적 휴리스틱). 동의어 중복은 ID를 공급하는
+// 생산자 경계에서 막아야 하며 라벨 추론으로 동일시하지 않는다.
 const LEGACY_REGION_ID: Record<string, AdviceRegionId> = {
   "눈 밑": "underEye", "볼": "cheek", "볼·코 주변": "cheek",
   "이마·코": "skin", "눈매": "eye", "옆머리·턱선": "jaw",
@@ -1638,12 +1641,12 @@ const LEGACY_ACTION_ID: Record<string, AdviceActionId> = {
   "눈썹 결만 빗어 방향 정리하기": "combBrow",
 };
 
-function diversityKeys(rec: AdviceRecommendation): { region: string; action: string; category: StylingCategoryKey } {
+function diversityKeys(rec: AdviceRecommendation): { region: string | null; action: string | null; category: StylingCategoryKey } {
   const category = toStylingCategoryKey(rec.category);
   return {
     category,
-    region: rec.regionId ?? LEGACY_REGION_ID[rec.targetRegion] ?? category,
-    action: rec.actionId ?? LEGACY_ACTION_ID[rec.title] ?? category,
+    region: rec.regionId ?? LEGACY_REGION_ID[rec.targetRegion] ?? null,
+    action: rec.actionId ?? LEGACY_ACTION_ID[rec.title] ?? null,
   };
 }
 
@@ -1664,9 +1667,9 @@ export function tierRecommendations(recs: AdviceRecommendation[], profile?: Styl
   const deduped: AdviceRecommendation[] = [];
   for (const rec of sorted) {
     const { region, action } = diversityKeys(rec);
-    if (seenRegions.has(region) || seenActions.has(action)) continue;
-    seenRegions.add(region);
-    seenActions.add(action);
+    if ((region && seenRegions.has(region)) || (action && seenActions.has(action))) continue;
+    if (region) seenRegions.add(region);
+    if (action) seenActions.add(action);
     deduped.push(rec);
   }
   // 카테고리당 1개를 먼저 고르고, 남은 슬롯은 원래 순서로 채운다.

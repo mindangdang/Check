@@ -17,7 +17,7 @@ import {
 } from "./contentPolicy";
 
 import { faceFacts, factList, legacyFactList, factSchema, factFor, salvageFacts, conflictingIds,
-  currentConflicts, type Fact } from "./faceFacts";
+  currentConflicts, faceConflicts, type Fact, type FactId } from "./faceFacts";
 import { observationId, observationList, relationId, relationList, groundedRelations, selectObservations,
   interpretationId, linkedInterpretation, glareObservation,
   resolveObservation, ontologyGuide, SCORE_CATEGORIES, scoreCandidates, scoreGuide,
@@ -27,7 +27,7 @@ import { longerMiddle, spanObservation, type FaceSpans } from "./faceGeometry";
 export const LEGACY_CONTENT_SCHEMA_VERSION = "content-1.4.0";
 export const CONTENT_SCHEMA_VERSION = "content-1.5.0";
 export const FACE_CONTENT_VERSION = "content-1.6.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-3.1.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-3.2.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -1294,8 +1294,12 @@ function topicsOf(text: string): string[] {
 }
 // 등록 문장은 registry가 먼저 판정하므로 중심축(axis)의 코끝 랜드마크
 // 언급처럼 허용된 관찰이 키워드만으로 금지되지 않는다.
+// 금지 차원은 특정 문장이 아니라 측정 차원 자체다: 코끝 형태, 인중
+// (코-입술 간격), 눈썹-눈 간격, 얼굴 세로 길이/중안부 길이. 등록
+// 관찰은 위에서 registry로 먼저 판정하므로 허용 관찰이 여기서 막히지
+// 않는다. 미등록 자유 문장은 차원 언급 자체를 점수 근거로 쓰지 못한다.
 const FORBIDDEN_SCORE_TEXT =
-  /코끝|인중|눈썹과\s*눈\s*사이|눈과\s*눈썹\s*사이|눈썹\s*[-·]\s*눈\s*거리|긴\s*얼굴|얼굴이\s*길|세로로\s*긴\s*얼굴/;
+  /코끝|인중|중안부|눈썹[^.]{0,6}눈[^.]{0,6}(사이|간격|거리)|눈[^.]{0,6}눈썹[^.]{0,6}(사이|간격|거리)|코[^.]{0,6}입술[^.]{0,6}(사이|간격|거리)|입술[^.]{0,6}코[^.]{0,6}(사이|간격|거리)|긴\s*얼굴|얼굴[^.]{0,8}(길어|길게|긴\s*편|세로로\s*길)|세로로\s*긴\s*얼굴|얼굴\s*윤곽이\s*길/;
 function forbiddenScoreEvidence(evidence: string): boolean {
   const id = registeredObservationId(evidence);
   if (id) return !SCORE_CATEGORIES.some(key => canScore(id, key));
@@ -1968,12 +1972,22 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
   const experimental = result.experimental && structuredClone(result.experimental);
   const excluded = excludedActionCategories(profile);
   if (experimental) {
+    // 현재 노출 정책상 상충 관찰은 검증된 관찰로 노출하지 않으므로
+    // (userAnalysis), 그 관찰에 기댄 카테고리 level·evidence·improvement도
+    // 표시 복사본에서 함께 제한한다. 저장 원본·확정 점수는 바꾸지 않는다.
+    const rejectedFacts = "recommendations" in result.analysis
+      ? conflictingIds(result.analysis.facts, faceConflicts) : new Set<FactId>();
     for (const key of SCORE_CATEGORIES) {
       const category = experimental.categories[key];
-      // 금지 차원 근거의 점수 연결은 표시 복사본에서 끊는다. 저장 원본과
-      // 확정 점수는 바꾸지 않으며 관찰 자체는 facts에 남는다.
+      const evidenceId = category.observationRef ?? registeredObservationId(category.evidence);
+      // 금지 차원·분류 불일치·상충 근거의 점수 연결은 표시 복사본에서
+      // 끊는다. 저장 원본과 확정 점수는 바꾸지 않으며 관찰 자체는
+      // facts에 남는다. scope만 mixed로 바꾸고 level을 남기면 캐시·집계
+      // 경로에서 다른 카테고리 근거의 level이 그대로 쓰일 수 있다.
       if (forbiddenScoreEvidence(category.evidence) ||
-          (category.observationRef && !canScore(category.observationRef, key))) {
+          (evidenceId && rejectedFacts.has(evidenceId)) ||
+          !evidenceScoreAllowed(key, category) ||
+          (category.scope === key && !scopeConsistent(key, category.evidence))) {
         category.level = null;
         category.scope = "mixed";
         category.evidence = "판단 근거가 부족해요.";
@@ -1981,11 +1995,14 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
         delete category.observationRef;
         continue;
       }
-      if (category.scope === key && !scopeConsistent(key, category.evidence)) {
-        category.scope = "mixed";
-      }
       if (!userEvidence(category.evidence) && !(category.level === null && userLimitation(category.evidence))) {
+        // 노출할 수 없는 근거에 기댄 level을 유효한 것처럼 남기지 않는다.
+        category.level = null;
+        category.scope = "mixed";
         category.evidence = "판단 근거가 부족해요.";
+        category.improvement = null;
+        delete category.observationRef;
+        continue;
       }
       if (category.improvement && !allowedImprovement(category.improvement, excluded)) category.improvement = null;
       if (category.improvement && !validImprovement(category.improvement, category.evidence, excluded, key)) {
