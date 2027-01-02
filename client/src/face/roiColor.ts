@@ -15,9 +15,12 @@
 //   잘린 ROI의 clippedFrac를 과소평가했다. 잘림을 숨기지 않는 쪽이
 //   §4.3 잘림 계약에 맞다.
 // - 좌표 clamp 샘플링(extract.ts gradAt/lumAtNorm)은 승계하지 않는다.
-//   프레임 밖 샘플은 제외하고 clippedFrac에 반영하며, 유효 샘플이
-//   절반 미만이면 확보 실패로 본다 (턱 윤곽 현행 기준 edges>=절반과 동일
-//   비율). 없는 픽셀을 가장자리 픽셀로 대체하지 않는다.
+//   없는 픽셀을 가장자리 픽셀로 대체하지 않는다. PERI-04 segment와
+//   SKIN-05 격자는 최소 유효 샘플 기준이 동결되지 않아 전체가 프레임
+//   안에 있을 때만 값을 만든다 (임의 임계값 금지, fail-closed). 턱 윤곽
+//   절반 기준은 현행 contourRaw 선언이라 그대로 유지한다.
+// - clippedFrac는 프레임 잘림만 센다. 과노출·깊은 그림자 제외 픽셀은
+//   lightingFactor 소유라 occlusionFactor와 이중 감쇠하지 않는다.
 
 import { srgbToLab } from "./extract";
 import { clamp, distance, type LandmarkPoint, type QFrame, type QPoint } from "./geometry";
@@ -111,10 +114,13 @@ export function roiStats(
       total++;
       const pt = frame.toPixel({ x: center.x + dx, y: center.y + dy });
       const lab = sampler.labAtPixel(pt.x, pt.y);
-      if (!lab || lab.L > 93 || lab.L < 8) {
+      if (!lab) {
+        // clippedFrac는 프레임 잘림만 센다. 과노출·깊은 그림자 제외는
+        // lightingFactor 소유라 occlusion과 이중 감쇠하지 않는다 (§5.1.1).
         clipped++;
         continue;
       }
+      if (lab.L > 93 || lab.L < 8) continue;
       samples.push(lab);
     }
   }
@@ -203,8 +209,10 @@ export function eyeContourTexture(
     sum += clamp(grad / (meanFaceL + 15), 0, 1.5);
     valid++;
   }
-  if (valid * 2 < offsets.length) return null;
-  return { value: sum / valid, clippedFrac: 1 - valid / offsets.length };
+  // 선언: PERI-04 ROI 잘림 시 unreliable. 부분 샘플 허용 기준을 새로
+  // 만들지 않고 segment 전체가 프레임 안에 있을 때만 값을 만든다.
+  if (valid < offsets.length) return null;
+  return { value: sum / valid, clippedFrac: 0 };
 }
 
 const JAW_INDICES = [172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397];
@@ -275,10 +283,12 @@ export function skinTexture(
     }
   }
   const total = offsets.length * offsets.length;
-  if (responses.length * 2 < total) return null;
+  // 최소 유효 샘플 기준이 동결되지 않아 임의 임계값을 만들지 않는다.
+  // 격자 전체가 프레임 안에 있을 때만 값을 만든다 (fail-closed).
+  if (responses.length < total) return null;
   const value = median(responses);
   if (!Number.isFinite(value)) return null;
-  return { value, clippedFrac: 1 - responses.length / total };
+  return { value, clippedFrac: 0 };
 }
 
 export interface LocalVariationSample {
@@ -357,13 +367,15 @@ export function skinLocalSamples(
         const q = { x: region.center.x + dx, y: region.center.y + dy };
         const pt = frame.toPixel(q);
         const lab = sampler.labAtPixel(pt.x, pt.y);
+        if (!lab) {
+          clipped++;
+          continue;
+        }
         if (
-          !lab ||
           lab.L > 93 ||
           lab.L < 12 ||
           (lab.L < 30 && Math.abs(lab.a) < 6 && Math.abs(lab.b) < 10)
         ) {
-          clipped++;
           continue;
         }
         samples.push({ L: lab.L, a: lab.a, b: lab.b, region: region.name, x: q.x, y: q.y });

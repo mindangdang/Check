@@ -17,6 +17,8 @@
 //   이 모듈은 기기 내 순수 함수이며 운영 경로에서 아직 import하지 않는다.
 //
 // 값 생성 금지: SKIN-01.undertone_direction(파생 미선언 BLOCKED),
+// ratio 선언이 유지된 mean 3개(ear_mean·HAIR-03 mean·EYE-06 mean —
+// operand 기록 선언 부재로 BLOCKED, Registry 패치 필요),
 // SHAPE-05.membership, SHAPE-04, B군 34, 조건 미충족 CONDITIONAL/BLOCKED,
 // externalRef 3개, 모든 Graph edge (PR-3 소유). 이들은 조립 층이 명시적
 // 결측으로 채우며, undertone_direction만 생산자가 결측을 명시 공급한다.
@@ -110,6 +112,21 @@ const MISSING_REASONS: Record<MissingKind, { state: ComponentState; reasons: Rea
   roi: { state: "unreliable", reasons: ["hard_gate:occlusion_severe"] },
   clipped: { state: "unreliable", reasons: ["hard_gate:clipped"] },
 };
+
+/** side 관측의 측정 종류 플래그를 mean에 전파한다. */
+function sideFlags(
+  a: ComponentObservation,
+  b: ComponentObservation,
+): QualityFlag[] {
+  const propagated: QualityFlag[] = [
+    "proxy_only",
+    "gaze_dependent",
+    "perspective_unverifiable",
+  ];
+  return propagated.filter(
+    (flag) => a.qualityFlags.includes(flag) || b.qualityFlags.includes(flag),
+  );
+}
 
 interface OcclusionInput {
   outlierFrac: number;
@@ -270,7 +287,7 @@ class Producer {
     const c = this.conditions;
     const preferred = CAPTURE_CONFIG.preferred;
     const flags = new Set<QualityFlag>(["reliability_uncalibrated", ...extra]);
-    if (def.allowedPaths.includes("GEO") || def.allowedPaths.includes("DERIVED")) {
+    if (def.allowedPaths.includes("GEO")) {
       flags.add("perspective_unverifiable");
     }
     if (Math.abs(c.yawDeg) > preferred.yawDeg) flags.add("pose_yaw");
@@ -469,6 +486,9 @@ class Producer {
   missing(id: string, kind: MissingKind, extraFlags: QualityFlag[] = []): void {
     const def = this.def(id);
     const { state, reasons } = MISSING_REASONS[kind];
+    if (kind === "clipped" && !extraFlags.includes("clipped")) {
+      extraFlags = [...extraFlags, "clipped"];
+    }
     this.supplied.set(id, {
       key: def.key,
       state: state as Exclude<ComponentState, "measured" | "estimated">,
@@ -539,6 +559,10 @@ class Producer {
     const reliabilityIndex = this.reliability(def, actualPath, options);
     const faceW = this.frame.faceWInIed;
     const dual = def.dualNormalization;
+    const extraFlags = [...(options.extraFlags ?? [])];
+    if (options.occlusion && options.occlusion.clippedFrac > 0 && !extraFlags.includes("clipped")) {
+      extraFlags.push("clipped");
+    }
     this.supplied.set(id, {
       key: def.key,
       state,
@@ -559,8 +583,12 @@ class Producer {
       reliabilityIndex,
       reliabilityTier: reliabilityTierOf(state, reliabilityIndex),
       uncertainty: null,
-      qualityFlags: this.flags(def, options.extraFlags),
-      reasons: [],
+      qualityFlags: this.flags(def, extraFlags),
+      // §5.3.1: 다중 입력 파생값은 교차공분산 부재 사유를 기록한다.
+      reasons:
+        actualPath === "DERIVED"
+          ? ["uncertainty_cross_covariance_unavailable"]
+          : [],
     });
   }
 
@@ -579,6 +607,10 @@ class Producer {
     const faceW = this.frame.faceWInIed;
     const dual = def.dualNormalization;
     const labels = def.vectorLabels ?? [];
+    const extraFlags = [...(options.extraFlags ?? [])];
+    if (options.occlusion && options.occlusion.clippedFrac > 0 && !extraFlags.includes("clipped")) {
+      extraFlags.push("clipped");
+    }
     this.supplied.set(id, {
       key: def.key,
       state,
@@ -603,8 +635,11 @@ class Producer {
       reliabilityIndex,
       reliabilityTier: reliabilityTierOf(state, reliabilityIndex),
       uncertainty: null,
-      qualityFlags: this.flags(def, options.extraFlags),
-      reasons: [],
+      qualityFlags: this.flags(def, extraFlags),
+      reasons:
+        actualPath === "DERIVED"
+          ? ["uncertainty_cross_covariance_unavailable"]
+          : [],
     });
   }
 
@@ -663,9 +698,21 @@ class Producer {
     });
   }
 
-  /** mean component 생산 (§3.2: 양쪽 valued일 때만, 각도는 원형 평균). */
+  /**
+   * mean component 생산 (§3.2: 양쪽 valued일 때만, 각도는 원형 평균).
+   *
+   * ratio/ratioByElement 선언이 유지된 mean(ear_mean, HAIR-03 mean,
+   * EYE-06 mean)은 BLOCKED다: 산술평균 값과 실제 원천 operand의
+   * value=분자/분모 항등식을 동시에 만족하는 operand 기록이 선언에
+   * 없어, 역산한 분자는 label의 원천량이 아니다 (독립 감사 P1-1).
+   * Registry 패치로 선언을 정리하기 전에는 값을 만들지 않는다.
+   */
   mean(id: string): void {
     const def = this.def(id);
+    if (def.ratio || def.ratioByElement) {
+      this.missing(id, "input_absent");
+      return;
+    }
     const aggregation = def.aggregation!;
     const featureId = id.slice(0, id.indexOf("."));
     const sideIds = aggregation.sourceKeys.map((key) => `${featureId}.${key}`);
@@ -686,26 +733,10 @@ class Producer {
       if (vector.every((element) => element === null)) {
         return this.missing(id, "invalid");
       }
-      const options: ValuedOptions = { derivedFrom: sideIds };
-      if (def.ratioByElement) {
-        // mean에 ratioByElement 선언이 유지된 component(EYE-06): 원소별
-        // operand는 양쪽 분모 평균을 분모로, 값×분모를 분자로 기록해
-        // value=분자/분모 항등식을 지킨다. 실제 원천 operand는 side
-        // 관측에 있다.
-        options.ratioOperandsByElement = vector.map((element, i) => {
-          if (element === null) return null;
-          const declaration = def.ratioByElement![i]!;
-          const denominator =
-            (a!.ratioOperandsByElement![i]!.denominator.value +
-              b!.ratioOperandsByElement![i]!.denominator.value) /
-            2;
-          return {
-            numerator: { ...declaration.numerator, value: element * denominator },
-            denominator: { ...declaration.denominator, value: denominator },
-          };
-        });
-      }
-      this.valuedVector(id, vector, "DERIVED", options);
+      this.valuedVector(id, vector, "DERIVED", {
+        derivedFrom: sideIds,
+        extraFlags: sideFlags(a!, b!),
+      });
       return;
     }
     // PERI-02.delta_e_mean: ΔLab 평균의 ΔE가 아니라 양쪽 ΔE76의 평균이다.
@@ -718,15 +749,10 @@ class Producer {
           ? circularMeanDeg(a!.value!, b!.value!)
           : (a!.value! + b!.value!) / 2;
     if (!this.rangeValid(def, value)) return this.missing(id, "invalid");
-    const options: ValuedOptions = { derivedFrom: sideIds };
-    if (def.ratio) {
-      // mean에 ratio 선언이 유지된 component(ear_mean, HAIR-03 mean):
-      // 위 vector 경우와 같은 operand 기록 규약이다.
-      const denominator = (a!.denominator!.value + b!.denominator!.value) / 2;
-      options.numerator = { ...def.ratio.numerator, value: value * denominator };
-      options.denominator = { ...def.ratio.denominator, value: denominator };
-    }
-    this.valuedScalar(id, value, "DERIVED", options);
+    this.valuedScalar(id, value, "DERIVED", {
+      derivedFrom: sideIds,
+      extraFlags: sideFlags(a!, b!),
+    });
   }
 
   // ── ROI 접근 (캐시) ──────────────────────────────────────────────────
@@ -777,13 +803,21 @@ class Producer {
     return this.hairCache;
   }
 
-  /** ROI 쌍의 occlusion 입력: 더 나쁜 쪽 기준 (현행 min factor와 동치). */
+  /**
+   * ROI 쌍의 occlusion 입력: 현행 min(roiFactor)와 동치로, factor가 가장
+   * 낮은 ROI의 (outlier, clipped) 쌍을 그대로 쓴다. 서로 다른 ROI의
+   * 최악값을 결합해 과잉 감쇠하지 않는다.
+   */
   static occlusionOf(...stats: (RoiStats | null)[]): OcclusionInput {
     const valid = stats.filter((s): s is RoiStats => s !== null);
-    return {
-      outlierFrac: valid.length ? Math.max(...valid.map((s) => s.outlierFrac)) : 0,
-      clippedFrac: valid.length ? Math.max(...valid.map((s) => s.clippedFrac)) : 0,
-    };
+    if (!valid.length) return { outlierFrac: 0, clippedFrac: 0 };
+    const worst = valid.reduce((acc, s) =>
+      1 - 0.8 * s.outlierFrac - 0.6 * s.clippedFrac <
+      1 - 0.8 * acc.outlierFrac - 0.6 * acc.clippedFrac
+        ? s
+        : acc,
+    );
+    return { outlierFrac: worst.outlierFrac, clippedFrac: worst.clippedFrac };
   }
 }
 
@@ -853,24 +887,22 @@ function produceAll(p: Producer): void {
   {
     const id = "SHAPE-01.width_profile";
     const def = p.def(id);
-    if (p.poseCutoffExceeded(def)) {
-      p.missing(id, "pose");
-    } else {
-      const pairs: [number, number][] = [
-        [54, 284],
-        [234, 454],
-        [172, 397],
-        [176, 400],
-      ];
-      const vector = pairs.map(([a, b]) => {
-        if (p.landmarkProblem([a, b])) return null;
-        const width = d(a, b);
-        return width !== null && width > 0 ? width : null;
-      });
-      const missingCount = vector.filter((element) => element === null).length;
-      if (missingCount * 2 > vector.length) p.missing(id, "invalid");
-      else p.valuedVector(id, vector, "GEO");
-    }
+    const pairs: [number, number][] = [
+      [54, 284],
+      [234, 454],
+      [172, 397],
+      [176, 400],
+    ];
+    const vector = pairs.map(([a, b]) => {
+      if (p.landmarkProblem([a, b])) return null;
+      const width = d(a, b);
+      return width !== null && width > 0 ? width : null;
+    });
+    const missingCount = vector.filter((element) => element === null).length;
+    // 판정 순서 §4.2: 입력/잘림(원소 결측) → pose cutoff.
+    if (missingCount * 2 > vector.length) p.missing(id, "invalid");
+    else if (p.poseCutoffExceeded(def)) p.missing(id, "pose");
+    else p.valuedVector(id, vector, "GEO");
     const profile = p.obs(id);
     const elements =
       profile && (profile.state === "measured" || profile.state === "estimated")
@@ -962,6 +994,16 @@ function produceAll(p: Producer): void {
       p.missing(id, "input_absent", ["gaze_dependent"]);
       continue;
     }
+    const eyeForFrame = p.eyeSet(side);
+    const frameProblem = p.landmarkProblem([
+      irisIndex,
+      eyeForFrame.outer,
+      eyeForFrame.inner,
+    ]);
+    if (frameProblem) {
+      p.missing(id, frameProblem, ["gaze_dependent"]);
+      continue;
+    }
     if (!p.isValued(widthId)) {
       p.propagateMissing(id, widthId);
       continue;
@@ -1011,7 +1053,7 @@ function produceAll(p: Producer): void {
         value: cheek.medianLab[0] - under.medianLab[0],
         occlusion: Producer.occlusionOf(under, cheek),
       };
-    });
+    }, {}, [p.cheekIndex(side), 1]);
     const deltaId = `PERI-02.delta_lab_${suffix}`;
     const under = p.underEyeRoi(side);
     const cheek = p.cheekRoi(side);
@@ -1066,6 +1108,11 @@ function produceAll(p: Producer): void {
   } else {
     const problem = p.landmarkProblem([10, 152]);
     if (problem) p.missing("CHEEK-01.width_over_face_height", problem);
+    else if (Math.abs(p.conditions.pitchDeg) > 20) {
+      // P-B 선언이지만 입력 component는 P-W뿐이라 분모 span의 pitch
+      // 민감도를 여기서 판정한다.
+      p.missing("CHEEK-01.width_over_face_height", "pose");
+    }
     else {
       p.derivedRatio("CHEEK-01.width_over_face_height", ["CHEEK-01.width"], () => ({
         numerator: p.valueOf("CHEEK-01.width")!,
@@ -1114,7 +1161,7 @@ function produceAll(p: Producer): void {
         value: cheek.p95L - cheek.medianLab[0],
         occlusion: Producer.occlusionOf(cheek),
       };
-    });
+    }, {}, [p.cheekIndex(side), 1]);
   }
   p.mean("CHEEK-04.highlight_mean");
   p.geoScalar("CHEEK-05.smile_lift", [13, 14, 61, 291], () => p.smileLift);
@@ -1179,8 +1226,12 @@ function roiScalar(
   path: PathKind,
   compute: () => { value: number; occlusion: OcclusionInput } | null,
   options: ValuedOptions = {},
+  landmarkIndices: readonly number[] = [],
 ): void {
   const def = p.def(id);
+  // ROI 중심 landmark 부재/잘림은 ROI 확보 실패와 구분한다 (§4.2 순서).
+  const problem = p.landmarkProblem(landmarkIndices);
+  if (problem) return p.missing(id, problem, options.extraFlags);
   if (p.poseCutoffExceeded(def)) return p.missing(id, "pose", options.extraFlags);
   const result = compute();
   if (!result) return p.missing(id, "roi", options.extraFlags);
@@ -1239,7 +1290,7 @@ function produceSkin(p: Producer): void {
       ),
       occlusion: Producer.occlusionOf(cheekL, cheekR),
     };
-  });
+  }, {}, [234, 454, 1]);
 
   // SKIN-03 붉은기: ROI median 상대값 + 국소 patch 면적/강도.
   roiScalar(p, "SKIN-03.redness", "COL", () => {
@@ -1248,7 +1299,7 @@ function produceSkin(p: Producer): void {
       value: (cheekL.medianLab[1] + cheekR.medianLab[1]) / 2 - forehead.medianLab[1],
       occlusion: Producer.occlusionOf(cheekL, cheekR, forehead),
     };
-  });
+  }, {}, [234, 454, 1]);
   const metrics = p.skinMetrics();
   const sampling = p.skinSampling();
   const patchOcclusion: OcclusionInput = {
@@ -1305,6 +1356,7 @@ function produceSkin(p: Producer): void {
     const centerL = cheekCenter(p.frame, p.cheekIndex(-1));
     const centerR = cheekCenter(p.frame, p.cheekIndex(1));
     if (!centerL || !centerR) return null;
+    if (!cheekL || !cheekR) return null;
     const variationL = localVariation(p.sampler, p.frame, centerL);
     const variationR = localVariation(p.sampler, p.frame, centerR);
     if (!variationL || !variationR) return null;
@@ -1369,6 +1421,19 @@ export function measureFacialFeatures(input: MeasurementInput): MeasurementOutpu
     image.pixels.length !== image.width * image.height * 4
   ) {
     throw new TypeError("measurement image dimensions/pixels mismatch");
+  }
+  const finiteFields = [
+    conditions.rollDeg,
+    conditions.yawDeg,
+    conditions.pitchDeg,
+    conditions.faceWidthRatio,
+    conditions.meanFaceL,
+    conditions.overFrac,
+    conditions.shadowDiff,
+    conditions.blurRatio,
+  ];
+  if (!finiteFields.every(Number.isFinite)) {
+    throw new Error("conditions snapshot has non-finite fields");
   }
   if (conditions.faceCount !== 1 && gate.captureAllowed) {
     // 얼굴 0/2 이상은 측정 전체 중단이다 (§1.1). gate가 허용인데

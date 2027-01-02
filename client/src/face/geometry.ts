@@ -130,7 +130,15 @@ export function normalizeLandmarks(
   const cheekL = q(234);
   const cheekR = q(454);
   let faceWInIed: number | null = null;
-  if (cheekL && cheekR) {
+  // 프레임 밖 광대 너비는 측정된 너비가 아니다 (§2.1.2/§2.3). 잘린
+  // 광대로 valueFaceW 전체를 만들지 않고 faceWInIed=null로 둔다.
+  const cheekInFrame = (index: number) => {
+    const point = landmarks[index];
+    if (!isFinitePoint(point)) return false;
+    const pixel = px(point);
+    return pixel.x >= 0 && pixel.y >= 0 && pixel.x < imageWidth && pixel.y < imageHeight;
+  };
+  if (cheekL && cheekR && cheekInFrame(234) && cheekInFrame(454)) {
     const width = distance(cheekL, cheekR);
     if (Number.isFinite(width) && width > 0) faceWInIed = width;
   }

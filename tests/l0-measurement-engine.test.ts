@@ -141,7 +141,7 @@ describe("L0 PR-2 측정 엔진 — 정상 경로", () => {
     expect(output.normalization.faceWInIed).toBeCloseTo(2.2, 6);
   });
 
-  test("A군 75개 valued, undertone_direction만 BLOCKED 결측", () => {
+  test("A군 72개 valued, BLOCKED 4개 결측 (undertone + ratio mean 3개)", () => {
     const aFeatures = FEATURE_DEFS.filter(
       (feature) => feature.activation.group === "A",
     );
@@ -155,7 +155,15 @@ describe("L0 PR-2 측정 엔진 — 정상 경로", () => {
         expect(obs.qualityFlags).toContain("reliability_uncalibrated");
       }
     }
-    expect(valuedCount).toBe(75);
+    expect(valuedCount).toBe(72);
+    for (const id of [
+      "EYE-01.ear_mean",
+      "HAIR-03.side_coverage_mean",
+      "EYE-06.gaze_offset_mean",
+    ]) {
+      expect(component(output, id).value).toBeNull();
+      expect(component(output, id).vector).toBeNull();
+    }
     const undertone = component(output, "SKIN-01.undertone_direction");
     expect(undertone.value).toBeNull();
     expect(undertone.vector).toBeNull();
@@ -378,6 +386,53 @@ describe("L0 PR-2 측정 엔진 — 반례", () => {
     );
     expect(component(output, "PROP-06.menton_y").value).toBeNull();
     valued(output, "NOSE-02.width");
+  });
+
+  test("광대만 프레임 밖: faceWInIed null, valueFaceW 만들지 않음", () => {
+    const output = measureFacialFeatures(
+      syntheticInput({
+        landmarks: syntheticLandmarks({ 234: [-2.6, 0.25] }),
+      }),
+    );
+    expect(output.normalization.status).toBe("ok");
+    expect(output.normalization.faceWInIed).toBeNull();
+    const nose = valued(output, "NOSE-02.width");
+    expect(nose.valueIed).not.toBeNull();
+    expect(nose.valueFaceW).toBeNull();
+    expect(component(output, "CHEEK-01.width").value).toBeNull();
+  });
+
+  test("PERI-04 segment 부분 잘림: unreliable 결측", () => {
+    const output = measureFacialFeatures(
+      syntheticInput({
+        landmarks: syntheticLandmarks({
+          33: [-2.2, 0], 133: [-1.7, 0], 362: [-1.2, 0], 263: [-0.7, 0],
+          468: [-1.95, 0], 473: [-0.95, 0],
+        }),
+      }),
+    );
+    // 눈 중심이 왼쪽으로 이동해 imgL segment 일부가 프레임 밖이다.
+    expect(component(output, "PERI-04.texture_imgL").value).toBeNull();
+  });
+
+  test("프레임 밖 홍채: EYE-06 결측", () => {
+    const output = measureFacialFeatures(
+      syntheticInput({
+        landmarks: syntheticLandmarks({ 468: [-2.6, 0] }),
+      }),
+    );
+    expect(component(output, "EYE-06.gaze_offset_imgL").value).toBeNull();
+    expect(component(output, "EYE-06.gaze_offset_imgL").vector).toBeNull();
+  });
+
+  test("DERIVED valued 관측은 교차공분산 부재 사유를 기록", () => {
+    const output = measureFacialFeatures(syntheticInput());
+    expect(valued(output, "NOSE-03.mouth_nose_ratio").reasons).toContain(
+      "uncertainty_cross_covariance_unavailable",
+    );
+    expect(valued(output, "PROP-02.eye_width_mean").reasons).toContain(
+      "uncertainty_cross_covariance_unavailable",
+    );
   });
 
   test("입력 계약 위반은 throw (픽셀 길이·snapshot 모순)", () => {
