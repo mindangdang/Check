@@ -31,6 +31,7 @@ const analysis = Actions.analyzeContent.response;
 const trialStatus = consentContext.extend({
   state: z.enum(["available", "running", "completed", "cancelled", "uncertain", "failed"]),
   measurementId: z.string().nullish(),
+  ruleMeasurementId: z.string().nullish(),
   expiresAt: z.number().nullish(),
   recovered: z.object({
     check,
@@ -81,6 +82,18 @@ export const guestActions = {
       };
     },
   }),
+  guestClaimRule: defineAction({
+    description: "게스트 전체 서비스 1회의 Rule 소비를 서버에 원자적으로 기록",
+    request: consentContext.extend({ measurementId: z.string().min(1).max(128) }).strict(),
+    response: z.object({ measurementId: z.string(), epoch: z.number().int().nonnegative() }),
+    async handler(ctx, args) {
+      const db = store(ctx);
+      if (args.binding !== db.guest!.binding || args.epoch !== db.guestEpoch()) {
+        throw new Error("SNAPSHOT_CHANGED: 체험 세션이나 동의가 변경됐어요.");
+      }
+      return db.guestRuleClaim(args.measurementId);
+    },
+  }),
   guestWithdraw: defineAction({
     description: "게스트 AI 동의 철회 및 임시 결과 폐기",
     request: consentContext.pick({ binding: true }).strict(),
@@ -102,6 +115,9 @@ export const guestActions = {
         throw new Error("SNAPSHOT_CHANGED: 체험 세션이나 동의가 변경됐어요.");
       }
       const trial = await db.guestStatus();
+      if (trial.ruleMeasurementId && trial.ruleMeasurementId !== args.input.measurementId) {
+        throw new Error("TRIAL_USED: 무료 체험을 이미 사용했어요.");
+      }
       if (trial.state !== "available") {
         if (trial.measurementId !== args.input.measurementId) throw new Error("TRIAL_USED: 무료 체험을 이미 사용했어요.");
         if (trial.state === "running") throw new Error("ANALYSIS_PENDING: 분석이 진행 중이에요.");

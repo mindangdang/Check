@@ -24,7 +24,7 @@ export type GuestNewCheckDecision = "allow" | "signup" | "running" | "unknown";
  */
 export function guestNewCheckDecision(input: {
   guest: boolean;
-  /** Rule 결과로 이미 소비된 measurement (로컬 영속). 서버 AI trial과 별개로 전체 1회를 지킨다. */
+  /** 서버 원자 claim으로 소비된 Rule measurement. 도입 전 로컬 기록은 이관 전까지 보조로만 읽는다. */
   ruleConsumedMeasurementId?: string | null;
   state: GuestTrialState | null | undefined;
   adviceRunning: boolean;

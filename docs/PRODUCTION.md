@@ -32,11 +32,19 @@ revision으로 대조한다. Vercel은 동의 세대가 바뀐 요청의 커밋�
 열람·복원할 수 있고 로그인 후 복원 경로도 유지한다. 15분이 지나면
 복원본은 만료되고 새 분석 시도 시 가입 안내를 보여준다.
 
-소비·반환 조건은 서버 trial 계약이 정한다. 클라이언트는 서버 상태를
-읽어 화면만 막으며, 상태를 확인할 수 없으면 신규 분석을 시작하지
-않는다. `available`만 미소비이고 `completed`/`cancelled`/`uncertain`/
-`failed`는 소비된 상태다. 이 정책을 Rule 무료 무제한으로 재분류하지
-않는다.
+소비·반환 조건은 서버 trial 계약이 정한다. Rule 결과는 표시 전에
+`guestClaimRule` 서버 원자 claim(measurementId만 전송, 사진·특징·점수
+미전송)으로 소비를 확정하며, claim 실패 시 결과를 보여주지 않는다.
+같은 measurement의 AI 업그레이드만 허용되고, 동의 철회·AI 실패 반환은
+Rule 소비를 되살리지 않는다. 클라이언트는 서버 상태를 읽어 화면을
+막으며, 상태를 확인할 수 없으면 신규 분석을 시작하지 않는다.
+`available`이어도 `ruleMeasurementId`가 있으면 신규 분석은 소비된
+상태다. 이 정책을 Rule 무료 무제한으로 재분류하지 않는다.
+서버 claim은 [003_guest_rule_claim.sql](../standalone/postgres/003_guest_rule_claim.sql)
+적용이 전제다. 003을 먼저 적용해도 구 코드는 동작하므로(추가 필드는
+무시되고 Rule claim 전에는 강제 대상이 없다), 적용 후 배포 순서를
+권장한다. 적용 전 배포하면 claim이 실패해 게스트 Rule 결과가
+표시되지 않는다(fail-closed). 운영 DB 적용은 Owner 승인 후 수동이다.
 
 65초 UI 대기 종료와 서버 terminal은 별개다. UI 대기가 먼저 끝나면
 Rule 결과를 먼저 보여주고, 기존 `guestStatus` 조회로 같은 측정·요청·

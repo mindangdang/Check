@@ -1985,13 +1985,18 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
       // 끊는다. 저장 원본과 확정 점수는 바꾸지 않으며 관찰 자체는
       // facts에 남는다. scope만 mixed로 바꾸고 level을 남기면 캐시·집계
       // 경로에서 다른 카테고리 근거의 level이 그대로 쓰일 수 있다.
-      if (forbiddenScoreEvidence(category.evidence) ||
-          (evidenceId && rejectedFacts.has(evidenceId)) ||
-          !evidenceScoreAllowed(key, category) ||
-          ((category.scope !== undefined && category.scope !== key) || !scopeConsistent(key, category.evidence))) {
+      // 근거 문장 자체가 금지 차원·상충 관찰이면 노출도 끊는다. 반면
+      // scope/분류만 어긋난 유효한 관찰 문장은 사실 관찰로 보존하고
+      // level·improvement·observationRef의 점수 연결만 끊는다.
+      const evidenceInvalid = forbiddenScoreEvidence(category.evidence) ||
+        (evidenceId !== undefined && rejectedFacts.has(evidenceId)) ||
+        !userEvidence(category.evidence);
+      if (evidenceInvalid || !evidenceScoreAllowed(key, category) ||
+          (category.scope !== undefined && category.scope !== key) ||
+          !scopeConsistent(key, category.evidence)) {
         category.level = null;
         category.scope = "mixed";
-        category.evidence = "판단 근거가 부족해요.";
+        if (evidenceInvalid) category.evidence = "판단 근거가 부족해요.";
         category.improvement = null;
         delete category.observationRef;
         continue;

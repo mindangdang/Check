@@ -728,8 +728,9 @@ describe("content-1.5.0 통합 추천", () => {
       expect(contentResultSchema.safeParse(visible).success).toBe(true);
       expect(visible.experimental?.categories.skin).toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
       expect(visible.experimental?.categories.harmony).toMatchObject({ ...score, scope: "harmony" });
-      // 분류 불일치 근거의 level은 projection에서 유효하게 남지 않는다.
-      expect(visible.experimental?.categories.vibe).toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
+      // 분류 불일치 근거의 level은 projection에서 유효하게 남지 않지만,
+      // 유효한 관찰 문장 자체는 사실 관찰로 보존한다 (과잉 삭제 금지).
+      expect(visible.experimental?.categories.vibe).toMatchObject({ level: null, scope: "mixed", evidence: "턱선이 또렷해 보여." });
     }
     expect(saved.experimental?.categories.skin.evidence).toBe(evidence);
     expect(saved.experimental?.categories.vibe).toEqual(vibe);

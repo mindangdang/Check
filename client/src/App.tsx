@@ -625,6 +625,29 @@ export function App() {
       return false;
     },
   });
+  const openSignupRef = useRef(openSignup);
+  openSignupRef.current = openSignup;
+  const trialRefetchRef = useRef<(() => Promise<unknown>) | null>(null);
+  const trialRef = useRef<typeof trial.data>(undefined);
+  trialRef.current = trial.data;
+  trialRefetchRef.current = trial.refetch;
+  // 서버 claim 도입 전 로컬에만 남은 Rule 소비 기록을 서버로 이관한다.
+  // 이관 전까지 blockNewCheck가 로컬 값을 보조로 읽는다.
+  const ruleMigrationRef = useRef(false);
+  useEffect(() => {
+    if (!guestSession || ruleMigrationRef.current || !trial.data ||
+        trial.data.state !== "available" || trial.data.ruleMeasurementId) return;
+    let legacy: string | null = null;
+    try { legacy = window.localStorage.getItem("oemo-guest-rule-consumed"); } catch { return; }
+    if (!legacy) return;
+    ruleMigrationRef.current = true;
+    void guestApi.guestClaimRule({
+      binding: trial.data.binding, epoch: trial.data.epoch, measurementId: legacy,
+    }).then(() => {
+      try { window.localStorage.removeItem("oemo-guest-rule-consumed"); } catch {}
+      void trial.refetch();
+    }).catch(() => { ruleMigrationRef.current = false; });
+  }, [guestSession, trial.data, trial.refetch]);
   const data = useQuery({
     queryKey: ["checks"],
     queryFn: ({ signal }) => api.listChecks({ limit: 60 }, { signal }),
@@ -844,7 +867,12 @@ export function App() {
     // 분석을 모두 막는다. 동일 결과 열람·복원은 이 게이트를 거치지 않는다.
     const decision = guestNewCheckDecision({
       guest: guestSession,
-      ruleConsumedMeasurementId: guestSession ? localStorage.getItem("oemo-guest-rule-consumed") : null,
+      ruleConsumedMeasurementId: guestSession
+        ? trial.data?.ruleMeasurementId ?? (() => {
+            try { return window.localStorage.getItem("oemo-guest-rule-consumed"); }
+            catch { return null; }
+          })()
+        : null,
       state: trial.isError ? null : trial.data?.state,
       adviceRunning: !!adviceRequest.current,
       reconciling: !!guestReconcile?.awaitingBoundary &&
@@ -860,7 +888,7 @@ export function App() {
       toast("무료 체험 상태를 확인하고 있어요. 잠시 후 다시 눌러주세요.");
     }
     return true;
-  }, [guestSession, trial.data?.state, trial.isError, trial.refetch,
+  }, [guestSession, trial.data?.state, trial.data?.ruleMeasurementId, trial.isError, trial.refetch,
     guestReconcile, openSignup, toast]);
   const requireGender = useCallback(
     (action: () => void) => {
@@ -1346,6 +1374,34 @@ export function App() {
         if (!guestSession && result.status !== "retake") {
           setPrefPhotos((prev) => [...prev.slice(-1), { imgUrl, features: featureValues }]);
         }
+        if (guestSession && result.score != null) {
+          // 결과 표시 전에 서버 원자 claim으로 전체 1회를 소비한다.
+          // measurementId만 전송한다. 실패하면 결과를 보여주지 않는다
+          // (fail-closed): 다른 탭이 먼저 소비했거나 상태를 확인할 수
+          // 없는 경우다. 같은 measurement 재시도는 멱등하게 허용된다.
+          const trialNow = trialRef.current;
+          try {
+            if (!trialNow) throw Object.assign(new Error("체험 상태를 확인해주세요."), { code: "SNAPSHOT_CHANGED" });
+            await guestApi.guestClaimRule({
+              binding: trialNow.binding, epoch: trialNow.epoch, measurementId,
+            });
+          } catch (error) {
+            if (seq !== captureSeqRef.current) return;
+            setSession(null);
+            setPendingAi(null);
+            setScanning(false);
+            void trialRefetchRef.current?.();
+            const code = (error as { code?: string } | null)?.code ??
+              (error instanceof Error ? error.message.split(":")[0] : "");
+            if (code === "TRIAL_USED") openSignupRef.current();
+            else toast("무료 체험 상태를 확인하지 못했어요. 잠시 후 다시 시도해주세요.");
+            return;
+          }
+          if (seq !== captureSeqRef.current) return;
+          try { window.localStorage.removeItem("oemo-guest-rule-consumed"); } catch {}
+          queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev =>
+            prev ? { ...prev, ruleMeasurementId: measurementId } : prev);
+        }
         setSession({
           result: display,
           extraction,
@@ -1400,9 +1456,8 @@ export function App() {
           expectedBaselineRevision: data.data?.baselineRevision,
         };
         if (guestSession) {
-          // Owner B: 유효한 Rule 결과 확정 시 전체 서비스 1회를 소비한다.
+          // Owner B 소비는 결과 표시 전 서버 claim에서 이미 확정됐다.
           // 같은 measurement의 AI 업그레이드는 기존 trial 경로가 허용한다.
-          try { localStorage.setItem("oemo-guest-rule-consumed", measurementId); } catch {}
           setSession(prev => prev?.measurementId === measurementId ? { ...prev, snapshotInput: pendingSave } : prev);
           return;
         }
@@ -2540,11 +2595,20 @@ export function App() {
         toast("AI 분석 중이에요. 홈에서 결과를 확인할 수 있어요.");
         return;
       }
-      if (trial.data.state !== "available") {
+      if (trial.data.state !== "available" ||
+          (trial.data.ruleMeasurementId &&
+            trial.data.ruleMeasurementId !== sessionRef.current?.measurementId)) {
         openSignup();
         return;
       }
       setContent(null);
+      // Rule 결과를 본 뒤 켠 경우에도 같은 measurement의 AI 업그레이드를
+      // 실제로 시작한다. pendingAi가 없으면 요청 effect가 돌지 않는다.
+      const current = sessionRef.current;
+      if (current && current.result.score != null && current.imageBase64 &&
+          current.snapshotInput?.imageSha256) {
+        setPendingAi(current.measurementId);
+      }
     }
     if (!visionConfigured && next) {
       toast("지금은 AI 맞춤 분석을 준비 중이에요");
@@ -3034,7 +3098,9 @@ export function App() {
     : guestSession && !aiOn
       ? guestReconcile?.awaitingBoundary && Date.now() < guestReconcile.pollUntil
         ? "AI 분석 결과를 확인하고 있어요. 도착하면 자동으로 보여드려요."
-        : trial.data?.state === "available"
+        : trial.data?.state === "available" &&
+            (!trial.data.ruleMeasurementId ||
+              trial.data.ruleMeasurementId === session?.measurementId)
           ? "첫 AI 분석 무료 · 켜면 외부 AI에 사진 한 장을 보내는 데 동의해요."
           : trial.data?.state === "running" ? "AI 분석 중이에요."
             : trial.data ? "새 분석은 회원가입 또는 로그인 후 이용할 수 있어요."
