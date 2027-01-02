@@ -389,8 +389,13 @@ describe("W6 사진 관찰과 참조", () => {
     };
     expect(schema.safeParse(raw).success).toBe(false);
     const salvaged = salvageFaceContent(raw, context)!;
+    // 부분 구제는 scope만 mixed로 정규화하고 limitation 문장은 보존한다.
     expect(salvaged.experimental.categories.harmony).toMatchObject({
       level: null, scope: "mixed", observationRef: null,
+      limitation: "사진이 흐리거나 압축되면 달라져요.",
+    });
+    expect(save(salvaged).experimental?.categories.harmony).toMatchObject({
+      level: null, scope: "mixed", evidence: "사진이 흐리거나 압축되면 달라져요.",
     });
   });
 

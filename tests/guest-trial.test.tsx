@@ -267,9 +267,10 @@ describe("Rule claim 응답 유실 복구", () => {
       measurementId: "m-1", epoch: 2,
       imageSha256: "1".repeat(64), visionImageSha256: null,
       claim: async () => { claims++; throw unavailable(); },
-      // 철회로 epoch가 오르고 상태가 cancelled다. measurementId와
-      // 해시가 같아도 철회된 결과를 표시하면 안 된다.
-      status: async () => ({ epoch: 3, state: "cancelled", ruleMeasurementId: "m-1",
+      // Rule-only 철회는 SQL에서 epoch만 오르고 state는 available로
+      // 남으며 rule 기록도 유지된다. measurementId와 해시가 같아도
+      // epoch가 다르면 철회된 결과를 표시하면 안 된다.
+      status: async () => ({ epoch: 3, state: "available", ruleMeasurementId: "m-1",
         ruleImageSha256: "1".repeat(64), ruleVisionImageSha256: null }),
       attempts: 2,
       sleep: noSleep,
@@ -278,15 +279,21 @@ describe("Rule claim 응답 유실 복구", () => {
   });
 
   test("해시가 다른 소비는 복구 확인으로 인정하지 않는다", async () => {
-    await expect(claimGuestRuleRecovering({
-      measurementId: "m-1", epoch: 2,
-      imageSha256: "1".repeat(64), visionImageSha256: null,
-      claim: async () => { throw unavailable(); },
-      status: async () => ({ epoch: 2, state: "available", ruleMeasurementId: "m-1",
-        ruleImageSha256: "2".repeat(64), ruleVisionImageSha256: null }),
-      attempts: 1,
-      sleep: noSleep,
-    })).rejects.toThrow("STORAGE_UNAVAILABLE");
+    for (const status of [
+      { epoch: 2, state: "available", ruleMeasurementId: "m-1",
+        ruleImageSha256: "2".repeat(64), ruleVisionImageSha256: null },
+      { epoch: 2, state: "available", ruleMeasurementId: "m-1",
+        ruleImageSha256: "1".repeat(64), ruleVisionImageSha256: "3".repeat(64) },
+    ]) {
+      await expect(claimGuestRuleRecovering({
+        measurementId: "m-1", epoch: 2,
+        imageSha256: "1".repeat(64), visionImageSha256: null,
+        claim: async () => { throw unavailable(); },
+        status: async () => status,
+        attempts: 1,
+        sleep: noSleep,
+      })).rejects.toThrow("STORAGE_UNAVAILABLE");
+    }
   });
 
   test("커밋 전 실패는 같은 measurement로 멱등 재시도한다", async () => {

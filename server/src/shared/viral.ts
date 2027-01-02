@@ -578,6 +578,12 @@ export function salvageFaceContent(raw: unknown, context: AdviceMetricContext): 
       // 선택적인 개선 행동의 오류는 독립적인 평가 근거를 무효화하지 않는다.
       const core = faceScores.shape[key].safeParse({ ...candidate, improvement: null });
       if (core.success && linkedScore(key, core.data, facts)) return [key, core.data];
+      // level-null인데 scope만 카테고리 ID인 형태는 canonical이 아니다.
+      // 검증된 limitation 문장까지 버리지 않고 mixed로 정규화한다.
+      if (core.success && core.data.level === null &&
+          core.data.observationRef === null && userLimitation(core.data.limitation)) {
+        return [key, { ...core.data, scope: "mixed" as const }];
+      }
     }
     return [key, { level: null, scope: "mixed", observationRef: null, limitation: "판단 근거가 부족해요.", improvement: null }];
   }));
