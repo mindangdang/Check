@@ -21,9 +21,10 @@ export type { CaptureConditions, CaptureGateResult };
 
 // ── 버전 상수 (FINAL_CLOSURE_W1_SCHEMA §6.1, MEASUREMENT §1.2) ──────────
 export const MEASUREMENT_SCHEMA_VERSION = "facial-measurement-2.2.0" as const;
+// 1.2.0: 비율 평균 mean의 ratio 선언 제거 (operand는 양측 참조).
 // 1.1.0: P2 closure — (0,180) 개구간 인코딩(validRangeOpen) 추가.
 // 선언값 자체는 동결 표 그대로이며 표현만 정확해졌다.
-export const FEATURE_REGISTRY_VERSION = "facial-feature-registry-1.1.0";
+export const FEATURE_REGISTRY_VERSION = "facial-feature-registry-1.2.0";
 export const EDGE_REGISTRY_VERSION = "facial-edge-registry-1.0.0";
 // 원시량 레지스트리는 미선언이다. 선언 전까지 null로 기록한다 (예약 필드).
 export const PRIMITIVE_REGISTRY_VERSION: string | null = null;
