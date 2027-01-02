@@ -356,6 +356,14 @@ describe("W6 사진 관찰과 참조", () => {
     expect(visible.experimental?.categories.styling)
       .toMatchObject({ level: null, scope: "mixed", evidence: "판단 근거가 부족해요." });
     expect(conflicted.experimental?.categories.styling.level).toBe(7);
+    // scope!=key (mixed/타 카테고리)인 레거시 level도 projection에서 강등된다.
+    for (const scope of ["mixed", "skin", "technical"]) {
+      const legacy = structuredClone(saved);
+      (legacy.experimental!.categories.harmony as Record<string, unknown>) =
+        { level: 7, scope, evidence: "턱선이 또렷해 보여.", improvement: null };
+      expect(projectContent(legacy, null, true, context.faceSpans)
+        .experimental?.categories.harmony.level).toBeNull();
+    }
   });
 
   test("P1-01 · 등록 근거의 등록 행동 improvement는 키워드 주제와 달라도 보존한다", () => {

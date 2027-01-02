@@ -31,6 +31,8 @@ describe("Owner Decision B: 비로그인 전체 서비스 1회", () => {
     // 회원은 게스트 제한을 받지 않는다 (로그인 후 복원·신규 분석 유지).
     expect(decide({ guest: false, state: "completed" })).toBe("allow");
     expect(decide({ guest: false, state: null })).toBe("allow");
+    // Rule 결과로 소비된 뒤에는 서버 AI trial이 available이어도 신규 체크 차단.
+    expect(decide({ ruleConsumedMeasurementId: "m-1" })).toBe("signup");
   });
 });
 

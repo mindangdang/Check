@@ -24,6 +24,8 @@ export type GuestNewCheckDecision = "allow" | "signup" | "running" | "unknown";
  */
 export function guestNewCheckDecision(input: {
   guest: boolean;
+  /** Rule 결과로 이미 소비된 measurement (로컬 영속). 서버 AI trial과 별개로 전체 1회를 지킨다. */
+  ruleConsumedMeasurementId?: string | null;
   state: GuestTrialState | null | undefined;
   adviceRunning: boolean;
   reconciling: boolean;
@@ -32,6 +34,7 @@ export function guestNewCheckDecision(input: {
   if (input.state === "running" || input.adviceRunning || input.reconciling) {
     return "running";
   }
+  if (input.ruleConsumedMeasurementId) return "signup";
   if (!input.state) return "unknown";
   if (input.state === "available") return "allow";
   return "signup";

@@ -844,6 +844,7 @@ export function App() {
     // 분석을 모두 막는다. 동일 결과 열람·복원은 이 게이트를 거치지 않는다.
     const decision = guestNewCheckDecision({
       guest: guestSession,
+      ruleConsumedMeasurementId: guestSession ? localStorage.getItem("oemo-guest-rule-consumed") : null,
       state: trial.isError ? null : trial.data?.state,
       adviceRunning: !!adviceRequest.current,
       reconciling: !!guestReconcile?.awaitingBoundary &&
@@ -1399,6 +1400,9 @@ export function App() {
           expectedBaselineRevision: data.data?.baselineRevision,
         };
         if (guestSession) {
+          // Owner B: 유효한 Rule 결과 확정 시 전체 서비스 1회를 소비한다.
+          // 같은 measurement의 AI 업그레이드는 기존 trial 경로가 허용한다.
+          try { localStorage.setItem("oemo-guest-rule-consumed", measurementId); } catch {}
           setSession(prev => prev?.measurementId === measurementId ? { ...prev, snapshotInput: pendingSave } : prev);
           return;
         }

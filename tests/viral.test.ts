@@ -429,7 +429,7 @@ describe("content-1.5.0 통합 추천", () => {
     },
     experimental: { categories: { harmony: { ...score, scope: "harmony", improvement: "둥근 테도 써봐." },
       skin: { level: 9, scope: "skin", evidence: "양 볼의 피부 톤이 고르게 보여." },
-      styling: { ...score, scope: "styling" }, vibe: { ...score, scope: "mixed" } } },
+      styling: { ...score, scope: "styling" }, vibe: { level: 7, scope: "vibe", evidence: "전체 분위기가 차분해 보여." } } },
   };
   const profile = {
     genderPreference: "unspecified" as const, preferredVibes: [], preferredCategories: [],

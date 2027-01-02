@@ -668,7 +668,7 @@ export function scoreContent(snapshot: EvaluationSnapshot, result: ContentResult
   const assessable = result.analysis.status !== "unassessable";
   const level = (key: ScoreCategory) => {
     const category = categories?.[key];
-    return category && evidenceScoreAllowed(key, category) ? category.level : null;
+    return category && evidenceScoreAllowed(key, category) && (category.scope === undefined || category.scope === key) ? category.level : null;
   };
   const scored = categories && computeVlmScore({
     assessable,
@@ -1365,8 +1365,8 @@ export function sanitizeExperimentalEvidence<T extends {
         evidence: "판단 근거가 부족해요.", ...(value.improvement ? { improvement: null } : {}) }];
     }
     if (isValidScoringEvidence(value.evidence) && value.level !== null) {
-      const scoped = "scope" in value && value.scope === key && !scopeConsistent(key, value.evidence)
-        ? { ...value, scope: "mixed" as const } : value;
+      const scoped = "scope" in value && value.scope !== undefined && (value.scope !== key || !scopeConsistent(key, value.evidence))
+        ? { ...value, scope: "mixed" as const, level: null, improvement: null } : value;
       if (scoped.improvement != null && (!validImprovement(scoped.improvement, scoped.evidence, excluded, key) ||
           !allowedImprovement(scoped.improvement, excluded))) {
         return [key, { ...scoped, improvement: null }];
@@ -1425,8 +1425,9 @@ export function salvageLunaContent(raw: unknown, profile: StylingProfile | null 
       const improvement = level !== null && validImprovement(value.improvement, evidence, new Set(), key)
         ? value.improvement : null;
       const claimed = scope.success ? scope.data : "mixed" as const;
-      return { level, evidence, improvement,
-        scope: claimed === key && !scopeConsistent(key, evidence) ? "mixed" as const : claimed };
+      const scoped = claimed === key && scopeConsistent(key, evidence);
+      return { level: scoped ? level : null, evidence, improvement: scoped ? improvement : null,
+        scope: scoped ? claimed : "mixed" as const };
     }
     return { level: null, scope: "mixed" as const, evidence: evidence && !isUnsafeText(evidence)
       ? evidence : "판단 근거가 부족해요." };
@@ -1987,7 +1988,7 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
       if (forbiddenScoreEvidence(category.evidence) ||
           (evidenceId && rejectedFacts.has(evidenceId)) ||
           !evidenceScoreAllowed(key, category) ||
-          (category.scope === key && !scopeConsistent(key, category.evidence))) {
+          ((category.scope !== undefined && category.scope !== key) || !scopeConsistent(key, category.evidence))) {
         category.level = null;
         category.scope = "mixed";
         category.evidence = "판단 근거가 부족해요.";
