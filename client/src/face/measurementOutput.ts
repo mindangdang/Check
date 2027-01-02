@@ -251,6 +251,52 @@ function isValidReason(reason: unknown): boolean {
     || /^hard_gate:.+/.test(reason)
     || /^normalization_failed:(insufficient_landmarks|eye_landmarks_missing|eye_landmarks_non_finite|ied_not_positive)$/.test(reason));
 }
+// §4.5 표의 코드별 state (P2 F02). scope_not_activated는 "선언 state 유지
+// + 병기", uncertainty_cross_covariance_unavailable은 "값 state 유지"라
+// valued 관측에 허용되는 유일한 두 코드다. registry_mismatch는 edge
+// 전용이라 component 관측에 쓸 수 없다. occluded 전용 코드는 §4.5에
+// 없어(문서 동기화 대상 BLOCKED) occluded 관측에는 state 일치를 강제하지
+// 않되 valued 전용·edge 전용 코드는 여전히 거부한다.
+const REASON_STATES: Record<string, ComponentState[]> = {
+  topology_unverified: ["unreliable"],
+  path_not_used: ["not_visible"],
+  capability_absent: ["not_visible", "not_applicable"],
+  segmentation_unavailable: ["not_visible"],
+  roi_undefined: ["not_visible"],
+  vlm_enum_not_activated: ["not_visible"],
+  declaration_not_frozen: ["not_visible"],
+  external_ref_only: ["not_visible"],
+  label_not_full: ["not_applicable"],
+  zero_area: ["not_applicable"],
+};
+function validateReasonSemantics(
+  id: string, state: ComponentState, reasons: ReasonCode[],
+): void {
+  const valued = state === "measured" || state === "estimated";
+  for (const reason of reasons) {
+    if (reason === "registry_mismatch") {
+      throw new Error(`registry_mismatch is edge-only: ${id}`);
+    }
+    if (valued) {
+      if (reason !== "scope_not_activated"
+        && reason !== "uncertainty_cross_covariance_unavailable") {
+        throw new Error(`missing reason on valued observation: ${id} ${reason}`);
+      }
+      continue;
+    }
+    if (reason === "uncertainty_cross_covariance_unavailable") {
+      throw new Error(`valued-only reason on missing observation: ${id}`);
+    }
+    if (reason === "scope_not_activated" || state === "occluded") continue;
+    const allowed = reason.startsWith("hard_gate:")
+      || reason.startsWith("normalization_failed:")
+      ? ["unreliable"]
+      : REASON_STATES[reason];
+    if (!allowed || !allowed.includes(state)) {
+      throw new Error(`reason/state mismatch: ${id} ${reason} ${state}`);
+    }
+  }
+}
 // 원소 단위 결측이 선언된 벡터: 비율/share 벡터(§3.4-4, operand와 함께
 // null)와 SHAPE-01/SHAPE-04 프로파일(표 결측 열 "원소 단위 결측 허용").
 function elementMissingAllowed(feature: FeatureDef, def: ComponentDef): boolean {
@@ -267,7 +313,10 @@ function checkValueInRange(
   }
   if (def.validRange) {
     const [lo, hi] = def.validRange;
-    if (value < lo || value > hi) throw new Error(`validRange violated: ${id}`);
+    // 개구간 경계는 끝값 자체가 범위 위반이다 (P2 F01: (0,180) ≠ [0,180]).
+    const belowLo = def.validRangeOpen?.lower ? value <= lo : value < lo;
+    const aboveHi = def.validRangeOpen?.upper ? value >= hi : value > hi;
+    if (belowLo || aboveHi) throw new Error(`validRange violated: ${id}`);
   }
   // Lab 벡터의 L 원소만 [0,100]이다 (동결 표 "L [0,100], a·b 유한 실수").
   if (def.unit === "LAB" && def.valueKind === "vector" && elementIndex === 0
@@ -328,6 +377,17 @@ function validateSupplied(
   const valued = obs.state === "measured" || obs.state === "estimated";
   if (!valued && !["occluded", "not_visible", "not_applicable", "unreliable"].includes(obs.state)) {
     throw new Error(`component state outside vocabulary: ${id}`);
+  }
+  // F02: reasons 상태 의미 (§4.5)와 reliability_uncalibrated 필수/금지
+  // (§5.2.2, FEATURE_REGISTRY §0.1 전 component 필수). 그 외 qualityFlags는
+  // valued/missing 모두 실제 품질 저하 정보로 보존한다 (일괄 삭제 금지).
+  validateReasonSemantics(id, obs.state, obs.reasons);
+  const uncalibratedFlag = obs.qualityFlags.includes("reliability_uncalibrated");
+  if (def.reliabilityCalibration.status === "UNCALIBRATED" && !uncalibratedFlag) {
+    throw new Error(`reliability_uncalibrated flag required: ${id}`);
+  }
+  if (def.reliabilityCalibration.status === "CALIBRATED" && uncalibratedFlag) {
+    throw new Error(`reliability_uncalibrated flag on calibrated component: ${id}`);
   }
   if (valued) {
     if (!mayProduceValue(feature)) {
@@ -967,9 +1027,14 @@ export function validateRegistryIntegrity(): string[] {
         }
       }
       // validRange 인코딩 정합: positiveOnly는 null 구간과만, 무한 경계는
-      // [0,Infinity]/[-Infinity,0] 부호 경계로만 쓴다.
+      // [0,Infinity]/[-Infinity,0] 부호 경계로만 쓴다. 개구간 표시
+      // (validRangeOpen)는 유한 경계에만, 최소 한쪽 true로만 선언한다
+      // (양쪽 폐구간은 표시 부재가 정본이라 중복 표현 금지, P2 F01).
       if (def.positiveOnly && def.validRange !== null) {
         issues.push(`positiveOnly with validRange ${id}`);
+      }
+      if (def.validRangeOpen && !def.validRange) {
+        issues.push(`validRangeOpen without validRange ${id}`);
       }
       if (def.validRange) {
         const [lo, hi] = def.validRange;
@@ -978,6 +1043,15 @@ export function validateRegistryIntegrity(): string[] {
           || (hi === Infinity && lo !== 0)
           || lo === Infinity || hi === -Infinity) {
           issues.push(`validRange malformed ${id}`);
+        }
+        if (def.validRangeOpen) {
+          const { lower, upper } = def.validRangeOpen;
+          if ((!lower && !upper)
+            || (lower && !Number.isFinite(lo))
+            || (upper && !Number.isFinite(hi))
+            || ((lower || upper) && lo >= hi)) {
+            issues.push(`validRangeOpen malformed ${id}`);
+          }
         }
       }
       if (def.externalRef && !componentDef(def.externalRef)) {

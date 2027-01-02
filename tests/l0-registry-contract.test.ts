@@ -746,3 +746,145 @@ describe("PR #43 audit P1-3: normal supplied paths stay open", () => {
     })).toThrow("valueFaceW without faceWInIed");
   });
 });
+
+describe("L0 shared contract P2 closure (F01 range boundary, F02 state semantics)", () => {
+  function defOf(id: string) {
+    const [featureId, key] = id.split(".") as [string, string];
+    return featureDef(featureId)!.components.find((c) => c.key === key)!;
+  }
+  function valued(id: string, overrides: Partial<ComponentObservation>): ComponentObservation {
+    const def = defOf(id);
+    const path = def.allowedPaths[0]!;
+    return {
+      key: def.key, state: "measured", actualPath: path,
+      confClass: def.confClassByPath[path]!,
+      value: null, vector: null, label: null, unit: def.unit,
+      valueIed: null, valueFaceW: null, vectorIed: null, vectorFaceW: null,
+      numerator: null, denominator: null, ratioOperandsByElement: null,
+      reliabilityIndex: 0.8, reliabilityTier: "high", uncertainty: null,
+      qualityFlags: ["reliability_uncalibrated"], reasons: [],
+      ...overrides,
+    } as ComponentObservation;
+  }
+  function missing(
+    id: string,
+    state: ComponentObservation["state"],
+    overrides: Partial<ComponentObservation>,
+  ): ComponentObservation {
+    const def = defOf(id);
+    return {
+      key: def.key, state, actualPath: null, confClass: null,
+      value: null, vector: null, label: null, unit: def.unit,
+      valueIed: null, valueFaceW: null, vectorIed: null, vectorFaceW: null,
+      numerator: null, denominator: null, ratioOperandsByElement: null,
+      reliabilityIndex: 0, reliabilityTier: "unusable", uncertainty: null,
+      qualityFlags: ["reliability_uncalibrated"], reasons: ["scope_not_activated"],
+      ...overrides,
+    } as ComponentObservation;
+  }
+  function supply(id: string, obs: ComponentObservation) {
+    return assemble({ componentObservations: new Map([[id, obs]]) });
+  }
+
+  test("F01: (0,180) 개구간 선언 5개 전수, 폐구간 선언은 표시 없음", () => {
+    const open: string[] = [];
+    for (const feature of FEATURE_DEFS) {
+      for (const def of feature.components) {
+        if (def.validRangeOpen) {
+          open.push(`${feature.featureId}.${def.key}`);
+          expect(def.validRange).toEqual([0, 180]);
+          expect(def.validRangeOpen).toEqual({ lower: true, upper: true });
+        }
+      }
+    }
+    expect(open).toEqual([
+      "SHAPE-03.chin_angle",
+      "JAW-02.angle_proxy_imgL", "JAW-02.angle_proxy_imgR",
+      "JAW-02.angle_proxy_mean", "JAW-04.chin_angle_ref",
+    ]);
+    // 폐구간은 기존 선언 그대로다 (범위·임계값 임의 변경 없음).
+    expect(defOf("FORE-05.gloss_proxy").validRange).toEqual([0, 100]);
+    expect(defOf("FORE-05.gloss_proxy").validRangeOpen).toBeUndefined();
+    expect(defOf("PROP-04.midface_share").validRange).toEqual([0, 1]);
+    expect(defOf("PROP-04.midface_share").validRangeOpen).toBeUndefined();
+    expect(validateRegistryIntegrity()).toEqual([]);
+  });
+
+  test("F01: (0,180) 끝값 0·180 거부, 내부값 수용", () => {
+    expect(() => supply("SHAPE-03.chin_angle",
+      valued("SHAPE-03.chin_angle", { value: 0 }))).toThrow("validRange violated");
+    expect(() => supply("SHAPE-03.chin_angle",
+      valued("SHAPE-03.chin_angle", { value: 180 }))).toThrow("validRange violated");
+    expect(() => supply("JAW-02.angle_proxy_imgL",
+      valued("JAW-02.angle_proxy_imgL", { value: 180 }))).toThrow("validRange violated");
+    expect(supply("SHAPE-03.chin_angle",
+      valued("SHAPE-03.chin_angle", { value: 90 })).observations.length).toBe(101);
+    // 폐구간 끝값은 여전히 수용된다 ([0,100]의 0·100).
+    expect(supply("FORE-05.gloss_proxy",
+      valued("FORE-05.gloss_proxy", { value: 0 })).observations.length).toBe(101);
+    expect(supply("FORE-05.gloss_proxy",
+      valued("FORE-05.gloss_proxy", { value: 100 })).observations.length).toBe(101);
+  });
+
+  test("F02: valued 관측의 결측 사유 잔존 거부, 값 유지 코드만 수용", () => {
+    const nose = (reasons: ComponentObservation["reasons"]) => valued("NOSE-02.width", {
+      value: 0.42, valueIed: 0.42, valueFaceW: 0.175, reasons,
+    });
+    expect(() => supply("NOSE-02.width", nose(["hard_gate:blur_severe"])))
+      .toThrow("missing reason on valued observation");
+    expect(() => supply("NOSE-02.width", nose(["topology_unverified"])))
+      .toThrow("missing reason on valued observation");
+    expect(() => supply("NOSE-02.width", nose(["path_not_used"])))
+      .toThrow("missing reason on valued observation");
+    expect(() => supply("NOSE-02.width", nose(["registry_mismatch"])))
+      .toThrow("registry_mismatch is edge-only");
+    // §4.5 값/선언 state 유지 코드 2종은 수용된다.
+    expect(supply("NOSE-02.width", nose(["scope_not_activated"]))
+      .observations.length).toBe(101);
+    expect(supply("NOSE-02.width", nose(["uncertainty_cross_covariance_unavailable"]))
+      .observations.length).toBe(101);
+  });
+
+  test("F02: valued 품질 경고 보존, reliability_uncalibrated 필수", () => {
+    const nose = (qualityFlags: ComponentObservation["qualityFlags"]) =>
+      valued("NOSE-02.width", {
+        value: 0.42, valueIed: 0.42, valueFaceW: 0.175, qualityFlags,
+      });
+    // 실제 품질 저하 정보는 일괄 삭제하지 않는다.
+    expect(supply("NOSE-02.width", nose([
+      "reliability_uncalibrated", "blur", "perspective_unverifiable", "pose_yaw",
+    ])).observations.length).toBe(101);
+    expect(() => supply("NOSE-02.width", nose([])))
+      .toThrow("reliability_uncalibrated flag required");
+    expect(() => supply("NOSE-02.width", nose(["blur"])))
+      .toThrow("reliability_uncalibrated flag required");
+  });
+
+  test("F02: 결측 사유-state 일치 강제, 모순 조합 거부", () => {
+    // §4.5 표: topology_unverified는 unreliable 전용이다.
+    expect(() => supply("NOSE-02.width", missing("NOSE-02.width", "not_visible", {
+      reasons: ["topology_unverified"],
+    }))).toThrow("reason/state mismatch");
+    expect(supply("NOSE-02.width", missing("NOSE-02.width", "unreliable", {
+      reasons: ["topology_unverified"],
+    })).observations.length).toBe(101);
+    expect(() => supply("NOSE-02.width", missing("NOSE-02.width", "unreliable", {
+      reasons: ["path_not_used"],
+    }))).toThrow("reason/state mismatch");
+    // valued 전용·edge 전용 코드는 결측에 쓸 수 없다.
+    expect(() => supply("NOSE-02.width", missing("NOSE-02.width", "not_visible", {
+      reasons: ["uncertainty_cross_covariance_unavailable"],
+    }))).toThrow("valued-only reason on missing observation");
+    expect(() => supply("NOSE-02.width", missing("NOSE-02.width", "unreliable", {
+      reasons: ["registry_mismatch"],
+    }))).toThrow("registry_mismatch is edge-only");
+    // 결측도 reliability_uncalibrated 필수, 품질 경고는 보존된다.
+    expect(() => supply("NOSE-02.width", missing("NOSE-02.width", "not_visible", {
+      qualityFlags: [],
+    }))).toThrow("reliability_uncalibrated flag required");
+    expect(supply("NOSE-02.width", missing("NOSE-02.width", "occluded", {
+      reasons: ["scope_not_activated"],
+      qualityFlags: ["reliability_uncalibrated", "occluded_by_glasses"],
+    })).observations.length).toBe(101);
+  });
+});
