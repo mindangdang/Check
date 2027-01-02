@@ -1,7 +1,7 @@
 import { FACE_CONTENT_VERSION, hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
-import { faceFacts, factList, type Fact, type FactId } from "./faceFacts";
+import { faceConflicts, faceFacts, factList, type Fact, type FactId } from "./faceFacts";
 import type { StylingProfile } from "./advisor";
 import { excludedActionCategories } from "./contentPolicy";
 import { CONFIG } from "./scoring";
@@ -116,9 +116,13 @@ function eligibleFacts(analysis: ContentAnalysis | null | undefined, profile?: S
       analysis.cameraAnalysis.observationRef && analysis.cameraAnalysis.observations.includes(faceFacts.glare.observation)) {
     facts.push(analysis.cameraAnalysis.observationRef);
   }
+  const present = new Set(facts.map(({ id }) => id));
   return facts.filter(({ id, confidence }) => {
     const { reaction }: Fact = faceFacts[id];
-    return confidence === "high" && reaction && !excluded.has(reaction.category) &&
+    // 상충 관찰이 함께 있으면 신뢰도와 무관하게 전제가 충족되지 않은 것으로 본다.
+    const conflicted = faceConflicts.some(([a, b]) =>
+      (a === id && present.has(b)) || (b === id && present.has(a)));
+    return confidence === "high" && reaction && !conflicted && !excluded.has(reaction.category) &&
       (reaction.category !== "capture" || analysis.cameraAnalysis.verdict === "camera_likely");
   });
 }
@@ -138,6 +142,26 @@ export function verdictPoolFor(
     return reaction?.direction === (band === "85-100" ? "positive" : "negative") && text ? [text] : [];
   });
   return matched.sort();
+}
+
+// 밈 이미지 전제는 문구 풀과 별도로 검증한다. 일반 반응 이미지는 점수 구간과
+// 촬영 품질만으로 후보가 되지만, 외모 방향을 전제한 이미지는 그 방향과 직접
+// 연결된 유효 관찰이 있을 때만 후보가 된다. 촬영(조명) 관찰은 외모 전제의
+// 근거가 아니며, 긍정·부정 관찰이 함께 있으면 상충으로 보아 어느 쪽도 열지
+// 않는다. 결측·저신뢰(medium)·상충·제외 카테고리는 eligibleFacts에서 이미
+// 걸러진다.
+export type VerdictPhotoPremise = "positiveAppearance" | "negativeAppearance";
+
+export function verdictPhotoPremisesFor(
+  analysis?: ContentAnalysis | null, profile?: StylingProfile | null,
+): VerdictPhotoPremise[] {
+  const directions = new Set(
+    eligibleFacts(analysis, profile)
+      .filter(({ id }) => (faceFacts[id] as Fact).reaction?.category !== "capture")
+      .map(({ id }) => (faceFacts[id] as Fact).reaction?.direction),
+  );
+  if (directions.size !== 1) return [];
+  return directions.has("positive") ? ["positiveAppearance"] : ["negativeAppearance"];
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */

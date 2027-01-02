@@ -3,10 +3,12 @@ import { faceAnalysis } from "./fixtures/faceAnalysis";
 import { faceFacts, type Fact } from "../server/src/shared/faceFacts";
 import {
   faceRegions, interpretations, observationId,  resolveObservation, selectObservations,
+  SCORE_CATEGORIES, scoreCandidates, scoreExcludedObservations, observationPermissions,
+  relationScoreCategories,
 } from "../server/src/shared/faceOntology";
 import {
   adviceContext, ruleFixes, buildContentPrompt, finalizeRecommendations, hasContent, lunaFaceSchema, materializeFaceContent, projectContent,
-  readStoredContent, salvageFaceContent, userAnalysis, validateContentSemantics, validateNewContent,
+  readStoredContent, salvageFaceContent, sanitizeExperimentalEvidence, userAnalysis, validateContentSemantics, validateNewContent,
   type AdviceMetricContext,
 } from "../server/src/shared/viral";
 import { verdictPoolFor } from "../server/src/shared/verdict";
@@ -270,6 +272,81 @@ describe("W6 사진 관찰과 참조", () => {
     expect(salvageFaceContent(raw, context)?.analysis.recommendations[0]?.colorHex).toBeNull();
     raw.analysis.facts.shift();
     expect(salvageFaceContent(raw, context)?.analysis.recommendations.map(c => c.observationRef)).toEqual(["red"]);
+  });
+
+  test("P1-01 · registry 후보는 프롬프트·schema·level 확정이 같은 분류를 쓴다", () => {
+    const prompt = buildContentPrompt(null, context, true);
+    for (const key of SCORE_CATEGORIES) {
+      expect(prompt).toContain(`${key} 근거 ID: ${scoreCandidates[key].join(",")}`);
+      for (const id of scoreCandidates[key]) {
+        const raw = faceAnalysis();
+        raw.analysis.facts = [high(id)];
+        raw.analysis.relations = [];
+        raw.analysis.recommendations = [];
+        raw.analysis.currentStyle = { styleIds: [], evidence: [] };
+        for (const other of SCORE_CATEGORIES) (raw.experimental.categories as Record<string, unknown>)[other] = { ...empty };
+        raw.experimental.categories[key] = { level: 7, scope: key, observationRef: id, limitation: null, improvement: null };
+        expect(schema.safeParse(raw).success).toBe(true);
+        expect(salvageFaceContent(raw, context)?.experimental.categories[key].level).toBe(7);
+      }
+    }
+    expect(prompt).toContain("코끝·인중·눈썹-눈 거리·긴 얼굴형");
+    expect(prompt).toContain("2000 토큰");
+  });
+
+  test("P1-02 · 금지 관찰은 관찰·추천만 허용하고 점수·라벨·관계 연결을 차단한다", () => {
+    for (const id of scoreExcludedObservations) {
+      expect(observationPermissions[id]).toMatchObject({ observe: true, expose: true, score: [] });
+      if (id !== "middle") expect((faceFacts[id] as Fact).point).toBeUndefined();
+      for (const key of SCORE_CATEGORIES) {
+        const raw = faceAnalysis();
+        raw.analysis.facts = [high(id)];
+        raw.analysis.relations = [];
+        raw.analysis.recommendations = [];
+        for (const other of SCORE_CATEGORIES) (raw.experimental.categories as Record<string, unknown>)[other] = { ...empty };
+        raw.experimental.categories[key] = { level: 7, scope: key, observationRef: id, limitation: null, improvement: null };
+        expect(schema.safeParse(raw).success).toBe(false);
+        const rescued = salvageFaceContent(raw, context)!;
+        expect(rescued.experimental.categories[key].level).toBeNull();
+        // 허용된 사실 관찰 자체는 삭제하지 않는다.
+        expect(rescued.analysis.facts.some(fact => fact.id === id)).toBe(true);
+      }
+    }
+    // 관계 해석은 금지·측정 관찰을 포함하면 어떤 카테고리도 뒷받침하지 않는다.
+    for (const [key, relation] of Object.entries(interpretations)) {
+      if (relation.observationRefs.some(id => (scoreExcludedObservations as readonly string[]).includes(id))) {
+        expect(relationScoreCategories(key as keyof typeof interpretations)).toEqual([]);
+      }
+    }
+    // 긴 얼굴형·눈썹-눈 거리도 스타일링 추천 근거로는 유지한다.
+    for (const id of ["longFace", "browGap"] as const) {
+      const raw = faceAnalysis();
+      raw.analysis.facts = [high(id)];
+      raw.analysis.relations = [];
+      raw.analysis.recommendations = [{ observationRef: id, interpretationRef: id,
+        action: faceFacts[id].action!, followUp: null, colorHex: null, timing: "now", estimatedSeconds: 30 }];
+      for (const key of SCORE_CATEGORIES) (raw.experimental.categories as Record<string, unknown>)[key] = { ...empty };
+      expect(save(raw).analysis.recommendations[0]).toMatchObject({ observationRef: id });
+    }
+  });
+
+  test("P1-01 · 등록 근거의 등록 행동 improvement는 키워드 주제와 달라도 보존한다", () => {
+    const raw = faceAnalysis();
+    raw.analysis.facts = [high("cheekLine"), high("even"), high("style"), high("mood")];
+    raw.analysis.relations = [];
+    raw.analysis.recommendations = [];
+    (raw.experimental.categories as Record<string, unknown>).harmony = {
+      level: 7, scope: "harmony", observationRef: "cheekLine", limitation: null, improvement: "tuckHair",
+    };
+    const materialized = materializeFaceContent(schema.parse(raw), context);
+    expect(materialized.experimental.categories.harmony.improvement).toBe("옆머리를 귀 뒤로 넘겨봐.");
+    const sanitized = sanitizeExperimentalEvidence(materialized.experimental, null);
+    expect(sanitized.categories.harmony.improvement).toBe("옆머리를 귀 뒤로 넘겨봐.");
+    const saved = save({ ...raw, experimental: { categories: {
+      ...raw.experimental.categories,
+      harmony: { level: 7, scope: "harmony", observationRef: "cheekLine", limitation: null, improvement: "tuckHair" },
+    } } });
+    expect(saved.experimental?.categories.harmony.improvement).toBe("옆머리를 귀 뒤로 넘겨봐.");
   });
 
   test("등록된 행동은 실제 관찰·인상과 함께 검증을 통과하고 유지 제안도 지원한다", () => {

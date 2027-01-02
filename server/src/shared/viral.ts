@@ -16,16 +16,18 @@ import {
   normalizeActionText, unsafeInPreviousStorage, unsafeUnit, type ActionCategory,
 } from "./contentPolicy";
 
-import { faceFacts, factList, factFor, salvageFacts, type Fact } from "./faceFacts";
+import { faceFacts, factList, legacyFactList, factSchema, factFor, salvageFacts, conflictingIds,
+  currentConflicts, type Fact } from "./faceFacts";
 import { observationId, observationList, relationId, relationList, groundedRelations, selectObservations,
   interpretationId, linkedInterpretation, glareObservation,
-  resolveObservation, ontologyGuide, type Observation, type ObservationId } from "./faceOntology";
+  resolveObservation, ontologyGuide, SCORE_CATEGORIES, scoreCandidates, scoreGuide,
+  canScore, registeredObservationId, type Observation, type ObservationId, type ScoreCategory } from "./faceOntology";
 import { longerMiddle, spanObservation, type FaceSpans } from "./faceGeometry";
 
 export const LEGACY_CONTENT_SCHEMA_VERSION = "content-1.4.0";
 export const CONTENT_SCHEMA_VERSION = "content-1.5.0";
 export const FACE_CONTENT_VERSION = "content-1.6.0";
-export const CONTENT_PROMPT_VERSION = "content-prompt-3.0.0";
+export const CONTENT_PROMPT_VERSION = "content-prompt-3.1.0";
 export { ACTION_CATEGORIES, type ActionCategory };
 
 /* ---------- Style / Tag Registry ---------- */
@@ -269,11 +271,17 @@ const unifiedFields = storedFields.pick({
   relations: relationList.optional(),
   cameraAnalysis: storedFields.shape.cameraAnalysis.extend({ observationRef: glareObservation.optional() }),
   status: storedAnalysis.shape.status,
-  facts: factList.optional(),
+  // 충돌 규칙은 저장 당시 버전 계약으로 검사한다. 1.5는 legacyFactList,
+  // 1.6은 observationList가 담당하고, 신규 입력의 현재 충돌 규칙은
+  // 공급자 schema와 validateContentResult 경계에서 별도로 강제한다.
+  facts: z.array(factSchema).max(12).optional(),
   recommendations: z.array(z.union([recommendation, ruleRecommendation])).max(5),
 });
 const unifiedAnalysis = unifiedFields.superRefine((value, ctx) => {
   const face = value.schemaVersion === FACE_CONTENT_VERSION;
+  if (!face && value.facts && !legacyFactList.safeParse(value.facts).success) {
+    ctx.addIssue({ code: "custom", path: ["facts"], message: "invalid versioned observations" });
+  }
   if (face ? !value.relations || !observationList.safeParse(value.facts).success :
     value.relations !== undefined || value.cameraAnalysis.observationRef !== undefined ||
     value.recommendations.some(item => "observationRef" in item || "interpretationRef" in item)) {
@@ -294,7 +302,7 @@ export function recommendationsFor(analysis: ContentAnalysis) {
   return "recommendations" in analysis ? analysis.recommendations : analysis.topFixes;
 }
 
-export const LUNA_CONTENT_VERSION = "luna-content-7:" + VLM_RUBRIC_VERSION;
+export const LUNA_CONTENT_VERSION = "luna-content-8:" + VLM_RUBRIC_VERSION;
 const evidenceScope = z.enum(["harmony", "skin", "styling", "vibe", "mixed", "technical"]);
 const assessment = z.object({
   observationRef: observationId.optional(),
@@ -316,6 +324,8 @@ const sharedContent = unifiedFields.pick({
 export const lunaContentSchema = z.object({
   analysis: z.object({
     ...sharedContent,
+    // 신규 입력 facts는 현재 충돌 규칙과 중복 검사를 모두 따른다.
+    facts: factList.optional(),
     schemaVersion: z.literal(CONTENT_SCHEMA_VERSION),
     status: z.enum(["assessable", "unassessable"]),
     recommendations: z.array(recommendation).max(5),
@@ -334,6 +344,17 @@ export const lunaContentSchema = z.object({
       Object.values(experimental.categories).some(c => c.level !== null)) {
     ctx.addIssue({ code: "custom", path: ["experimental", "categories"],
       message: "unassessable requires null levels" });
+  }
+  // 신규 입력은 현재 충돌 규칙을 따른다. 1.5 저장본 복원 경계와 다르다.
+  if (conflictingIds(analysis.facts, currentConflicts).size) {
+    ctx.addIssue({ code: "custom", path: ["analysis", "facts"], message: "conflicting observations" });
+  }
+  for (const key of SCORE_CATEGORIES) {
+    const c = experimental.categories[key];
+    if (c.level !== null && !evidenceScoreAllowed(key, c)) {
+      ctx.addIssue({ code: "custom", path: ["experimental", "categories", key],
+        message: "evidence cannot ground this category" });
+    }
   }
 });
 
@@ -361,10 +382,12 @@ function providerSchema(analysis: typeof providerAnalysis) {
           !cardEvidence(item.observation) || (item.limitations && !userLimitation(item.limitations)) ||
           (item.timing === "later" && item.estimatedSeconds !== null)) reject("recommendations");
     }
-    for (const c of Object.values(experimental.categories)) {
+    if (conflictingIds(analysis.facts, currentConflicts).size) reject("facts");
+    for (const key of SCORE_CATEGORIES) {
+      const c = experimental.categories[key];
       if (c.evidence === faceFacts.middle.observation) reject("categories");
       if (c.level !== null && (analysis.status === "unassessable" || !userEvidence(c.evidence) ||
-          !isValidScoringEvidence(c.evidence))) reject("categories");
+          !isValidScoringEvidence(c.evidence) || !evidenceScoreAllowed(key, c))) reject("categories");
       if (c.level === null && !userEvidence(c.evidence) && !userLimitation(c.evidence)) reject("categories");
     }
   });
@@ -382,10 +405,12 @@ export function materializeContent(raw: ProviderResult): z.infer<typeof lunaCont
 }
 
 // W6 공급자 계약. 관찰과 행동 ID만 전달하고 표시 문구와 참조는 서버에서 해석한다.
-const faceScore = z.object({
+// 카테고리별 observationRef enum은 점수 근거 registry에서 생성한다.
+// 금지·측정 관찰과 다른 카테고리의 관찰은 schema 단계에서 거부된다.
+const faceScoreFor = (key: ScoreCategory) => z.object({
   level: assessment.shape.level,
   scope: evidenceScope,
-  observationRef: observationId.nullable(),
+  observationRef: z.enum(scoreCandidates[key] as [ObservationId, ...ObservationId[]]).nullable(),
   limitation: observation,
   improvement: actionType.nullable(),
 }).strict();
@@ -420,21 +445,21 @@ const faceInput = z.object({
   cameraAnalysis: faceCamera,
   limitations: storedFields.shape.limitations,
 }).strict();
-const faceScores = z.object({ harmony: faceScore, skin: faceScore, styling: faceScore, vibe: faceScore }).strict();
-const scoreKeys = Object.keys(faceScores.shape) as (keyof typeof faceScores.shape)[];
+const faceScores = z.object({
+  harmony: faceScoreFor("harmony"), skin: faceScoreFor("skin"),
+  styling: faceScoreFor("styling"), vibe: faceScoreFor("vibe"),
+}).strict();
+const scoreKeys = [...SCORE_CATEGORIES];
 const faceWire = z.object({ analysis: faceInput, experimental: z.object({ categories: faceScores }).strict() }).strict();
 type FaceWire = z.infer<typeof faceWire>;
-type FaceScore = z.infer<typeof faceScore>;
+type FaceScore = z.infer<ReturnType<typeof faceScoreFor>>;
 
-function scoreGrounded(key: string, id: ObservationId, facts: Observation[]) {
-  if (id === "middle" || !facts.some(f => f.id === id && f.confidence === "high")) return false;
-  const fact = resolveObservation({ id, confidence: "high" })!;
-  const region = fact.region;
-  const relevant = key === "skin" ? region === "skin" :
-    key === "vibe" ? region === "overall_aesthetic" :
-    key === "styling" ? ["grooming_makeup", "hair", "fashion_accessories", "overall_aesthetic"].includes(region) :
-    key === "harmony" && !["skin", "hair", "fashion_accessories", "grooming_makeup", "overall_aesthetic"].includes(region);
-  return relevant && isValidScoringEvidence(fact.observation) && scopeConsistent(key, fact.observation);
+// level 확정은 registry 분류와 high 관찰만으로 판정한다. 관찰 문장의
+// 키워드 주제가 프롬프트대로 고른 허용 근거를 거부하지 않는다.
+function scoreGrounded(key: ScoreCategory, id: ObservationId, facts: Observation[]) {
+  return canScore(id, key) &&
+    facts.some(f => f.id === id && f.confidence === "high") &&
+    isValidScoringEvidence(faceFacts[id].observation);
 }
 
 function faceAction(id: ObservationId, action: ActionType, facts: Observation[]) {
@@ -443,7 +468,7 @@ function faceAction(id: ObservationId, action: ActionType, facts: Observation[])
   return fact.action === action && high(id) && (action !== "roseLip" || high("muted"));
 }
 
-function linkedScore(key: string, score: FaceScore, facts: Observation[]) {
+function linkedScore(key: ScoreCategory, score: FaceScore, facts: Observation[]) {
   if (score.level === null) {
     return score.observationRef === null && score.improvement === null && !!userLimitation(score.limitation);
   }
@@ -542,11 +567,11 @@ export function salvageFaceContent(raw: unknown, context: AdviceMetricContext): 
   const categories = isRecord(raw.experimental) && isRecord(raw.experimental.categories) ? raw.experimental.categories : {};
   const decoded = Object.fromEntries(scoreKeys.map(key => {
     const candidate = categories[key];
-    const parsed = faceScore.safeParse(candidate);
+    const parsed = faceScores.shape[key].safeParse(candidate);
     if (parsed.success && linkedScore(key, parsed.data, facts)) return [key, parsed.data];
     if (isRecord(candidate)) {
       // 선택적인 개선 행동의 오류는 독립적인 평가 근거를 무효화하지 않는다.
-      const core = faceScore.safeParse({ ...candidate, improvement: null });
+      const core = faceScores.shape[key].safeParse({ ...candidate, improvement: null });
       if (core.success && linkedScore(key, core.data, facts)) return [key, core.data];
     }
     return [key, { level: null, scope: "mixed", observationRef: null, limitation: "판단 근거가 부족해요.", improvement: null }];
@@ -636,16 +661,22 @@ export const contentResultSchema = z.object({
 export type ContentResult = z.infer<typeof contentResultSchema>;
 
 // SQLite와 PostgreSQL 모두 검증된 Luna 결과와 서버의 규칙 점수로만 확정한다.
+// 집계도 근거 registry를 참조한다: 금지 차원이나 다른 카테고리로 분류된
+// 등록 근거에 기대는 level은 검증 경계를 우회해 들어와도 집계하지 않는다.
 export function scoreContent(snapshot: EvaluationSnapshot, result: ContentResult, model: string, configVersion: string) {
   const categories = result.experimental?.categories;
   const assessable = result.analysis.status !== "unassessable";
+  const level = (key: ScoreCategory) => {
+    const category = categories?.[key];
+    return category && evidenceScoreAllowed(key, category) ? category.level : null;
+  };
   const scored = categories && computeVlmScore({
     assessable,
     scores: {
-      harmony: categories.harmony.level,
-      skin: categories.skin.level,
-      styling: categories.styling.level,
-      vibe: categories.vibe.level,
+      harmony: level("harmony"),
+      skin: level("skin"),
+      styling: level("styling"),
+      vibe: level("vibe"),
     },
   });
   const scoring = representativeScore(snapshot.scoring?.ruleScore ?? snapshot.score, configVersion,
@@ -1151,7 +1182,13 @@ export function hasEvidenceText(value: string): boolean {
 }
 
 // 태그, 스타일 ID, 한계 안내만으로는 평가 성공을 인정하지 않는다.
-export function hasContent(analysis: ContentAnalysis, experimental?: ContentResult["experimental"]): boolean {
+// previous는 저장 당시 계약으로 복원 가능성을 판정할 때만 쓴다. 신규
+// 성공 판정과 게스트 실행권은 현재 근거 registry를 따른다.
+export function hasContent(
+  analysis: ContentAnalysis,
+  experimental?: ContentResult["experimental"],
+  previous = false,
+): boolean {
   const camera = analysis.cameraAnalysis;
   if (analysis.status === "unassessable") {
     return !!(analysis.limitations.length || camera.limitations.length ||
@@ -1161,9 +1198,11 @@ export function hasContent(analysis: ContentAnalysis, experimental?: ContentResu
     // 관찰·카메라 안내만으로는 성공 저장하지 않는다. 유효한 추천이나
     // 근거 있는 채점 level 중 하나는 있어야 게스트 실행권을 소모한다.
     return analysis.recommendations.some(item => !("source" in item) && validRecommendation(item)) ||
-      Object.entries(experimental?.categories ?? {}).some(([key, c]) =>
-        c.level !== null && Number.isInteger(c.level) && c.level >= 0 && c.level <= 10 &&
-        isValidScoringEvidence(c.evidence) && c.scope === key);
+      SCORE_CATEGORIES.some(key => {
+        const c = experimental?.categories[key];
+        return !!c && c.level !== null && Number.isInteger(c.level) && c.level >= 0 && c.level <= 10 &&
+          isValidScoringEvidence(c.evidence) && c.scope === key && (previous || evidenceScoreAllowed(key, c));
+      });
   }
   return analysis.currentStyle.evidence.some(hasEvidenceText) ||
     analysis.styleRecommendations.some(r => hasEvidenceText(r.reason) && r.actions.some(hasEvidenceText)) ||
@@ -1172,10 +1211,12 @@ export function hasContent(analysis: ContentAnalysis, experimental?: ContentResu
     analysis.potentialUnlocks.some(u => hasEvidenceText(u.observation) && hasEvidenceText(u.action)) ||
     analysis.topFixes.some(f => hasEvidenceText(f.observation) && f.steps.some(hasEvidenceText))) ||
     camera.observations.some(hasEvidenceText) || camera.recommendations.some(hasEvidenceText) ||
-    Object.entries(experimental?.categories ?? {}).some(([key, c]) =>
-      isValidScoringEvidence(c.evidence) && (c.level !== null
+    SCORE_CATEGORIES.some(key => {
+      const c = experimental?.categories[key];
+      return !!c && isValidScoringEvidence(c.evidence) && (previous || evidenceScoreAllowed(key, c)) && (c.level !== null
         ? Number.isInteger(c.level) && c.level >= 0 && c.level <= 10
-        : "recommendations" in analysis && c.scope === key));
+        : "recommendations" in analysis && c.scope === key);
+    });
 }
 
 // 독립 관찰은 부분 기록으로 보관하되 게스트 성공 및 실행권 차감에는 기존 hasContent를 사용한다.
@@ -1203,6 +1244,7 @@ export function validateContentAnalysis(
 
 function canonicalAnalysis(
   raw: unknown, context?: AdviceMetricContext | null, failureIssues?: { code: string; path: string }[],
+  previous = false,
 ): ContentAnalysis | null {
   const parsed = contentAnalysisSchema.safeParse(raw);
   if (!parsed.success) {
@@ -1211,6 +1253,10 @@ function canonicalAnalysis(
     })));
     return null;
   }
+  // 신규 canonical 본은 현재 충돌 규칙을 따르고, 1.5 저장본 복원만
+  // 저장 당시 규칙(previous)으로 읽는다.
+  if (!previous && "recommendations" in parsed.data &&
+      conflictingIds(parsed.data.facts, currentConflicts).size) return null;
   if (parsed.data.schemaVersion === FACE_CONTENT_VERSION && !validFaceAnalysis(parsed.data, context ?? undefined)) return null;
   const semantic = validateContentSemantics(parsed.data, context);
   if (!semantic.ok || JSON.stringify(semantic.analysis) !== JSON.stringify(parsed.data)) {
@@ -1233,8 +1279,10 @@ function validScoreText(evidence: unknown, unsafe: (value: string) => boolean): 
     !MISSING_EVIDENCE.test(evidence) && !/보이지\s*않/.test(evidence) && !unsafe(evidence);
 }
 // 채점은 기존 level과 evidence로만 결정한다. 선택적인 개선 문구는 별도 검증한다.
-// 모델이 신고한 scope를 신뢰하지 않는다: 근거 문구의 주제가 다른 항목에만
-// 속하면 mixed로 강등하고, 개선 문구가 다른 항목 주제만 다루면 버린다.
+// 모델이 신고한 scope를 신뢰하지 않는다. 등록 관찰 문장은 점수 근거
+// registry 분류가 단일 계약이며 키워드 주제 검사가 이를 뒤집지 않는다.
+// 등록되지 않은 레거시 자유 문장만 주제 휴리스틱으로 근사 판정하고,
+// 금지 차원(코끝·인중·눈썹-눈 거리·긴 얼굴형)을 근거로 삼으면 차단한다.
 const CATEGORY_TOPICS: Record<string, RegExp> = {
   harmony: /조화|균형|비율|배치|윤곽|얼굴형|광대|턱|코|눈매|눈썹|이목구비|중안부|상안부|하안부|여백/,
   skin: /피부|붉은|건조|푸석|각질|잡티|유분|광택|톤|결|모공|칙칙|번들/,
@@ -1244,15 +1292,49 @@ const CATEGORY_TOPICS: Record<string, RegExp> = {
 function topicsOf(text: string): string[] {
   return Object.entries(CATEGORY_TOPICS).filter(([, re]) => re.test(text)).map(([k]) => k);
 }
+// 등록 문장은 registry가 먼저 판정하므로 중심축(axis)의 코끝 랜드마크
+// 언급처럼 허용된 관찰이 키워드만으로 금지되지 않는다.
+const FORBIDDEN_SCORE_TEXT =
+  /코끝|인중|눈썹과\s*눈\s*사이|눈과\s*눈썹\s*사이|눈썹\s*[-·]\s*눈\s*거리|긴\s*얼굴|얼굴이\s*길|세로로\s*긴\s*얼굴/;
+function forbiddenScoreEvidence(evidence: string): boolean {
+  const id = registeredObservationId(evidence);
+  if (id) return !SCORE_CATEGORIES.some(key => canScore(id, key));
+  return FORBIDDEN_SCORE_TEXT.test(evidence);
+}
+// 이 카테고리의 level을 이 근거가 뒷받침할 수 있는가. 등록 근거와
+// observationRef는 registry로, 미등록 자유 문장은 금지 차원 여부로 본다.
+function evidenceScoreAllowed(
+  key: ScoreCategory,
+  category: { evidence: string; observationRef?: ObservationId },
+): boolean {
+  if (category.observationRef) {
+    return canScore(category.observationRef, key) &&
+      category.evidence === faceFacts[category.observationRef].observation;
+  }
+  const id = registeredObservationId(category.evidence);
+  if (id) return canScore(id, key);
+  return !FORBIDDEN_SCORE_TEXT.test(category.evidence);
+}
 function scopeConsistent(key: string, evidence: string): boolean {
+  const id = registeredObservationId(evidence);
+  if (id) return SCORE_CATEGORIES.includes(key as ScoreCategory) && canScore(id, key as ScoreCategory);
+  if (FORBIDDEN_SCORE_TEXT.test(evidence)) return false;
   const topics = topicsOf(evidence);
   return !topics.length || topics.includes(key);
 }
-function validImprovement(value: unknown, evidence: string, excluded: Set<string>, key?: string): value is string {
+function validImprovement(value: unknown, evidence: string, excluded: Set<string>, key?: string, previous = false): value is string {
   if (!(typeof value === "string" && value.length <= 80 && isValidScoringEvidence(value) &&
     normalizeActionText(evidence) !== normalizeActionText(value) && !GENERIC_ACTION.test(methodKey(value)) &&
     !unsafeUnit([evidence, value]) && !excludedAction(excluded, undefined, [value], []))) return false;
+  if (!previous && forbiddenScoreEvidence(value)) return false;
   if (!key) return true;
+  // 등록 근거의 등록 행동 단계는 그 근거가 속한 카테고리에서 유효하다.
+  // 행동 문구의 키워드 주제가 다르다는 이유로 버리지 않는다.
+  const id = registeredObservationId(evidence);
+  if (id && SCORE_CATEGORIES.includes(key as ScoreCategory) && canScore(id, key as ScoreCategory)) {
+    const action = (faceFacts[id] as Fact).action;
+    if (action && value === describeActions([actionByType(action)]).steps[0]) return true;
+  }
   const topics = topicsOf(value);
   if (!topics.length || topics.includes(key)) return true;
   // 항목 주제와 달라도 근거와 같은 대상을 직접 언급하면 연결된 것으로 본다.
@@ -1269,6 +1351,14 @@ export function sanitizeExperimentalEvidence<T extends {
   const categories = Object.fromEntries(Object.entries(experimental.categories).map(([key, value]) => {
     if (!userEvidence(value.evidence) && excludedAdviceText(value.evidence, excluded)) {
       return [key, { level: null, evidence: "제외한 영역의 조언은 생략했어요." }];
+    }
+    // 금지 차원이나 다른 카테고리로 분류된 등록 근거는 level을 확정하지
+    // 않는다. 관찰 자체는 facts·근거 목록에 그대로 남는다.
+    if (value.level !== null && SCORE_CATEGORIES.includes(key as ScoreCategory) &&
+        !evidenceScoreAllowed(key as ScoreCategory, value as { evidence: string; observationRef?: ObservationId })) {
+      const { observationRef: _ref, ...rest } = value as typeof value & { observationRef?: ObservationId };
+      return [key, { ...rest, level: null, scope: "mixed" as const,
+        evidence: "판단 근거가 부족해요.", ...(value.improvement ? { improvement: null } : {}) }];
     }
     if (isValidScoringEvidence(value.evidence) && value.level !== null) {
       const scoped = "scope" in value && value.scope === key && !scopeConsistent(key, value.evidence)
@@ -1322,6 +1412,11 @@ export function salvageLunaContent(raw: unknown, profile: StylingProfile | null 
       rawLevel >= 0 && rawLevel <= 10 ? rawLevel : null;
     const evidence = salvageText(value.evidence, 100);
     const scope = evidenceScope.safeParse(value.scope);
+    // 금지 차원·분류 불일치 등록 근거는 부분 구제에서도 level을 만들지
+    // 않는다. 임의의 다른 근거로 대체하지도 않는다.
+    if (evidence && !evidenceScoreAllowed(key as ScoreCategory, { evidence })) {
+      return { level: null, scope: "mixed" as const, evidence: "판단 근거가 부족해요.", improvement: null };
+    }
     if (isValidScoringEvidence(evidence)) {
       const improvement = level !== null && validImprovement(value.improvement, evidence, new Set(), key)
         ? value.improvement : null;
@@ -1629,20 +1724,29 @@ function validFaceScores(analysis: ContentAnalysis, experimental: ContentResult[
   });
 }
 
-function validEnvelope(result: ContentResult, previous: boolean): boolean {
+// previous는 1.4 이전 저장본, stored15는 content-1.5 저장본을 저장 당시
+// 계약으로 읽을 때만 true다. 신규·캐시 경계에서는 현재 충돌 규칙과
+// 점수 근거 registry를 모두 강제한다.
+function validEnvelope(result: ContentResult, previous: boolean, stored15 = false): boolean {
   const { analysis, experimental, ranking } = result;
   const unsafe = previous ? unsafeInPreviousStorage : isUnsafeText;
   if (ranking && "recommendations" in analysis) {
     const rules = analysis.recommendations.filter(item => "source" in item).length;
     if (ranking.generated > 10 || ranking.rules < rules || ranking.generated < ranking.selected - rules) return false;
   }
+  if (!previous && !stored15 && "recommendations" in analysis &&
+      conflictingIds(analysis.facts, currentConflicts).size) return false;
   return !!experimental && validFaceScores(analysis, experimental) && !!ranking && ranking.selected === recommendationsFor(analysis).length &&
     ranking.selected <= ranking.generated + ranking.rules && !experimental.observations && !experimental.topFixes &&
-    Object.entries(experimental.categories).every(([key, c]) => c.evidence !== faceFacts.middle.observation && !unsafe(c.evidence) &&
-      (c.improvement == null || ("recommendations" in analysis && c.level !== null &&
-        validImprovement(c.improvement, c.evidence, new Set(), key))) &&
-      (c.level === null || (analysis.status !== "unassessable" &&
-        (previous ? validScoreText(c.evidence, unsafe) : isValidScoringEvidence(c.evidence)))));
+    SCORE_CATEGORIES.every(key => {
+      const c = experimental.categories[key];
+      return c.evidence !== faceFacts.middle.observation && !unsafe(c.evidence) &&
+        (c.improvement == null || ("recommendations" in analysis && c.level !== null &&
+          validImprovement(c.improvement, c.evidence, new Set(), key, previous || stored15))) &&
+        (c.level === null || (analysis.status !== "unassessable" &&
+          (previous || stored15 || evidenceScoreAllowed(key, c)) &&
+          (previous ? validScoreText(c.evidence, unsafe) : isValidScoringEvidence(c.evidence))));
+    });
 }
 
 /** 저장·캐시 경계에서는 현재 버전의 완전한 봉투만 허용한다. */
@@ -1698,8 +1802,14 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
   // 참조·중복·색상·상태·근거는 복구 대상으로 삼지 않는다.
   const stored = contentResultSchema.safeParse(raw);
   if (stored.success && stored.data.analysis.schemaVersion === FACE_CONTENT_VERSION) return null;
-  if (stored.success && "recommendations" in stored.data.analysis && validEnvelope(stored.data, false)) {
+  if (stored.success && "recommendations" in stored.data.analysis) {
     const { analysis, ranking } = stored.data;
+    // 여기 도달하는 통합본은 content-1.5 저장본이다(1.6은 위에서 종료).
+    // 저장 유효성은 저장 당시 계약으로 판정하고, 신규 충돌 쌍과 금지
+    // 근거의 노출 제한은 projection이 담당한다. 원본·점수·provenance는
+    // 복원 과정에서 바꾸지 않는다.
+    const stored15 = analysis.schemaVersion === CONTENT_SCHEMA_VERSION;
+    if (!validEnvelope(stored.data, false, stored15)) return null;
     // 구 통합본에서 측정 또는 관찰 연결이 없는 카드만 격리한다. 원래 순서,
     // 중복, 상태, 나머지 근거는 엄격한 저장 검증으로 다시 확인한다.
     const cleaned = structuredClone(analysis);
@@ -1719,17 +1829,30 @@ export function readStoredContent(raw: unknown, context?: AdviceMetricContext | 
     filterMeasuredObservations(cleaned, context?.faceSpans);
     cleaned.recommendations = cleaned.recommendations.filter(item =>
       groundedCard(item, cleaned.facts, context?.faceSpans));
-    if (JSON.stringify(cleaned) === JSON.stringify(analysis)) return null;
+    if (JSON.stringify(cleaned) === JSON.stringify(analysis)) {
+      // 현재 계약 검증에서 이미 실패한 본이다. 저장 당시 계약으로 유효하고
+      // 성공 근거가 있을 때만 원본 그대로 복원한다. 변조·중복·근거 없음은
+      // 복구 대상으로 삼지 않는다.
+      if (!stored15 || !hasContent(analysis, stored.data.experimental, true) ||
+          !canonicalAnalysis(analysis, context, undefined, true)) return null;
+      return stored.data;
+    }
     updateStatus(cleaned);
     const restored = { ...stored.data, analysis: cleaned,
       ranking: { ...ranking, selected: cleaned.recommendations.length } };
     // 이전에 검증된 모델 카드가 유일한 성공 근거였다면 조회용 관찰만 복원한다.
     // 신규 저장과 캐시는 계속 hasContent를 요구한다.
-    const observationOnly = retired.some(item => !("source" in item)) && !hasContent(cleaned, restored.experimental);
+    const observationOnly = retired.some(item => !("source" in item)) &&
+      !hasContent(cleaned, restored.experimental, stored15);
     if (observationOnly) {
       if (!cleaned.facts?.length && !cleaned.currentStyle.evidence.some(userEvidence)) return null;
-      if (!validEnvelope(restored, false) || !canonicalAnalysis(cleaned, context)) return null;
-    } else if (!validateContentResult(restored, context)) return null;
+      if (!validEnvelope(restored, false, stored15) ||
+          !canonicalAnalysis(cleaned, context, undefined, stored15)) return null;
+    } else if (stored15
+      ? !(validEnvelope(restored, false, true) &&
+          canonicalAnalysis(cleaned, context, undefined, true) &&
+          hasContent(cleaned, restored.experimental, true))
+      : !validateContentResult(restored, context)) return null;
     return restored;
   }
   if (stored.success && "topFixes" in stored.data.analysis) {
@@ -1779,11 +1902,22 @@ function displayObservation<T extends StyleRecommendation | Fix>(item: T): T {
 
 export function userAnalysis(input: ContentAnalysis, profile: StylingProfile | null, spans?: FaceSpans): ContentAnalysis {
   if ("recommendations" in input) {
-    const facts = input.facts?.filter(f => f.id !== "middle" || longerMiddle(spans));
+    // 저장 유효성과 현재 노출 정책을 분리한다. 1.5 저장본에 함께 남은
+    // 신규 충돌 쌍은 원본을 바꾸지 않고 표시 복사본에서만 양쪽 모두
+    // 검증된 관찰로 노출하지 않으며, 그 관찰에 기댄 카드·근거도 제한한다.
+    const rejected = conflictingIds(input.facts, currentConflicts);
+    const rejectedText = new Set([...rejected].map(id => faceFacts[id].observation));
+    const facts = input.facts?.filter(f => !rejected.has(f.id) && (f.id !== "middle" || longerMiddle(spans)));
     const relations = input.relations && groundedRelations(input.relations, observationList.safeParse(facts).data ?? []);
-    input = { ...input, ...(facts && { facts }), ...(relations && { relations }), recommendations: input.recommendations.filter(item =>
-      groundedCard(item, facts, spans) && (!item.observationRef || !!item.interpretationRef &&
-        linkedInterpretation(item.observationRef, item.interpretationRef, relations ?? []))) };
+    input = { ...input, ...(facts && { facts }), ...(relations && { relations }),
+      currentStyle: { ...input.currentStyle,
+        evidence: input.currentStyle.evidence.filter(text => !rejectedText.has(text)) },
+      styleRecommendations: input.styleRecommendations.filter(item => !rejectedText.has(item.reason)),
+      recommendations: input.recommendations.filter(item =>
+        !rejectedText.has(item.observation) &&
+        !(item.observationRef && rejected.has(item.observationRef)) &&
+        groundedCard(item, facts, spans) && (!item.observationRef || !!item.interpretationRef &&
+          linkedInterpretation(item.observationRef, item.interpretationRef, relations ?? []))) };
   }
   const excluded = excludedActionCategories(profile);
   const currentStyle = { ...input.currentStyle, evidence: input.currentStyle.evidence.filter(userEvidence) };
@@ -1834,7 +1968,19 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
   const experimental = result.experimental && structuredClone(result.experimental);
   const excluded = excludedActionCategories(profile);
   if (experimental) {
-    for (const [key, category] of Object.entries(experimental.categories)) {
+    for (const key of SCORE_CATEGORIES) {
+      const category = experimental.categories[key];
+      // 금지 차원 근거의 점수 연결은 표시 복사본에서 끊는다. 저장 원본과
+      // 확정 점수는 바꾸지 않으며 관찰 자체는 facts에 남는다.
+      if (forbiddenScoreEvidence(category.evidence) ||
+          (category.observationRef && !canScore(category.observationRef, key))) {
+        category.level = null;
+        category.scope = "mixed";
+        category.evidence = "판단 근거가 부족해요.";
+        category.improvement = null;
+        delete category.observationRef;
+        continue;
+      }
       if (category.scope === key && !scopeConsistent(key, category.evidence)) {
         category.scope = "mixed";
       }
@@ -1884,7 +2030,8 @@ export function buildContentPrompt(
     "middle은 허용된 측정에서만 선택해. 안경·앞머리·메이크업은 실제 존재할 때만 선택해. 부정이나 가정을 관찰로 바꾸지 마.",
     "B. relations는 위 조합의 모든 참조가 high일 때만 해석 ID를 골라. 서로 다른 부위의 시각적 연결을 2~3개 목표로 하되 근거가 부족하면 줄여. 인상은 서버가 생성해. 특징과 선호를 구분해.",
     "사진 품질 값이 있으면 poseQuality 0.5 미만 또는 lightingQuality 0.45 미만에서 얼굴 비율·얼굴형의 시각 관찰은 생략하고 나머지 사진 관찰은 medium으로 제한해. insufficient_evidence도 같아. 측정은 별도 검증해.",
-    "C. experimental.categories의 harmony·skin·styling·vibe는 사진만 평가해. 각 항목은 {level,scope,observationRef,limitation,improvement}. harmony는 얼굴 부위, skin은 피부, styling은 헤어·그루밍·메이크업·착장·전체 스타일, vibe는 전체 스타일에서 근거를 골라. level은 0~10, scope는 해당 항목 ID. observationRef는 해당 영역에만 속하는 high 사진 관찰 ID 하나야. 중안부 측정·선호·추구미는 채점에 쓰지 마. 혼합·불명확한 근거는 mixed, 측정은 technical로 표시하고 level·observationRef·improvement는 null, limitation은 확인 불가 이유로 써. 채점 가능하면 limitation은 null.",
+    "C. experimental.categories의 harmony·skin·styling·vibe는 사진만 평가해. 각 항목은 {level,scope,observationRef,limitation,improvement}. level은 0~10, scope는 해당 항목 ID. observationRef는 아래 카테고리별 근거 ID 목록 안에서 facts에 high로 선택한 관찰 ID 하나만 골라. 목록 밖 ID로 level을 만들지 마. 코끝·인중·눈썹-눈 거리·긴 얼굴형과 중안부 측정은 관찰과 스타일링 추천으로만 쓰고 어떤 카테고리의 점수·등급·개선 여지로도 평가하지 마. relations 해석도 점수 근거가 아니야. 선호·추구미는 채점에 쓰지 마. 근거가 없거나 혼합·불명확하면 mixed, 측정은 technical로 표시하고 level·observationRef·improvement는 null, limitation은 확인 불가 이유로 써. 채점 가능하면 limitation은 null.",
+    scoreGuide,
     "D. recommendations는 {observationRef,interpretationRef,action,followUp,colorHex,timing,estimatedSeconds} 배열. interpretationRef에는 해당 관찰 ID 또는 그 관찰을 포함한 relations ID를 써. 실제 특징과 인상을 살리는 선택도 허용해. high 관찰마다 대응 행동 하나를 골라. red에만 followUp으로 blush를 추가할 수 있어. roseLip은 lipPale과 muted 둘 다 high일 때만, colorHex는 이때만 #B4656F 가능. 나머지는 null. 서로 다른 부위에서 3~5개 목표, 최대 5개. 행동이 불확실하면 생략해. 제목, 이유, 방법, 효과는 앱에서 조립해.",
     "관찰 ID와 행동 ID 대응",
     observationId.options.flatMap(id => {

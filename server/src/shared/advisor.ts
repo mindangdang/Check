@@ -250,10 +250,24 @@ export interface AdviceObservation {
   confidence: number;
 }
 
+// 다양성 판정의 canonical 키. 표시 라벨(targetRegion)이 달라도 같은 부위·
+// 같은 행동이면 같은 ID를 쓴다. 라벨 문자열로 다양성을 판정하지 않는다.
+export const ADVICE_REGION_IDS = [
+  "underEye", "cheek", "skin", "eye", "jaw", "lip", "hair", "outfit", "brow",
+] as const;
+export type AdviceRegionId = (typeof ADVICE_REGION_IDS)[number];
+export const ADVICE_ACTION_IDS = [
+  "conceal", "reduceBlush", "blotGloss", "liftLashes", "tuckHair",
+  "lipTone", "outfitContrast", "combBrow",
+] as const;
+export type AdviceActionId = (typeof ADVICE_ACTION_IDS)[number];
+
 export interface AdviceRecommendation {
   category: AdviceCategory;
   title: string;
   targetRegion: string;
+  regionId?: AdviceRegionId;
+  actionId?: AdviceActionId;
   reason: string;
   instructions: string[];
   expectedVisualEffect: string;
@@ -736,6 +750,8 @@ function finalize(
         category: c.category,
         title: c.title,
         targetRegion: c.targetRegion,
+        ...(c.regionId ? { regionId: c.regionId } : {}),
+        ...(c.actionId ? { actionId: c.actionId } : {}),
         reason: c.reason,
         instructions: c.instructions,
         expectedVisualEffect: c.expectedVisualEffect,
@@ -1046,6 +1062,8 @@ export function buildLocalAdvice(
         observation: "오늘은 눈 밑 그림자가 평소보다 진해.",
         title: "컨실러는 눈 밑 경계에만 톡",
         targetRegion: "눈 밑",
+        regionId: "underEye",
+        actionId: "conceal",
         reason: "눈 밑 그림자가 눈매를 가리고 있어.",
         instructions: [
           "어두운 경계에만 컨실러를 톡 찍어봐.",
@@ -1081,6 +1099,8 @@ export function buildLocalAdvice(
         observation: "오늘 볼에 평소보다 컬러가 많이 올라왔네.",
         title: "블러셔는 평소의 반만!",
         targetRegion: "볼",
+        regionId: "cheek",
+        actionId: "reduceBlush",
         reason: "볼에 이미 색이 꽤 올라왔어.",
         instructions: [
           "광대 바깥쪽에만 옅게 올려봐.",
@@ -1133,6 +1153,8 @@ export function buildLocalAdvice(
         observation: (skinLocal.rednessAreaRatio ?? 0) >= 0.045 ? "사진 속 붉은 영역이 넓어." : "볼에 색 차이가 보여.",
         title: "붉은 경계에만 컨실러 톡",
         targetRegion: "볼·코 주변",
+        regionId: "cheek",
+        actionId: "conceal",
         reason: "붉은 경계만 살짝 잡으면 자연스러워.",
         instructions: [
           "붉은 경계에 베이스나 컨실러를 톡 찍어 펴봐.",
@@ -1173,6 +1195,8 @@ export function buildLocalAdvice(
       observation: "빛이 한쪽에 몰려서 반짝임이 꽤 세네.",
       title: "T존·코 옆 광택만 눌러주기",
       targetRegion: "이마·코",
+        regionId: "skin",
+        actionId: "blotGloss",
       reason: "빛이 튀는 곳만 잡아도 충분해.",
       instructions: glossMakeup
         ? [
@@ -1213,6 +1237,8 @@ export function buildLocalAdvice(
       observation: "오늘은 눈이 평소보다 살짝 덜 떠졌네.",
       title: "속눈썹 뿌리만 올려 눈매 열기",
       targetRegion: "눈매",
+        regionId: "eye",
+        actionId: "liftLashes",
       reason: "눈매만 살짝 열어도 분위기가 달라질 듯.",
       instructions: [
         "뷰러로 속눈썹 뿌리만 살짝 올려봐.",
@@ -1250,6 +1276,8 @@ export function buildLocalAdvice(
         observation: "사진에선 볼이 평소보다 넓고 턱선이 흐릿해 보여.",
         title: "옆머리 한쪽만 귀 뒤로!",
         targetRegion: "옆머리·턱선",
+        regionId: "jaw",
+        actionId: "tuckHair",
         reason: "옆머리가 양 볼에 붙으면 턱선이 묻혀.",
         instructions: [
           "한쪽 귀 뒤로 머리를 넘겨 턱선을 보여줘.",
@@ -1304,6 +1332,8 @@ export function buildLocalAdvice(
           ? `${palette.family} 계열로 입술 중앙에 톡`
           : "립 컬러 한 톤만 낮춰봐",
         targetRegion: "입술",
+        regionId: "lip",
+        actionId: "lipTone",
         reason: `${palette.reason} 오늘 사진 기준이야.`,
         instructions: pale
           ? [
@@ -1349,6 +1379,8 @@ export function buildLocalAdvice(
       observation: "옆머리가 양쪽 볼에 붙었네.",
       title: "옆머리 한쪽만 귀 뒤로 넘기기",
       targetRegion: "옆머리",
+        regionId: "hair",
+        actionId: "tuckHair",
       reason: "한쪽만 넘겨도 목선이랑 턱선이 살아나.",
       instructions: [
         "더 무거워 보이는 쪽만 귀 뒤로 넘겨봐.",
@@ -1399,6 +1431,8 @@ export function buildLocalAdvice(
           ? "목선에 중간 톤 하나 더하기"
           : "얼굴 근처에 포인트 색 하나 더하기",
       targetRegion: "착장·목선",
+        regionId: "outfit",
+        actionId: "outfitContrast",
       reason:
         contrast > 0.45
           ? "중간 톤 하나면 옷이랑 얼굴이 자연스럽게 이어져."
@@ -1449,6 +1483,8 @@ export function buildLocalAdvice(
       observation: "눈썹 결은 거울로 한번 체크해봐.",
       title: "눈썹 결만 빗어 방향 정리하기",
       targetRegion: "눈썹",
+        regionId: "brow",
+        actionId: "combBrow",
       reason: "흐트러진 결만 잡아도 눈매가 살아나.",
       instructions: [
         "거울로 삐친 눈썹이 있는지 봐줘.",
@@ -1526,6 +1562,10 @@ export function validateAppearanceAdvice(v: unknown): AppearanceAdvice | null {
     if (typeof rec.category !== "string" || !cats.includes(rec.category)) return false;
     if (personalized && !isStylingCategoryKey(rec.category)) return false;
     if (!nonEmptyString(rec.title) || !nonEmptyString(rec.targetRegion)) return false;
+    if (rec.regionId !== undefined &&
+        !(ADVICE_REGION_IDS as readonly unknown[]).includes(rec.regionId)) return false;
+    if (rec.actionId !== undefined &&
+        !(ADVICE_ACTION_IDS as readonly unknown[]).includes(rec.actionId)) return false;
     if (!nonEmptyString(rec.reason) || !stringArray(rec.instructions)) return false;
     if (rec.instructions.length === 0) return false;
     if (!nonEmptyString(rec.expectedVisualEffect)) return false;
@@ -1576,27 +1616,98 @@ export function validateAppearanceAdvice(v: unknown): AppearanceAdvice | null {
   return v as AppearanceAdvice;
 }
 
-/** 추천을 시간대별 티어로 나눈다: 지금 바로(≤60초) / 시간이 조금 있다면. */
+// 구 기록·외부 추천처럼 canonical ID가 없을 때만 알려진 로컬 라벨을 ID로
+// 옮긴다. 모르는 라벨은 카테고리 ID를 키로 써서 같은 카테고리 중복을
+// 라벨 차이로 우회하지 못하게 한다.
+const LEGACY_REGION_ID: Record<string, AdviceRegionId> = {
+  "눈 밑": "underEye", "볼": "cheek", "볼·코 주변": "cheek",
+  "이마·코": "skin", "눈매": "eye", "옆머리·턱선": "jaw",
+  "입술": "lip", "옆머리": "hair", "착장·목선": "outfit", "눈썹": "brow",
+};
+const LEGACY_ACTION_ID: Record<string, AdviceActionId> = {
+  "컨실러는 눈 밑 경계에만 톡": "conceal",
+  "붉은 경계에만 컨실러 톡": "conceal",
+  "블러셔는 평소의 반만!": "reduceBlush",
+  "T존·코 옆 광택만 눌러주기": "blotGloss",
+  "속눈썹 뿌리만 올려 눈매 열기": "liftLashes",
+  "옆머리 한쪽만 귀 뒤로!": "tuckHair",
+  "옆머리 한쪽만 귀 뒤로 넘기기": "tuckHair",
+  "립 컬러 한 톤만 낮춰봐": "lipTone",
+  "목선에 중간 톤 하나 더하기": "outfitContrast",
+  "얼굴 근처에 포인트 색 하나 더하기": "outfitContrast",
+  "눈썹 결만 빗어 방향 정리하기": "combBrow",
+};
+
+function diversityKeys(rec: AdviceRecommendation): { region: string; action: string; category: StylingCategoryKey } {
+  const category = toStylingCategoryKey(rec.category);
+  return {
+    category,
+    region: rec.regionId ?? LEGACY_REGION_ID[rec.targetRegion] ?? category,
+    action: rec.actionId ?? LEGACY_ACTION_ID[rec.title] ?? category,
+  };
+}
+
+/** 추천을 시간대별 티어로 나눈다: 지금 바로(≤60초) / 시간이 조금 있다면.
+ * 최대 5개, 동일 부위 또는 동일 행동은 하나만 남긴다. 카테고리 다양성을
+ * 먼저 확보해 메이크업 변형이 슬롯을 채워 fashion이 탈락하지 않게 하되,
+ * 제외된 fashion을 되살리거나 근거 없는 추천을 만들지는 않는다. */
 export function tierRecommendations(recs: AdviceRecommendation[], profile?: StylingProfile | null): {
   now: AdviceRecommendation[];
   later: AdviceRecommendation[];
 } {
-  const sorted = recs.filter((r) => isFiniteNum(r.priority)).sort(localOrder(profile));
-  const regions = new Set<string>();
-  const diverse: AdviceRecommendation[] = [];
-  const deferred: AdviceRecommendation[] = [];
+  const sorted = recs
+    .filter((r) => isFiniteNum(r.priority) &&
+      (!profile || isCategoryRecommendable(toStylingCategoryKey(r.category), profile)))
+    .sort(localOrder(profile));
+  const seenRegions = new Set<string>();
+  const seenActions = new Set<string>();
+  const deduped: AdviceRecommendation[] = [];
   for (const rec of sorted) {
-    if (regions.has(rec.targetRegion)) deferred.push(rec);
-    else diverse.push(rec);
-    regions.add(rec.targetRegion);
+    const { region, action } = diversityKeys(rec);
+    if (seenRegions.has(region) || seenActions.has(action)) continue;
+    seenRegions.add(region);
+    seenActions.add(action);
+    deduped.push(rec);
   }
-  const selected = [...diverse, ...deferred].slice(0, 5);
+  // 카테고리당 1개를 먼저 고르고, 남은 슬롯은 원래 순서로 채운다.
+  const selected: AdviceRecommendation[] = [];
+  const seenCategories = new Set<StylingCategoryKey>();
+  for (const rec of deduped) {
+    if (selected.length >= 5) break;
+    const { category } = diversityKeys(rec);
+    if (seenCategories.has(category)) continue;
+    seenCategories.add(category);
+    selected.push(rec);
+  }
+  // 카테고리가 5개를 넘어 fashion이 순서상 밀렸으면, 제외 설정이 없을 때만
+  // 마지막 슬롯과 교체해 탈락을 막는다 (후보 자체는 근거가 있어 생성된 것).
+  const fashion = deduped.find((r) => diversityKeys(r).category === "fashion");
+  if (fashion && !selected.includes(fashion) &&
+      !(profile?.excludedCategories ?? []).includes("fashion")) {
+    if (selected.length < 5) selected.push(fashion);
+    else {
+      // 명시 선호 카테고리를 밀어내면서까지 fashion을 넣지는 않는다.
+      for (let i = selected.length - 1; i >= 0; i--) {
+        const candidate = selected[i]!;
+        if (!explicitlyPreferred(diversityKeys(candidate).category, profile)) {
+          selected[i] = fashion;
+          break;
+        }
+      }
+    }
+  }
+  for (const rec of deduped) {
+    if (selected.length >= 5) break;
+    if (!selected.includes(rec)) selected.push(rec);
+  }
+  // 표시 순서는 원래 우선순위 순서를 유지한다.
+  selected.sort(localOrder(profile));
   // 같은 카테고리가 TOP 3를 독점하지 않게 카테고리당 1개 우선
   const quick = selected.filter((r) => (r.estimatedTimeSeconds ?? 999) <= 60);
   const now: AdviceRecommendation[] = [];
   for (const r of quick) {
     if (now.length >= 3) break;
-    if (!now.some((n) => n.category === r.category)) now.push(r);
+    if (!now.some((n) => diversityKeys(n).category === diversityKeys(r).category)) now.push(r);
   }
   for (const r of quick) {
     if (now.length >= 3) break;

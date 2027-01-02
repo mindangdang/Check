@@ -142,6 +142,77 @@ describe("local advisor", () => {
     expect([...now, ...later].map(r => r.category)).toEqual(["hair", "brow", "lip", "makeup", "fashion"]);
   });
 
+  test("다양성 키는 라벨이 아니라 canonical region/action ID다", () => {
+    const rec = (over: Record<string, unknown>) => ({
+      category: "makeup", title: "x", targetRegion: "x", reason: "x",
+      instructions: ["x"], expectedVisualEffect: "x",
+      estimatedTimeSeconds: 30, confidence: 0.5, priority: 0.5, ...over,
+    }) as Parameters<typeof tierRecommendations>[0][number];
+    const { now, later } = tierRecommendations([
+      rec({ category: "hair", title: "hair", targetRegion: "옆머리",
+        regionId: "hair", actionId: "tuckHair", priority: 0.9 }),
+      rec({ title: "cheek-conceal", targetRegion: "볼·코 주변",
+        regionId: "cheek", actionId: "conceal", priority: 0.8 }),
+      // 같은 부위(cheek), 다른 라벨·행동 -> 중복
+      rec({ title: "cheek-blush", targetRegion: "볼",
+        regionId: "cheek", actionId: "reduceBlush", priority: 0.7 }),
+      // 다른 부위, 같은 행동(conceal) -> 중복
+      rec({ title: "under-conceal", targetRegion: "눈 밑",
+        regionId: "underEye", actionId: "conceal", priority: 0.6 }),
+      rec({ category: "fashion", title: "fashion", targetRegion: "착장·목선",
+        regionId: "outfit", actionId: "outfitContrast", priority: 0.5 }),
+    ]);
+    expect([...now, ...later].map((r) => r.title))
+      .toEqual(["hair", "cheek-conceal", "fashion"]);
+    // 중복만 있으면 근거 없는 추천으로 채우지 않는다.
+    const onlyDup = tierRecommendations([
+      rec({ title: "a", regionId: "cheek", actionId: "conceal", priority: 0.9 }),
+      rec({ title: "b", targetRegion: "다른 라벨", regionId: "cheek",
+        actionId: "reduceBlush", priority: 0.8 }),
+    ]);
+    expect([...onlyDup.now, ...onlyDup.later]).toHaveLength(1);
+    // ID 없는 구 기록도 알려진 라벨은 canonical ID로 접힌다.
+    const legacy = tierRecommendations([
+      rec({ title: "붉은 경계에만 컨실러 톡", targetRegion: "볼·코 주변", priority: 0.9 }),
+      rec({ title: "블러셔는 평소의 반만!", targetRegion: "볼", priority: 0.8 }),
+      rec({ title: "unknown-a", targetRegion: "라벨A", priority: 0.7 }),
+      rec({ title: "unknown-b", targetRegion: "라벨B", priority: 0.6 }),
+    ]);
+    // 볼 중복과 라벨만 다른 unknown 중복이 각각 하나로 접힌다.
+    expect([...legacy.now, ...legacy.later].map((r) => r.title))
+      .toEqual(["붉은 경계에만 컨실러 톡", "unknown-a"]);
+  });
+
+  test("카테고리가 많아도 fashion이 탈락하지 않고 제외 설정은 유지된다", () => {
+    const rec = (over: Record<string, unknown>) => ({
+      category: "makeup", title: "x", targetRegion: "x", reason: "x",
+      instructions: ["x"], expectedVisualEffect: "x",
+      estimatedTimeSeconds: 30, confidence: 0.5, priority: 0.5, ...over,
+    }) as Parameters<typeof tierRecommendations>[0][number];
+    const recs = [
+      rec({ category: "hair", title: "hair", regionId: "hair", actionId: "tuckHair", priority: 0.95 }),
+      rec({ category: "brow", title: "brow", regionId: "brow", actionId: "combBrow", priority: 0.9 }),
+      rec({ category: "grooming", title: "grooming", regionId: "jaw", actionId: "blotGloss", priority: 0.85 }),
+      rec({ category: "makeup", title: "makeup", regionId: "eye", actionId: "liftLashes", priority: 0.8 }),
+      rec({ category: "lip", title: "lip", regionId: "lip", actionId: "lipTone", priority: 0.75 }),
+      rec({ category: "skin", title: "skin", regionId: "skin", actionId: "conceal", priority: 0.7 }),
+      rec({ category: "fashion", title: "fashion", regionId: "outfit", actionId: "outfitContrast", priority: 0.1 }),
+    ];
+    const { now, later } = tierRecommendations(recs);
+    expect(now.length + later.length).toBe(5);
+    expect([...now, ...later].map((r) => r.category)).toContain("fashion");
+    const profile = {
+      genderPreference: "unspecified" as const, preferredVibes: [],
+      preferredCategories: [], excludedCategories: ["fashion"],
+      makeupPreference: "unspecified" as const, availableTimeSeconds: null,
+      onboardingDone: false, categoryFeedback: {},
+    };
+    const excluded = tierRecommendations(recs, profile);
+    expect([...excluded.now, ...excluded.later].map((r) => r.category))
+      .not.toContain("fashion");
+    expect(excluded.now.length + excluded.later.length).toBeLessThanOrEqual(5);
+  });
+
   test("스키마 검증은 잘못된 hex·category를 거부한다", () => {
     const advice = buildLocalAdvice(features(), colors(), user);
     const bad = JSON.parse(JSON.stringify(advice)) as Record<string, unknown>;

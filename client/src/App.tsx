@@ -82,10 +82,15 @@ import { excludedActionCategories } from "../../server/src/shared/contentPolicy"
 import {
   reliableVerdictCapture,
   verdictTextFor,
-  verdictPoolFor,
+  verdictPhotoPremisesFor,
   verdictState,
   type VerdictGender,
 } from "../../server/src/shared/verdict";
+import {
+  guestNewCheckDecision,
+  guestReconciliation,
+  type GuestReconcileRequest,
+} from "./guestTrial";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
 import { CATEGORY_LABELS, CATEGORY_WEIGHTS, METRIC_REGISTRY, VNEXT_REFERENCE_SCORE, type VNextAggregateResult } from "../../server/src/shared/scoringVNext";
 import {
@@ -581,21 +586,40 @@ export function App() {
   }, [guestSession]);
   const signup = useRef<HTMLDialogElement>(null);
   const [automaticSignup, setAutomaticSignup] = useState(false);
-  const openSignup = useCallback(() => {
-    setAutomaticSignup(false);
-    signup.current?.showModal();
+  // showModal 성공 여부를 반환한다. TrialEnd는 성공한 경우에만 표시
+  // 완료를 기록하고, 실패하면 기록 없이 재시도할 수 있다.
+  const showSignup = useCallback((automatic: boolean): boolean => {
+    const dialog = signup.current;
+    if (!dialog) return false;
+    if (dialog.open) return true;
+    try {
+      setAutomaticSignup(automatic);
+      dialog.showModal();
+      return dialog.open;
+    } catch {
+      return false;
+    }
   }, []);
-  const showTrialSignup = useCallback(() => {
-    setAutomaticSignup(true);
-    signup.current?.showModal();
-  }, []);
+  const openSignup = useCallback(() => { showSignup(false); }, [showSignup]);
+  const showTrialSignup = useCallback(() => showSignup(true), [showSignup]);
+  // 65초 UI 대기가 먼저 끝난 게스트 요청의 경계 화해 상태. 서버 terminal
+  // 확인은 기존 guestStatus polling을 재사용하고 Luna를 다시 호출하지 않는다.
+  const [guestReconcile, setGuestReconcile] = useState<GuestReconcileRequest | null>(null);
   const trial = useQuery({
     queryKey: ["guestStatus"],
     enabled: guestSession || !!trialBinding,
     queryFn: ({ signal }) => guestApi.guestStatus({ binding: trialBinding }, { signal }),
     retry: false,
     gcTime: 0,
-    refetchInterval: query => query.state.data?.state === "running" ? 3000 : false,
+    refetchInterval: query => {
+      const state = query.state.data?.state;
+      if (state === "running") return 3000;
+      // 경계 완료 대기 중에는 available/uncertain/completed(복원본 없음)도
+      // 같은 guestStatus 조회로 terminal을 확인한다.
+      if (guestReconcile && Date.now() < guestReconcile.pollUntil &&
+          (state !== "completed" || !query.state.data?.recovered)) return 3000;
+      return false;
+    },
   });
   const data = useQuery({
     queryKey: ["checks"],
@@ -812,17 +836,27 @@ export function App() {
   const [genderSheetOpen, setGenderSheetOpen] = useState(false);
   const pendingCheckRef = useRef<(() => void) | null>(null);
   const blockNewCheck = useCallback(() => {
-    if (!guestSession) return false;
-    if (trial.data?.state === "completed") {
+    // Owner Decision B: 소비 후에는 Rule 재촬영·사진 재선택·AI 신규
+    // 분석을 모두 막는다. 동일 결과 열람·복원은 이 게이트를 거치지 않는다.
+    const decision = guestNewCheckDecision({
+      guest: guestSession,
+      state: trial.isError ? null : trial.data?.state,
+      adviceRunning: !!adviceRequest.current,
+      reconciling: !!guestReconcile?.awaitingBoundary &&
+        Date.now() < guestReconcile.pollUntil,
+    });
+    if (decision === "allow") return false;
+    if (decision === "signup") {
       openSignup();
-      return true;
-    }
-    if (trial.data?.state === "running" || adviceRequest.current) {
+    } else if (decision === "running") {
       toast("AI 분석 중이에요. 홈에서 결과를 확인할 수 있어요.");
-      return true;
+    } else {
+      void trial.refetch();
+      toast("무료 체험 상태를 확인하고 있어요. 잠시 후 다시 눌러주세요.");
     }
-    return false;
-  }, [guestSession, trial.data?.state, openSignup, toast]);
+    return true;
+  }, [guestSession, trial.data?.state, trial.isError, trial.refetch,
+    guestReconcile, openSignup, toast]);
   const requireGender = useCallback(
     (action: () => void) => {
       if (blockNewCheck()) return;
@@ -1053,6 +1087,7 @@ export function App() {
       },
     ) => {
       if (blockNewCheck()) return;
+      if (guestSession) setGuestReconcile(null);
       const source: CheckSource = opts?.source ?? "camera";
       const isPhoto = source === "photo-library";
       let canvas = canvasIn;
@@ -2421,6 +2456,7 @@ export function App() {
   };
   const clearAiResults = useCallback(() => {
     withdrawalEpoch.current++;
+    setGuestReconcile(null);
     setComparisonEpoch(withdrawalEpoch.current);
     cancelAdvice();
     refreshedSnapshot.current = null;
@@ -2459,8 +2495,11 @@ export function App() {
     }
   }, [clearAiResults, clearTrialResult, guestSession, trial.data?.state]);
   const restoreTrial = () => {
-    if (!recovered || !trial.data?.measurementId || (trial.data.expiresAt ?? 0) <= Date.now()) return;
+    if (!recovered || !trial.data?.measurementId ||
+        recovered.check.measurementId !== trial.data.measurementId ||
+        (trial.data.expiresAt ?? 0) <= Date.now()) return;
     cancelAdvice();
+    setGuestReconcile(null);
     setContent(null);
     setSession({
       result: fromRecord(recovered.check), measurementId: trial.data.measurementId,
@@ -2475,10 +2514,11 @@ export function App() {
     if (!trial.data?.expiresAt) return;
     const timer = window.setTimeout(() => {
       queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev => prev && ({ ...prev, recovered: null, expiresAt: null }));
+      setGuestReconcile(prev => prev?.measurementId === trial.data?.measurementId ? null : prev);
       clearTrialResult();
     }, Math.max(0, trial.data.expiresAt - Date.now()));
     return () => window.clearTimeout(timer);
-  }, [clearTrialResult, queryClient, trial.data?.expiresAt]);
+  }, [clearTrialResult, queryClient, trial.data?.expiresAt, trial.data?.measurementId]);
   const handleAiToggle = (next: boolean) => {
     if (withdrawing) return;
     if (guestSession && next) {
@@ -2487,7 +2527,8 @@ export function App() {
         toast("무료 체험 상태를 확인하고 있어요. 잠시 후 다시 눌러주세요.");
         return;
       }
-      if (trial.data.state === "running") {
+      if (trial.data.state === "running" ||
+          (guestReconcile?.awaitingBoundary && Date.now() < guestReconcile.pollUntil)) {
         toast("AI 분석 중이에요. 홈에서 결과를 확인할 수 있어요.");
         return;
       }
@@ -2503,6 +2544,11 @@ export function App() {
     }
     toggleAi(next);
     if (!next) {
+      // 게스트 요청 중 끄면 UI 대기만 끝내고 서버 terminal 화해는 유지한다.
+      if (guestSession && adviceRequest.current) {
+        setGuestReconcile(prev => prev ? { ...prev, awaitingBoundary: true } : prev);
+        void trial.refetch();
+      }
       cancelAdvice();
       setContent(prev => prev?.analysis ? prev : null);
       setVlmFailure(null);
@@ -2511,6 +2557,7 @@ export function App() {
   const withdrawAiConsent = async (trialOnly = guestSession) => {
     if (withdrawal.current || withdrawing) return;
     withdrawal.current = true;
+    if (trialOnly) setGuestReconcile(null);
     setWithdrawing(true);
     if (trialOnly && !guestSession) {
       clearTrialResult();
@@ -2581,10 +2628,9 @@ export function App() {
   const settleFallback = (measurementId: string, error: string) => {
     const current = sessionRef.current;
     if (!current || current.measurementId !== measurementId || settling.current === measurementId) return;
-    if (guestSession && trial.data?.measurementId === measurementId && trial.data.state === "running") {
-      return;
-    }
-    if (!current.saved || !current.result.revision) {
+    // 게스트는 UI 대기를 끝내고 Rule 결과를 먼저 보여준다. 서버가 아직
+    // terminal이 아니면 guestReconcile polling이 완료 결과를 화해한다.
+    if (guestSession || !current.saved || !current.result.revision) {
       setPendingAi(id => id === measurementId ? null : id);
       setContent({ measurementId, busy: false, error, analysis: null });
       return;
@@ -2609,16 +2655,68 @@ export function App() {
       void invalidate();
     });
   };
+  // 경계 완료 화해: pendingAi가 이미 정리됐어도(65초 종료·숨김·오류)
+  // 서버 canonical 완료 결과를 같은 세션에 붙인다. 검증은 guestTrial.ts.
+  useLayoutEffect(() => {
+    if (!guestSession || !session || !trial.data) return;
+    const decision = guestReconciliation({
+      withdrawing: withdrawing || withdrawal.current,
+      consentGeneration: withdrawalEpoch.current,
+      now: Date.now(),
+      sessionMeasurementId: session.measurementId,
+      sessionRevision: session.result.revision,
+      sessionAnalysisKey: session.result.evaluation?.analysisKey,
+      sessionImageSha256: imageHash,
+      trialState: trial.data.state,
+      trialMeasurementId: trial.data.measurementId,
+      trialBinding: trial.data.binding,
+      trialEpoch: trial.data.epoch,
+      expiresAt: trial.data.expiresAt,
+      recovered: recovered ? {
+        measurementId: recovered.check.measurementId,
+        revision: recovered.check.revision,
+        score: recovered.check.score,
+        evaluation: recovered.check.evaluation ? {
+          measurementId: recovered.check.evaluation.measurementId,
+          analysisKey: recovered.check.evaluation.analysisKey,
+          score: recovered.check.evaluation.score,
+          scoringFinalScore: recovered.check.evaluation.scoring?.finalScore,
+          imageSha256: recovered.check.evaluation.imageSha256,
+          visionImageSha256: recovered.check.evaluation.visionImageSha256,
+        } : null,
+      } : null,
+      request: guestReconcile,
+    });
+    if (decision.attach && recovered) {
+      cancelAdvice();
+      setSession(prev => prev?.measurementId === session.measurementId &&
+          !prev.result.evaluation?.analysisKey
+        ? { ...prev, result: fromRecord(recovered.check) } : prev);
+      setPendingAi(id => id === session.measurementId ? null : id);
+      setContent(prev => prev?.measurementId === session.measurementId ? null : prev);
+      setGuestReconcile(null);
+      setAiEnabled(false);
+      return;
+    }
+    if (decision.terminal && guestReconcile) {
+      setGuestReconcile(null);
+      setPendingAi(id => id === session.measurementId ? null : id);
+      if (decision.reason !== "already-attached" &&
+          decision.reason !== "confirmed-result-exists") {
+        setContent(prev => prev?.measurementId === session.measurementId &&
+            (prev.busy || prev.error?.includes("도착하면 자동으로"))
+          ? { measurementId: session.measurementId, busy: false,
+              error: "기본 분석을 확인하고 있어요.", analysis: null }
+          : prev);
+      }
+    }
+  }, [guestSession, session, trial.data, recovered, guestReconcile,
+    withdrawing, imageHash, cancelAdvice]);
   useLayoutEffect(() => {
     if (!pendingAi || busy || withdrawing) return;
     if (session?.saveError && session.pendingSave?.visionConsent && !session.stylingOnly) return;
     if (!waiting || !session || session.result.score == null || session.result.status === "retake" ||
         session.result.evaluation?.analysisKey) {
-      setPendingAi(null);
-      return;
-    }
-    if (guestSession && trial.data?.measurementId === pendingAi && trial.data.state === "completed" && recovered) {
-      setSession(prev => prev?.measurementId === pendingAi ? { ...prev, result: fromRecord(recovered.check) } : prev);
       setPendingAi(null);
       return;
     }
@@ -2663,13 +2761,26 @@ export function App() {
       setContent(prev => prev?.busy ? null : prev);
     };
     const hide = () => {
-      if (guestSession && adviceRequest.current) setAiEnabled(false);
+      if (guestSession && adviceRequest.current) {
+        setAiEnabled(false);
+        setGuestReconcile(prev => prev ? { ...prev, awaitingBoundary: true } : prev);
+      }
       setPageSuspended(true);
       leave();
     };
     const show = () => {
       setPageSuspended(false);
       void invalidate();
+      // 숨김 중 경계 완료된 결과도 새로고침 없이 화해한다.
+      if (guestSession || trialBinding) void trial.refetch();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && (guestSession || trialBinding)) {
+        void trial.refetch();
+      }
+    };
+    const onOnline = () => {
+      if (guestSession || trialBinding) void trial.refetch();
     };
     const syncConsent = (event: StorageEvent) => {
       if (trialBinding && (event.key === "oemo-guest-withdraw" || event.key === null)) {
@@ -2703,10 +2814,14 @@ export function App() {
     };
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", show);
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("storage", syncConsent);
     return () => {
       window.removeEventListener("pagehide", hide);
       window.removeEventListener("pageshow", show);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("storage", syncConsent);
     };
   }, [available, aiOn, cancelAdvice, clearAiResults, clearTrialResult, guestSession, invalidate, queryClient, trialBinding, trial.refetch]);
@@ -2738,13 +2853,35 @@ export function App() {
       adviceRequest.current = controller;
       const { signal } = controller;
       const startedAt = performance.now();
+      if (guestSession && trial.data && snapshotInput?.imageSha256) {
+        const now = Date.now();
+        setGuestReconcile({
+          measurementId,
+          binding: trial.data.binding,
+          epoch: trial.data.epoch,
+          imageSha256: imageHash ?? snapshotInput.imageSha256,
+          consentGeneration: withdrawalEpoch.current,
+          startedAt: now,
+          // 서버 총시간 상한(최대 120초)보다 길게 terminal을 확인한다.
+          pollUntil: now + 180_000,
+          awaitingBoundary: false,
+        });
+      }
       const deadline = window.setTimeout(() => {
         if (adviceRequest.current !== controller || sessionRef.current?.measurementId !== measurementId) return;
         cancelAdvice();
-        settleFallback(measurementId, "AI 분석 시간이 초과됐어요.");
         if (guestSession) {
+          // UI 대기 종료 != 서버 terminal. polling 화해를 계속한다.
+          setGuestReconcile(prev => prev?.measurementId === measurementId
+            ? { ...prev, awaitingBoundary: true,
+                pollUntil: Math.max(prev.pollUntil, Date.now() + 60_000) }
+            : prev);
+          settleFallback(measurementId,
+            "AI 분석 시간이 초과됐어요. 결과가 도착하면 자동으로 보여드려요.");
           setAiEnabled(false);
           void trial.refetch();
+        } else {
+          settleFallback(measurementId, "AI 분석 시간이 초과됐어요.");
         }
       }, 65_000);
       signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
@@ -2833,6 +2970,7 @@ export function App() {
           }
           adviceRequest.current = null;
           setPendingAi(null);
+          if (guestSession) setGuestReconcile(null);
           window.clearTimeout(deadline);
           setContent({
             measurementId, busy: false, analysis: response.analysis, error: null,
@@ -2886,11 +3024,13 @@ export function App() {
   const aiNote = !visionConfigured
     ? "지금은 AI 맞춤 분석을 준비 중이에요"
     : guestSession && !aiOn
-      ? trial.data?.state === "available"
-        ? "첫 AI 분석 무료 · 켜면 외부 AI에 사진 한 장을 보내는 데 동의해요."
-        : trial.data?.state === "running" ? "AI 분석 중이에요."
-          : trial.data ? "새 분석은 회원가입 또는 로그인 후 이용할 수 있어요."
-            : "무료 체험 상태를 확인해주세요. 규칙 점수는 언제든 무료예요."
+      ? guestReconcile?.awaitingBoundary && Date.now() < guestReconcile.pollUntil
+        ? "AI 분석 결과를 확인하고 있어요. 도착하면 자동으로 보여드려요."
+        : trial.data?.state === "available"
+          ? "첫 AI 분석 무료 · 켜면 외부 AI에 사진 한 장을 보내는 데 동의해요."
+          : trial.data?.state === "running" ? "AI 분석 중이에요."
+            : trial.data ? "새 분석은 회원가입 또는 로그인 후 이용할 수 있어요."
+              : "무료 체험 상태를 확인하고 있어요. 확인 후 새 분석을 이용할 수 있어요."
       : aiOn
         ? "켜짐 · AI 평가와 숨은 느좋력을 함께 분석해요"
         : "AI 맞춤 없이 점수만 빠르게 확인해요";
@@ -2967,7 +3107,7 @@ export function App() {
   const verdictPhoto = display?.score != null && !waiting && !busy
     ? verdictPhotoFor(display.score, display.measurementId, verdictGender, {
         reliableCapture,
-        hasObservation: verdictPoolFor(display.score, verdictGender, sharedAdvice.analysis, profile).length > 0,
+        premises: verdictPhotoPremisesFor(sharedAdvice.analysis, profile),
         showLowMeme: state?.showLowMeme ?? false,
       })
     : null;
@@ -3672,11 +3812,12 @@ export function App() {
           {display.score != null && !guestSession && display.measurementId && (viewingRecord || session?.saved) && (
             <ChallengeCard key={`challenge-${display.measurementId}-${display.revision}`} score={display.score} measurementId={display.measurementId} onShare={() => { setShareOpen(true); resultRef.current?.scrollIntoView({ block: "start" }); }} />
           )}
-          {guestSession && resultActive && !waiting && !sharedAdvice.busy &&
-            trial.data?.state === "completed" && trial.data.measurementId === display.measurementId &&
-            display.score != null && display.measurementId && sharedAdvice.analysis &&
-            sharedAdvice.analysis.status !== "unassessable" && (
-              <TrialEnd key={`trial-end-${display.measurementId}`} id={display.measurementId} onReach={showTrialSignup} />
+          {guestSession && trial.data?.state === "completed" &&
+            trial.data.measurementId === display.measurementId && display.measurementId && (
+              <TrialEnd key={`trial-end-${display.measurementId}`} id={display.measurementId}
+                ready={resultActive && !waiting && !sharedAdvice.busy && display.score != null &&
+                  !!sharedAdvice.analysis && sharedAdvice.analysis.status !== "unassessable"}
+                onReach={showTrialSignup} />
             )}
         </>
       )}

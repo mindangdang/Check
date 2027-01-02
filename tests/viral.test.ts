@@ -468,6 +468,94 @@ describe("content-1.5.0 통합 추천", () => {
     expect(readStoredContent(saved)?.analysis).toMatchObject({ facts: raw.analysis.facts });
   });
 
+  test("P1-03 · 1.5 저장본의 신규 충돌 쌍은 원본 그대로 복원하고 projection에서만 제한한다", () => {
+    const raw = materializeContent(lunaProviderSchema.parse({ ...input, analysis: {
+      ...input.analysis, recommendations: [],
+    } }));
+    const saved = validateNewContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } }, { features: {}, metrics: {} }, [], null)!;
+    for (const pair of [["straight", "arch"], ["cover", "alignedFrame"]] as const) {
+      const stored = structuredClone(saved) as typeof saved & { analysis: { facts?: unknown } };
+      stored.analysis.facts = pair.map(id => ({ id, confidence: "high" }));
+      stored.analysis.currentStyle.evidence = pair.map(id => faceFacts[id].observation);
+      // 신규 입력·캐시 경계는 현재 충돌 규칙으로 거부한다.
+      expect(validateContentResult(stored)).toBeNull();
+      expect(validateNewContent(stored, { features: {}, metrics: {} }, [], null)).toBeNull();
+      // 저장 당시 계약으로 원본·점수·provenance를 바꾸지 않고 복원한다.
+      const restored = readStoredContent(stored)!;
+      expect(restored.analysis).toEqual(stored.analysis);
+      expect(restored.experimental).toEqual(stored.experimental);
+      // 현재 노출 정책은 표시 복사본에서만 양쪽 관찰과 근거 문장을 제한한다.
+      const projected = projectContent(restored, null);
+      expect(projected.analysis).toMatchObject({ facts: [] });
+      expect(projected.analysis.currentStyle.evidence).toEqual([]);
+      expect(projected.experimental).toEqual(stored.experimental);
+    }
+    // 저장 당시에도 상충이던 쌍은 복구하지 않는다.
+    const legacyConflict = structuredClone(saved) as typeof saved & { analysis: { facts?: unknown } };
+    legacyConflict.analysis.facts = [{ id: "eyeUp", confidence: "high" }, { id: "eyeDown", confidence: "high" }];
+    expect(readStoredContent(legacyConflict)).toBeNull();
+    // 신규 provider 입력의 충돌 관찰은 부분 구제에서 양쪽 모두 제외한다.
+    const provider = { ...input, analysis: { ...input.analysis, recommendations: [],
+      facts: [{ id: "straight", confidence: "high" }, { id: "arch", confidence: "high" }] } };
+    expect(lunaProviderSchema.safeParse(provider).success).toBe(false);
+    expect(salvageProviderContent(provider, null)?.analysis.facts).toEqual([]);
+  });
+
+  test("P1-01/02 · 근거 분류는 registry를 따르고 금지 근거는 level·집계에서 차단한다", () => {
+    // 프롬프트대로 고른 허용 근거는 문장 키워드 주제와 달라도 level을 유지한다.
+    for (const [key, evidence] of [
+      ["harmony", faceFacts.forehead.observation],
+      ["harmony", faceFacts.lipPale.observation],
+      ["styling", faceFacts.earrings.observation],
+      ["vibe", faceFacts.style.observation],
+      ["styling", faceFacts.mood.observation],
+      // 중심축 관찰의 코끝 랜드마크 언급은 코끝 판단이 아니다.
+      ["harmony", faceFacts.axis.observation],
+    ] as const) {
+      const salvaged = salvageLunaContent({ ...input, experimental: { categories: {
+        ...input.experimental.categories, [key]: { level: 6, scope: key, evidence },
+      } } })!;
+      expect(salvaged.experimental.categories[key]).toMatchObject({ level: 6, scope: key, evidence });
+    }
+    // 금지 차원과 다른 카테고리로 분류된 등록 근거는 level을 만들지 않는다.
+    for (const [key, evidence] of [
+      ["harmony", faceFacts.tip.observation],
+      ["harmony", faceFacts.philtrum.observation],
+      ["harmony", faceFacts.browGap.observation],
+      ["harmony", faceFacts.longFace.observation],
+      ["harmony", "코끝이 둥글어 보여."],
+      ["skin", faceFacts.arch.observation],
+    ] as const) {
+      const salvaged = salvageLunaContent({ ...input, experimental: { categories: {
+        ...input.experimental.categories, [key]: { level: 6, scope: key, evidence },
+      } } })!;
+      expect(salvaged.experimental.categories[key]).toMatchObject({
+        level: null, scope: "mixed", evidence: "판단 근거가 부족해요.",
+      });
+    }
+    // 1.5 저장본의 금지 근거 level은 원본을 보존해 복원하고 projection과
+    // 신규 집계에서만 점수 연결을 끊는다.
+    const raw = materializeContent(lunaProviderSchema.parse({ ...input, analysis: {
+      ...input.analysis, recommendations: [],
+    } }));
+    const saved = validateNewContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } }, { features: {}, metrics: {} }, [], null)!;
+    const stored = structuredClone(saved);
+    stored.experimental!.categories.harmony = {
+      level: 3, scope: "harmony", evidence: faceFacts.longFace.observation, improvement: null,
+    };
+    expect(validateNewContent(stored, { features: {}, metrics: {} }, [], null)).toBeNull();
+    const restored = readStoredContent(stored)!;
+    expect(restored.experimental?.categories.harmony.level).toBe(3);
+    expect(projectContent(restored, null).experimental?.categories.harmony).toMatchObject({
+      level: null, scope: "mixed", evidence: "판단 근거가 부족해요.",
+    });
+    const scored = scoreContent({ score: 65 } as Parameters<typeof scoreContent>[0], stored, "test", "test");
+    expect(scored.scored?.categoryScores.harmony).toBeNull();
+    expect(scored.scored?.complete).toBe(false);
+  });
+
   test("W4 · 측정과 사진 상태가 뒷받침하는 행동만 부분 구제·통합·저장·복원한다", () => {
     const context = { snapshotId: "m", modelVersion: "test", metrics: {}, features: {}, limitations: [],
       faceSpans: { upper: 0.3, middle: 0.4, lower: 0.3 } };

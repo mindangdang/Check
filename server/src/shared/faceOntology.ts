@@ -109,6 +109,95 @@ export const observationList = z.array(observationSchema).max(12).refine(items =
 });
 export const glareObservation = factSchema.extend({ id: z.literal("glare") });
 
+/* ---------- 점수 근거 canonical registry ----------
+ * vibe/harmony/styling/skin 근거 분류의 단일 출처다. Luna 프롬프트의
+ * 후보 목록, 공급자 schema의 observationRef enum, 근거 선택, 주제 검증,
+ * level 확정, 최종 집계가 모두 이 registry를 참조한다. 관찰 문장의
+ * 키워드 주제 검사가 이 분류를 뒤집지 않는다.
+ *
+ * 권한은 분리한다: 모든 관찰은 관찰·노출할 수 있고, 등록 행동이 있는
+ * 관찰은 스타일링 추천 근거가 될 수 있지만, 점수 반영은 score에 열거된
+ * 카테고리에서만 허용한다. 코끝(tip)·인중(philtrum)·눈썹-눈 거리
+ * (browGap/browSpace)·긴 얼굴형(longFace, 같은 가로세로 차원의
+ * wideFace 포함)과 측정 관찰(middle)은 어떤 카테고리의 점수 근거도
+ * 될 수 없다. 관계 해석도 점수 근거가 아니며, 금지 관찰을 포함한
+ * 관계로 간접 연결하지 않는다. */
+export const SCORE_CATEGORIES = ["harmony", "skin", "styling", "vibe"] as const;
+export type ScoreCategory = (typeof SCORE_CATEGORIES)[number];
+
+const scoreByRegion: Record<Region, readonly ScoreCategory[]> = {
+  face_proportion: ["harmony"],
+  face_shape: ["harmony"],
+  forehead: ["harmony"],
+  eyebrows: ["harmony"],
+  eyes: ["harmony"],
+  periocular: ["harmony"],
+  nose: ["harmony"],
+  cheeks: ["harmony"],
+  lips_philtrum: ["harmony"],
+  jaw_chin: ["harmony"],
+  skin: ["skin"],
+  hair: ["styling"],
+  grooming_makeup: ["styling"],
+  fashion_accessories: ["styling"],
+  overall_aesthetic: ["styling", "vibe"],
+};
+
+// 관찰·인상·스타일링 추천은 허용하되 점수 반영만 차단하는 관찰이다.
+export const scoreExcludedObservations = [
+  "middle", "tip", "philtrum", "browGap", "browSpace", "longFace", "wideFace",
+] as const satisfies readonly ObservationId[];
+const scoreExcluded = new Set<ObservationId>(scoreExcludedObservations);
+
+export interface ObservationPermissions {
+  /** 사진 관찰로 선택할 수 있다. */
+  observe: boolean;
+  /** 관찰·인상 문장을 노출할 수 있다. 잘된 점/개선 여지 라벨은 별도다. */
+  expose: boolean;
+  /** 등록 행동이 있어 스타일링 추천 근거가 될 수 있다. */
+  recommend: boolean;
+  /** level을 뒷받침할 수 있는 점수 카테고리. 빈 배열이면 점수 반영 금지. */
+  score: readonly ScoreCategory[];
+}
+
+export const observationPermissions = Object.fromEntries(
+  (Object.keys(states) as ObservationId[]).map(id => {
+    const fact: Fact = faceFacts[id];
+    return [id, {
+      observe: true,
+      expose: true,
+      recommend: !!fact.action,
+      score: scoreExcluded.has(id) ? [] : scoreByRegion[states[id][0]],
+    } satisfies ObservationPermissions];
+  }),
+) as Record<ObservationId, ObservationPermissions>;
+
+export function scoreCategoriesFor(id: ObservationId): readonly ScoreCategory[] {
+  return observationPermissions[id].score;
+}
+export function canScore(id: ObservationId, key: ScoreCategory): boolean {
+  return scoreCategoriesFor(id).includes(key);
+}
+export const scoreCandidates = Object.fromEntries(
+  SCORE_CATEGORIES.map(key => [key,
+    (Object.keys(states) as ObservationId[]).filter(id => canScore(id, key))]),
+) as Record<ScoreCategory, ObservationId[]>;
+
+// 등록 관찰 문장 → ID. 자유 문장 근거가 등록 관찰과 정확히 같으면
+// 키워드 주제가 아니라 registry 분류로 판정한다.
+const observationIdByText = new Map<string, ObservationId>(
+  (Object.keys(states) as ObservationId[]).map(id => [faceFacts[id].observation, id]),
+);
+export function registeredObservationId(text: string): ObservationId | undefined {
+  return observationIdByText.get(text);
+}
+
+// 프롬프트의 카테고리별 후보와 금지 지시는 registry에서 생성한다.
+export const scoreGuide = [
+  ...SCORE_CATEGORIES.map(key => `${key} 근거 ID: ${scoreCandidates[key].join(",")}`),
+  `점수 근거 금지 ID(관찰·스타일링 추천만 가능): ${scoreExcludedObservations.join(",")}`,
+].join("\n");
+
 export function resolveObservation(item: Observation, spans?: FaceSpans) {
   const { id, confidence } = item;
   const [region, feature, observedState] = states[id];
@@ -155,6 +244,13 @@ export const relationList = z.array(relationId).max(3).refine(items => new Set(i
 export function groundedRelations(ids: RelationId[], observations: Observation[]) {
   const high = new Set(observations.filter(item => item.confidence === "high").map(item => item.id));
   return ids.filter(id => interpretations[id].observationRefs.every(ref => high.has(ref)));
+}
+// 관계 해석은 점수 근거가 아니다. 금지·측정 관찰을 포함한 관계는
+// 해석 노출과 무관하게 어떤 카테고리의 level도 뒷받침할 수 없다.
+export function relationScoreCategories(id: RelationId): readonly ScoreCategory[] {
+  const refs = interpretations[id].observationRefs;
+  if (refs.some(ref => scoreExcluded.has(ref))) return [];
+  return SCORE_CATEGORIES.filter(key => refs.every(ref => canScore(ref, key)));
 }
 
 export const ontologyGuide = [
