@@ -454,19 +454,16 @@ describe("PR #43 audit fixes: declaration transcription", () => {
     ]);
   });
 
-  test("BROW-03 mean ratio 없음, 다른 비율 평균은 양측 참조 선언 유지", () => {
-    const brow03Mean = featureDef("BROW-03")!.components
-      .find((c) => c.key === "peak_position_mean")!;
-    expect(brow03Mean.ratio).toBeUndefined();
+  test("비율 평균 mean은 ratio 선언 없음 (operand는 양측 참조, registry 1.2.0)", () => {
     for (const [featureId, key] of [
-      ["EYE-01", "ear_mean"], ["EYE-03", "iris_exposure_mean"],
-      ["HAIR-03", "side_coverage_mean"],
+      ["BROW-03", "peak_position_mean"], ["EYE-01", "ear_mean"],
+      ["EYE-03", "iris_exposure_mean"], ["HAIR-03", "side_coverage_mean"],
     ] as const) {
       expect(featureDef(featureId)!.components.find((c) => c.key === key)!.ratio)
-        .toBeDefined();
+        .toBeUndefined();
     }
     expect(featureDef("EYE-06")!.components
-      .find((c) => c.key === "gaze_offset_mean")!.ratioByElement).toBeDefined();
+      .find((c) => c.key === "gaze_offset_mean")!.ratioByElement).toBeUndefined();
   });
 
   test("PROP-01 share_trichion SEG→GEO 복원, BLOCKED 유지", () => {
@@ -689,10 +686,12 @@ describe("PR #43 audit P1-3: normal supplied paths stay open", () => {
     const def = defOf(id);
     return valued(id, {
       vector: [dx, dy],
-      ratioOperandsByElement: [dx, dy].map((value, i) => ({
-        numerator: { ...def.ratioByElement![i]!.numerator, value },
-        denominator: { ...def.ratioByElement![i]!.denominator, value: 1 },
-      })),
+      ratioOperandsByElement: def.ratioByElement
+        ? [dx, dy].map((value, i) => ({
+            numerator: { ...def.ratioByElement![i]!.numerator, value },
+            denominator: { ...def.ratioByElement![i]!.denominator, value: 1 },
+          }))
+        : null,
     });
   }
 

@@ -17,8 +17,6 @@
 //   이 모듈은 기기 내 순수 함수이며 운영 경로에서 아직 import하지 않는다.
 //
 // 값 생성 금지: SKIN-01.undertone_direction(파생 미선언 BLOCKED),
-// ratio 선언이 유지된 mean 3개(ear_mean·HAIR-03 mean·EYE-06 mean —
-// operand 기록 선언 부재로 BLOCKED, Registry 패치 필요),
 // SHAPE-05.membership, SHAPE-04, B군 34, 조건 미충족 CONDITIONAL/BLOCKED,
 // externalRef 3개, 모든 Graph edge (PR-3 소유). 이들은 조립 층이 명시적
 // 결측으로 채우며, undertone_direction만 생산자가 결측을 명시 공급한다.
@@ -700,19 +698,11 @@ class Producer {
 
   /**
    * mean component 생산 (§3.2: 양쪽 valued일 때만, 각도는 원형 평균).
-   *
-   * ratio/ratioByElement 선언이 유지된 mean(ear_mean, HAIR-03 mean,
-   * EYE-06 mean)은 BLOCKED다: 산술평균 값과 실제 원천 operand의
-   * value=분자/분모 항등식을 동시에 만족하는 operand 기록이 선언에
-   * 없어, 역산한 분자는 label의 원천량이 아니다 (독립 감사 P1-1).
-   * Registry 패치로 선언을 정리하기 전에는 값을 만들지 않는다.
+   * 비율 평균 mean은 operand가 양측 component 참조라 단일 operand 쌍을
+   * 기록하지 않는다 (registry 1.2.0, BROW-03 mean과 동일 인코딩).
    */
   mean(id: string): void {
     const def = this.def(id);
-    if (def.ratio || def.ratioByElement) {
-      this.missing(id, "input_absent");
-      return;
-    }
     const aggregation = def.aggregation!;
     const featureId = id.slice(0, id.indexOf("."));
     const sideIds = aggregation.sourceKeys.map((key) => `${featureId}.${key}`);

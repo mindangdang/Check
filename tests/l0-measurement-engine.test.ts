@@ -141,7 +141,7 @@ describe("L0 PR-2 측정 엔진 — 정상 경로", () => {
     expect(output.normalization.faceWInIed).toBeCloseTo(2.2, 6);
   });
 
-  test("A군 72개 valued, BLOCKED 4개 결측 (undertone + ratio mean 3개)", () => {
+  test("A군 75개 valued, undertone_direction만 BLOCKED 결측", () => {
     const aFeatures = FEATURE_DEFS.filter(
       (feature) => feature.activation.group === "A",
     );
@@ -155,15 +155,12 @@ describe("L0 PR-2 측정 엔진 — 정상 경로", () => {
         expect(obs.qualityFlags).toContain("reliability_uncalibrated");
       }
     }
-    expect(valuedCount).toBe(72);
-    for (const id of [
-      "EYE-01.ear_mean",
-      "HAIR-03.side_coverage_mean",
-      "EYE-06.gaze_offset_mean",
-    ]) {
-      expect(component(output, id).value).toBeNull();
-      expect(component(output, id).vector).toBeNull();
-    }
+    expect(valuedCount).toBe(75);
+    // 비율 평균 mean: operand는 양측 참조라 단일 operand 쌍이 없다.
+    expect(valued(output, "EYE-01.ear_mean").value).toBeCloseTo(0.32, 6);
+    expect(valued(output, "EYE-01.ear_mean").numerator).toBeNull();
+    expect(valued(output, "HAIR-03.side_coverage_mean").value).toBe(0);
+    expect(valued(output, "EYE-06.gaze_offset_mean").vector![0]).toBeCloseTo(0, 9);
     const undertone = component(output, "SKIN-01.undertone_direction");
     expect(undertone.value).toBeNull();
     expect(undertone.vector).toBeNull();
