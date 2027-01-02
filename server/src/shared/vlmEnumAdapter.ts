@@ -347,7 +347,9 @@ export interface VlmGraphInputRef {
 export const VLM_GRAPH_INPUT_REFS: readonly VlmGraphInputRef[] = EDGE_DEFS
   .map((edge) => {
     const vlmInputs = edge.inputs.flatMap((input) => {
-      if (input.kind !== "component") return [];
+      // gating_enum 입력(coverage_fraction E18–E23 등)은 부재 판정 전용이라
+      // E25–E29 enum 관계 입력과 구분한다.
+      if (input.kind !== "component" || input.role !== "primary") return [];
       const feature = featureDef(input.ref.featureId);
       const def = componentDef(input.ref);
       return feature?.activation.group === "B" && def && isVlmLabelComponent(def)
