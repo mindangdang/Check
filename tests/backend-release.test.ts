@@ -4,6 +4,7 @@
 // production env validation, health/readiness, Evaluation 제한.
 
 import { describe, expect, mock, test } from "bun:test";
+import { faceAnalysis } from "./fixtures/faceAnalysis";
 import { Database } from "bun:sqlite";
 import { execFileSync } from "node:child_process";
 import {
@@ -24,6 +25,7 @@ mock.module("@hatch/space-sdk", () =>
 );
 const { createApp } = await import("../standalone/app");
 const { Actions } = await import("../server/src/actions");
+const { guestActions } = await import("../standalone/guest");
 import { openUserDb, userDbFileName } from "../standalone/db";
 import { UserDbLimitError } from "../standalone/db-shared";
 import {
@@ -242,6 +244,79 @@ function saveArgs(overrides: Record<string, unknown> = {}): any {
 
 
 describe("SEC-05/RT-03 Vision", () => {
+  test("게스트 첫 체험은 단일 호출로 확정하고 복원·재전송·다른 측정에서 추가 호출하지 않는다", async () => {
+    const { db } = openUserDb(mkdtempSync(join(tmpdir(), "oemo-guest-")), migrationsDir, "guest-test");
+    const binding = "b".repeat(64);
+    const measurementId = "measure-guest-0001";
+    const image = { dataBase64: "/9j/" + "x".repeat(200), mimeType: "image/jpeg" };
+    const imageSha256 = sha256Hex(Uint8Array.from(atob(image.dataBase64), c => c.charCodeAt(0)));
+    const input = saveArgs({ measurementId, imageSha256, faceSpans: { upper: 0.3, middle: 0.4, lower: 0.3 },
+      captureConditions: {
+        faceCount: 1, rollDeg: 0, yawDeg: 0, pitchDeg: 0, faceWidthRatio: 0.58, faceWidthPx: 420,
+        clipped: false, meanFaceL: 58, overFrac: 0.02, shadowDiff: 4, blurRatio: 0.04,
+        occlusion: 0.15, earMean: 0.3, mouthOpen: 0.1, hasColorRoi: true, inputSource: "photo",
+        landmarkStability: 0.9, clipRatio: 0,
+      },
+    });
+    const args = guestActions.guestAnalyze.request.parse({ binding, epoch: 0, consent: true, input, image });
+    const response = faceAnalysis();
+    const { facts, relations } = response.analysis;
+    // PostgreSQL RPC와 공급자만 대역으로 두고 실제 체험 핸들러, 채점, 검증, 복원을 실행한다.
+    let ticket: any;
+    let display: object;
+    let calls = 0;
+    let state = "available";
+    const ctx = {
+      viewer: { isOwner: true, museId: "guest-test" }, db: () => db, invalidateQueries: () => {},
+      postgres: {
+        guest: { binding }, guestEpoch: () => 0,
+        guestStatus: async () => ({ state, epoch: 0, measurementId, settled: ticket?.settled,
+          ruleMeasurementId: measurementId, ruleImageSha256: imageSha256,
+          ruleVisionImageSha256: null }),
+        issue: async (_id: string, payloadHash: string, evaluation: object, revision: number | null) => {
+          ticket = { id: "test-ticket", payloadHash, revision, evaluation, settled: ticket?.settled };
+          return ticket.id;
+        },
+        preview: async () => ticket,
+        setGuestDisplay: (value: object) => { display = value; },
+        claim: async () => {
+          expect(state).toBe("available");
+          state = "running";
+          return { key: "content:" + measurementId, claim: "test" };
+        },
+        finish: async (_reservation: object, result: object) => {
+          expect(state).toBe("running");
+          ticket.settled = { ...result, display };
+          state = "completed";
+          return null;
+        },
+      },
+      inference: {
+        modelIdentity: "gpt-6-luna",
+        complete: async (_prompt: string, options: any) => {
+          expect(options.maxAttempts).toBe(1);
+          await options.beforeDispatch();
+          calls++;
+          return options.schema.parse(response);
+        },
+      },
+    } as any;
+    const first = await guestActions.guestAnalyze.handler(ctx, args);
+    expect(first.evaluation?.scoring).toMatchObject({
+      scoringMode: "hybrid", appliedWeights: { rule: 0.3, vlm: 0.7 }, vlmScore: 70,
+    });
+    expect(first.analysis).toMatchObject({ facts, relations, recommendations: ["hair", "brow", "lip", "glasses"].map(region => ({ region })) });
+    const restored = await guestActions.guestStatus.handler(ctx, { binding });
+    expect(restored.recovered?.analysis).toEqual(first.analysis!);
+    expect(restored.recovered?.categories).toEqual(first.experimental?.categories);
+    expect(restored.recovered?.check.score).toEqual(first.evaluation?.score);
+    expect((await guestActions.guestAnalyze.handler(ctx, args)).cached).toBe(true);
+    await expect(guestActions.guestAnalyze.handler(ctx, { ...args, input: {
+      ...args.input, measurementId: "measure-guest-0002",
+    } })).rejects.toThrow("TRIAL_USED");
+    expect(calls).toBe(1);
+  });
+
   test("measurementId는 필수다", () => {
     const parsed = Actions.analyzeContent.request.safeParse({
       consent: true,
@@ -334,24 +409,16 @@ describe("SEC-05/RT-03 Vision", () => {
       viewer: { isOwner: true, museId: "vision-user" }, db: () => db, invalidateQueries: () => {},
       inference: {
         modelIdentity: "gpt-6-luna",
-        complete: async () => {
+        complete: async (_prompt: string, options: any) => {
           calls++;
           started();
           await gate;
-          const evidence = "눈썹과 안경 윗선이 나란해 보여.";
-          return {
-            analysis: {
-              schemaVersion: "content-1.5.0", status: "assessable", recommendations: [],
-              currentStyle: { styleIds: [], evidence: [] }, styleRecommendations: [], tags: [], limitations: [],
-              cameraAnalysis: { verdict: "no_major_issue", observations: [], recommendations: [], limitations: [] },
-            },
-            experimental: { categories: {
-              harmony: { level: 7, evidence, scope: "harmony" },
-              skin: { level: 9, evidence: "양 볼의 피부 톤이 고르게 보여.", scope: "skin" },
-              styling: { level: 7, evidence, scope: "styling" },
-              vibe: { level: 7, evidence, scope: "mixed" },
-            } },
-          };
+          const response = faceAnalysis();
+          response.analysis.facts = response.analysis.facts.filter(f => ["arch", "even", "style", "mood"].includes(f.id));
+          response.analysis.recommendations = [];
+          response.analysis.relations = [];
+          response.experimental.categories.skin.level = 9;
+          return options.schema.parse(response);
         },
       },
     } as any;

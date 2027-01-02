@@ -71,8 +71,17 @@ export function evaluationStore(viewer: { museId: string }, env: Env, vision: Vi
     async open() { state = await rpc<State>(guest ? "guest_context" : "context", {}); },
     guestStatus: () => rpc<{
       state: Status | "available"; epoch: number; measurementId?: string;
+      ruleMeasurementId?: string | null;
+      ruleImageSha256?: string | null;
+      ruleVisionImageSha256?: string | null;
       expiresAt?: number; settled?: unknown;
     }>("guest_status", {}),
+    // Rule 결과 표시 전 서버 원자 claim. measurementId와 사진 해시만
+    // 보내며 사진·특징·점수는 전송·저장하지 않는다.
+    guestRuleClaim: (measurementId: string,
+      imageSha256: string | null, visionImageSha256: string | null) =>
+      rpc<{ measurementId: string; epoch: number }>("guest_rule_claim",
+        { measurementId, imageSha256, visionImageSha256, epoch: state.epoch }),
     guestWithdraw: () => rpc("guest_withdraw", {}),
     guestEpoch: () => state.epoch,
     preview: (measurementId: string, ticket?: string) =>

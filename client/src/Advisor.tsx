@@ -1,5 +1,6 @@
-import { longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
-import { faceFacts, type Fact } from "../../server/src/shared/faceFacts";
+import { compareSpans, longerMiddle, type FaceSpans } from "../../server/src/shared/faceGeometry";
+import { faceRegions, groundedRelations, interpretations, observationList, relationId, resolveObservation } from "../../server/src/shared/faceOntology";
+import { faceFacts, factFor, type Fact } from "../../server/src/shared/faceFacts";
 import { allowedStep } from "../../server/src/shared/styleActions";
 import { cardEvidence, userEvidence, userLimitation, captureTips } from "../../server/src/shared/userEvidence";
 // 숨은 느좋력 카드의 추천과 로컬 폴백. 피드백은 기존 카테고리 기준으로 전송한다.
@@ -15,7 +16,7 @@ import {
 } from "../../server/src/shared/contentPolicy";
 import type { SharedAdvice } from "./Viral";
 import {
-  DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey, displayableCard,
+  FACE_CONTENT_VERSION, DUPLICATE_METHOD_TEXT, EXCLUDED_METHOD_TEXT, methodSignature, allowedRecommendation, recommendationKey, displayableCard,
   pickPhrase, recommendationsFor, sanitizeColorHex, type StoredAnalysis, type ContentRegion, type InsightRegion,
 } from "../../server/src/shared/viral";
 import {
@@ -62,12 +63,6 @@ function feedbackCategoryFor(fix: { category?: string; region?: string }): strin
 const isColorHex = (v: string | null | undefined): v is string =>
   typeof v === "string" && /^#[0-9a-fA-F]{6}$/.test(v);
 
-function timeLabel(sec: number | null | undefined): string {
-  if (sec == null || !Number.isFinite(sec)) return "";
-  if (sec < 60 || sec % 60 !== 0) return `${Math.round(sec)}초`;
-  return `${Math.round(sec / 60)}분`;
-}
-
 function evidencePct(rec: PersonalizedRecommendation): number | null {
   const v =
     typeof rec.evidenceConfidence === "number" &&
@@ -93,17 +88,73 @@ const regionLabels: Record<ContentRegion | InsightRegion, string> = {
   glasses: "안경", neck: "목선", outfit: "착장", overall: "전체 스타일", capture: "촬영",
 };
 
-function AdviceHeading({ label, title, seconds, later }: {
+export function FaceDetails({ analysis, spans }: { analysis: SharedAdvice["analysis"]; spans?: FaceSpans }) {
+  const comparison = compareSpans(spans);
+  const measured = comparison?.text;
+  const observations = analysis && "facts" in analysis && analysis.status !== "unassessable"
+    ? (analysis.facts ?? []).filter(({ id }) => id !== "middle" && id !== "glare")
+    : [];
+  const face = analysis?.schemaVersion === FACE_CONTENT_VERSION ? analysis : null;
+  const verified = observationList.safeParse(face?.facts).data?.filter(item => resolveObservation(item, spans)) ?? [];
+  const relations = groundedRelations(face?.relations ?? [], verified);
+  const extra = analysis && "recommendations" in analysis && analysis.status !== "unassessable"
+    ? [...new Set(analysis.currentStyle.evidence)].filter(text =>
+        userEvidence(text) && !observations.some(({ id }) => faceFacts[id].observation === text) &&
+        !analysis.recommendations.some(item => item.observation === text))
+    : [];
+  if (!measured && !observations.length && !extra.length) return null;
+  const middle = comparison?.kind === "middle";
+  const similar = comparison?.kind === "similar";
+  return <section className="face-details">
+    <h3>세부 얼굴 분석</h3>
+    {measured && <div className="cause">
+      <b className="cause-name">얼굴 비율</b>
+      <p className="evidence"><b>측정</b> {measured}</p>
+      <p className="evidence"><b>인상</b> {middle ? faceFacts.middle.impression : similar
+        ? "세 구간의 여백이 고르게 느껴져." : "구간별 여백의 차이가 눈에 들어와."}</p>
+      {/* 중안부 측정은 사실 관찰·인상·스타일링까지만 허용한다.
+          잘된 점/개선 여지 라벨은 등급 연결이라 붙이지 않는다. */}
+      <p className="evidence">
+        {!middle && <b className="hr-point" data-point={similar ? "잘된 점" : "개선 여지"}>{similar ? "잘된 점" : "개선 여지"}</b>}
+        {middle ? "앞머리와 옆머리의 볼륨에 따라 세로선이 다르게 보여." : similar ? "얼굴의 세로선이 균형 있게 이어져." : "헤어 볼륨의 위치에 따라 구간별 여백이 다르게 보여."}
+      </p>
+    </div>}
+    {observations.map(({ id, confidence }) => {
+      const item = verified.find(f => f.id === id);
+      const detail = item && resolveObservation(item, spans);
+      return <Detail key={id} text={faceFacts[id].observation} fact={faceFacts[id]}
+        label={detail && faceRegions[detail.region][0]} uncertain={confidence === "medium"} />;
+    })}
+    {relations.length > 0 && <div className="cause face-relations">
+      <b className="cause-name">부위별 특징이 어우러지는 모습</b>
+      {relations.map(id => <p key={id} className="evidence">
+        <b>{interpretations[id].regions.map(region => faceRegions[region][0]).join(" · ")}</b>
+        {" "}{interpretations[id].visualImpression}
+      </p>)}
+    </div>}
+    {extra.map(text => <Detail key={text} text={text} fact={factFor(text)} />)}
+  </section>;
+}
+
+function Detail({ text, fact, uncertain, label }: { text: string; fact?: Fact; uncertain?: boolean; label?: string }) {
+  const point = fact?.point;
+  return <div className="cause">
+    {fact && <b className="cause-name">{label ?? regionLabels[fact.region]}</b>}
+    <p className="evidence"><b>{uncertain ? "사진 관찰 · 추정" : "사진 관찰"}</b> {text}</p>
+    {fact?.impression && <p className="evidence"><b>인상</b> {fact.impression}</p>}
+    {point && <p className="evidence"><b className="hr-point" data-point={point[0]}>{point[0]}</b>{point[1]}</p>}
+  </div>;
+}
+
+function AdviceHeading({ label, title, later }: {
   label: string;
   title?: string;
-  seconds?: number | null;
   later?: boolean;
 }) {
   return <header className="hr-advice-head">
     <div className="hr-advice-meta">
       <span>{label}</span>
-      {later ? <span>평소 스타일링</span> : title && seconds != null &&
-        <span className="hr-advice-time">{timeLabel(seconds)}</span>}
+      {later && <span>평소 스타일링</span>}
     </div>
     {title && <h4>{title}</h4>}
   </header>;
@@ -150,7 +201,7 @@ function RecommendationCard({
   return (
     <article className="advice-rec hr-advice-item">
       <AdviceHeading label={rec.targetRegion || recommendationCategoryLabel(rec.category)}
-        title={rec.title} seconds={rec.estimatedTimeSeconds} later={later} />
+        title={rec.title} later={later} />
       <div className="hr-advice-txt">
       {userEvidence(rec.observation) && !rec.reason?.includes(rec.observation!) && <p>{rec.observation}</p>}
       {rec.personalizationReason ? (
@@ -261,7 +312,10 @@ export function StyleAdvice({
         (item.id !== "middle" || longerMiddle(faceSpans))).map(item => faceFacts[item.id])
     : [];
   const displayed = new Set([...scoreEvidence, reaction?.evidence].map(text => normalizeActionText(text ?? "")));
-  const remaining = facts.filter(fact => fact.region !== "capture" &&
+  const relations = aiAnalysis?.schemaVersion === FACE_CONTENT_VERSION
+    ? groundedRelations(aiAnalysis.relations ?? [], observationList.safeParse(aiAnalysis.facts).data ?? [])
+    : [];
+  const remaining = aiAnalysis?.schemaVersion === FACE_CONTENT_VERSION ? [] : facts.filter(fact => fact.region !== "capture" &&
     !displayed.has(normalizeActionText(fact.observation)) && !shown.has(normalizeActionText(fact.observation)));
   const keepDetail = (text: string | null | undefined): text is string =>
     !!text && !!userEvidence(text) && !shown.has(normalizeActionText(text));
@@ -283,7 +337,7 @@ export function StyleAdvice({
         : 0,
   }));
   const { now, later } = tierRecommendations(
-    recommendations as AdviceRecommendation[],
+    recommendations as AdviceRecommendation[], profile,
   ) as {
     now: PersonalizedRecommendation[];
     later: PersonalizedRecommendation[];
@@ -313,15 +367,17 @@ export function StyleAdvice({
         };
         const observation = unique(f.observation) && !displayed.has(normalizeActionText(f.observation));
         const fact = facts.find(item => item.observation === f.observation && item.region === f.region);
+        const ref = "interpretationRef" in f && relationId.safeParse(f.interpretationRef).data;
+        const impression = ref && relations.includes(ref) ? interpretations[ref].visualImpression : fact?.impression;
         const steps = f.steps.filter(unique);
         const effect = [f.reason, f.expectedVisualEffect].filter(unique).join(" ");
         return (
           <article key={f.key} className="advice-rec hr-advice-item">
             <AdviceHeading label={f.region ? regionLabels[f.region] : recommendationCategoryLabel(f.category ?? "스타일")}
-              title={f.title} seconds={f.estimatedSeconds} later={f.later} />
+              title={f.title} later={f.later} />
             <div className="hr-advice-txt">
               {observation && <p>{f.observation}</p>}
-              {fact?.impression && <p>인상 · {fact.impression}</p>}
+              {impression && <p>인상 · {impression}</p>}
               {steps.length === 1 ? <p>{steps[0]}</p> : steps.length > 1 &&
                 <ol className="advice-steps">{steps.map(step => <li key={step}>{step}</li>)}</ol>}
               {effect && <p className="advice-effect">{effect}</p>}
@@ -362,7 +418,7 @@ export function StyleAdvice({
           .filter(keepDetail);
         if (!title && !details.length) return null;
         return <article key={u.feature + "-" + i} className="advice-rec hr-advice-item">
-          <AdviceHeading label={u.region ? regionLabels[u.region] : "스타일"} title={title} seconds={title ? u.estimatedSeconds : null} />
+          <AdviceHeading label={u.region ? regionLabels[u.region] : "스타일"} title={title} />
           <div className="hr-advice-txt">
             {details.map(text => <p key={text}>{text}</p>)}
           </div>

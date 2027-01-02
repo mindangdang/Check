@@ -1,7 +1,7 @@
-import { hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
+import { FACE_CONTENT_VERSION, hasEvidenceText, recommendationsFor, type ContentAnalysis, type ContentRegion, type InsightRegion } from "./viral";
 import { isUnsafeText, normalizeActionText } from "./contentPolicy";
 import { STYLE_REACTIONS } from "./tone";
-import { faceFacts, factList, type Fact, type FactId } from "./faceFacts";
+import { faceConflicts, faceFacts, factList, type Fact, type FactId } from "./faceFacts";
 import type { StylingProfile } from "./advisor";
 import { excludedActionCategories } from "./contentPolicy";
 import { CONFIG } from "./scoring";
@@ -111,9 +111,18 @@ function eligibleFacts(analysis: ContentAnalysis | null | undefined, profile?: S
   if (!analysis || !("facts" in analysis) || analysis.status === "unassessable" ||
       analysis.cameraAnalysis.verdict === "insufficient_evidence") return [];
   const excluded = excludedActionCategories(profile ?? null);
-  return (factList.safeParse(analysis.facts).data ?? []).filter(({ id, confidence }) => {
+  const facts = factList.safeParse(analysis.facts).data ?? [];
+  if (analysis.schemaVersion === FACE_CONTENT_VERSION && analysis.cameraAnalysis.verdict === "camera_likely" &&
+      analysis.cameraAnalysis.observationRef && analysis.cameraAnalysis.observations.includes(faceFacts.glare.observation)) {
+    facts.push(analysis.cameraAnalysis.observationRef);
+  }
+  const present = new Set(facts.map(({ id }) => id));
+  return facts.filter(({ id, confidence }) => {
     const { reaction }: Fact = faceFacts[id];
-    return confidence === "high" && reaction && !excluded.has(reaction.category) &&
+    // 상충 관찰이 함께 있으면 신뢰도와 무관하게 전제가 충족되지 않은 것으로 본다.
+    const conflicted = faceConflicts.some(([a, b]) =>
+      (a === id && present.has(b)) || (b === id && present.has(a)));
+    return confidence === "high" && reaction && !conflicted && !excluded.has(reaction.category) &&
       (reaction.category !== "capture" || analysis.cameraAnalysis.verdict === "camera_likely");
   });
 }
@@ -133,6 +142,19 @@ export function verdictPoolFor(
     return reaction?.direction === (band === "85-100" ? "positive" : "negative") && text ? [text] : [];
   });
   return matched.sort();
+}
+
+// 밈 이미지 전제는 문구 풀과 별도로 검증한다. 방향(긍정/부정)으로
+// 접지 않고 검증된 개별 관찰 ID를 그대로 넘긴다. 이미지 registry가
+// 요구하는 premiseFactIds와 직접 일치할 때만 특징 전제형이 열린다.
+// 촬영(조명) 관찰은 외모 전제 근거가 아니며, 결측·저신뢰(medium)·
+// 상충·제외 카테고리는 eligibleFacts에서 이미 걸러진다.
+export function verdictPhotoFactIdsFor(
+  analysis?: ContentAnalysis | null, profile?: StylingProfile | null,
+): string[] {
+  return eligibleFacts(analysis, profile)
+    .filter(({ id }) => (faceFacts[id] as Fact).reaction?.category !== "capture")
+    .map(({ id }) => id);
 }
 
 /** FNV-1a 해시 — 같은 입력이면 항상 같은 인덱스 */

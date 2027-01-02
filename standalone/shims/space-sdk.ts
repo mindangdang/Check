@@ -48,6 +48,8 @@ export interface InferenceOptions<T> {
    * 반환값은 스키마 재검증을 통과해야 하며, 잘린 JSON·거부·필터
    * 응답에는 호출되지 않는다. */
   salvage?: (raw: unknown) => T | null;
+  /** 구제 과정에서 파생된 필드가 있으면 원본과 별도의 엄격한 스키마로 재검증한다. */
+  salvageSchema?: z.ZodType<T>;
 }
 
 export interface Ctx {

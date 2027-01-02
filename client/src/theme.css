@@ -2791,9 +2791,9 @@ body{
 .hr-advice{min-width:0}
 .hr-advice-item{padding:18px 0;border:0;border-bottom:1px solid var(--hr-line);background:none;border-radius:0}
 .hr-advice-item:last-child{border-bottom:0;padding-bottom:4px}
-.hr-advice-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600;color:var(--hr-ink-2)}
-.hr-advice-meta span:first-child,.hr-advice-time{border-radius:99px;padding:4px 9px;background:var(--hr-gray);color:var(--hr-ink)}
-.hr-advice-meta .hr-advice-time{color:#176638;background:#e2f4e7;white-space:nowrap}
+.hr-advice-meta{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--hr-ink-2)}
+.hr-advice-meta span:first-child{border-radius:99px;padding:4px 9px;background:var(--hr-gray);color:var(--hr-ink)}
+
 .hr-advice-head h4{font-size:18px;font-weight:800;letter-spacing:-.02em;line-height:1.45;margin:9px 0 0}
 .hr-advice-txt{min-width:0;margin-top:10px;display:grid;gap:7px;font-size:15px;line-height:1.6}
 .hr-advice-txt p{margin:0}
@@ -2843,12 +2843,8 @@ body{
 .hr-hero-num{margin:0;font-size:76px;font-weight:800;line-height:1.04;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .hr-hero-num small{font-size:26px;font-weight:700;color:var(--hr-ink-2);margin-left:2px;letter-spacing:-.02em}
 .hr-hero-verdict{margin:10px 0 2px;font-size:22px;font-weight:800;line-height:1.4;letter-spacing:-.025em;text-wrap:balance}
-.hr-verdict-photo{margin:0;width:100%;aspect-ratio:4/3;border-radius:26px;overflow:hidden;position:relative;background:var(--hr-gray)}
-.hr-verdict-photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
-.hr-verdict-photo-empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;padding:16px;text-align:center;border:1.5px dashed var(--hr-slot-line);border-radius:26px;background:repeating-linear-gradient(45deg,transparent 0 14px,rgba(128,128,140,.05) 14px 28px)}
-.hr-verdict-photo-empty svg{width:40px;height:40px;color:var(--hr-ink-3)}
-.hr-verdict-photo-empty b{font-size:16px;font-weight:700;letter-spacing:-.02em}
-.hr-verdict-photo-empty small{font-size:12.5px;line-height:1.45;color:var(--hr-ink-2)}
+.hr-verdict-photo{margin:0;width:100%;aspect-ratio:4/3;border-radius:26px;overflow:hidden;position:relative;background:var(--surface)}
+.hr-verdict-photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
 .hr-hero,.hr-num-card{min-width:0;overflow-wrap:anywhere}
 /* 최초 목업 번호 카드 (점수 상세보기/숨은 느좋력) */
 .hr-result .hr-num-card{margin-top:0}
@@ -2858,7 +2854,6 @@ body{
 .hr-num-card{background:var(--hr-glass);backdrop-filter:blur(16px) saturate(1.5);-webkit-backdrop-filter:blur(16px) saturate(1.5);border:1px solid var(--hr-glass-line);border-radius:26px;box-shadow:0 10px 28px -14px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.9);padding:6px 18px}
 .hr-num-head{display:flex;align-items:center;gap:14px;width:100%;min-height:64px;padding:10px 0;background:none;border:0;color:inherit;text-align:left;cursor:pointer;list-style:none}
 .hr-num-head::-webkit-details-marker{display:none}
-.hr-num{flex:none;width:40px;height:40px;border-radius:50%;background:var(--hr-gray);color:var(--hr-ink-2);display:grid;place-items:center;font-size:16px;font-weight:800}
 .hr-num-txt{flex:1;min-width:0;display:block}
 .hr-num-txt b{display:block;font-size:19px;font-weight:800;letter-spacing:-.025em;line-height:1.3}
 .hr-num-txt small{display:block;margin-top:3px;font-size:14px;color:var(--hr-ink-2);font-weight:500;line-height:1.45}
@@ -2895,8 +2890,11 @@ body{
 .result-details .bar{background:var(--hr-gray-2);height:9px}
 .result-details .bar-fill{background:var(--hr-ink)}
 
-.guest-signup{width:min(90%,380px);padding:24px;border:0;border-radius:24px;background:var(--hr-paper);color:var(--hr-ink);text-align:center}
+.guest-signup{width:min(90%,380px);padding:24px;border:0;border-radius:24px;margin:auto;background:var(--surface);color:var(--ink);text-align:center}
 .guest-signup::backdrop{background:rgba(0,0,0,.38)}
-.guest-signup h2{font-size:21px;margin:0}
-.guest-signup p{line-height:1.6;margin:12px 0 20px}
+.face-details h3{margin:24px 0 0;font-size:17px;color:var(--hr-ink)}
+.face-details .cause:first-of-type{margin-top:8px}
+.trial-end{height:1px}
+.guest-signup h2{font-size:21px;margin:0 0 20px}
+.guest-signup p{line-height:1.6;margin:0 0 20px}
 .guest-signup button{display:block;width:100%;min-height:44px}

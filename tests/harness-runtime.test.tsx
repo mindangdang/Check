@@ -158,7 +158,8 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expectSingleCards(true);
     expect(count(".hr-advice-item")).toBe(2);
     expect(count('[aria-label="추천 색상"]')).toBe(1);
-    expect(container.querySelector(".hr-advice-time")?.textContent).toBe("30초");
+    expect(count(".hr-advice-time")).toBe(0);
+    expect(count(".hr-num")).toBe(0);
     expect(container.textContent).toContain("평소 스타일링");
     expect(container.textContent).toContain("셔츠와 잘 어울려.");
     expect(container.textContent).not.toContain("앞머리 정리");
@@ -171,7 +172,8 @@ describe("런타임 하네스: 결과 화면 DOM 개수 계약", () => {
     expect(count(".hr-advice-item")).toBe(1);
     expect(container.textContent).not.toContain("0.91");
     expect(container.textContent).not.toContain("볼에 색을 입혀");
-    expect(container.querySelector(".hr-advice-time")?.textContent).toBe("30초");
+    expect(count(".hr-advice-time")).toBe(0);
+    expect(count(".hr-num")).toBe(0);
     const unknown = { ...first, estimatedSeconds: null };
     await render(<ResultScreen saved shared={advice({ analysis: { ...current, recommendations: [unknown] } })} />);
     expect(count(".hr-advice-item")).toBe(1);

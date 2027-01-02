@@ -1111,7 +1111,7 @@ async function completeWithinBudget<T>(
       try {
         const salvaged = options.salvage(unwrapped);
         if (salvaged !== null && salvaged !== undefined) {
-          const revalidated = options.schema.safeParse(salvaged);
+          const revalidated = (options.salvageSchema ?? options.schema).safeParse(salvaged);
           if (revalidated.success) return revalidated.data;
         }
       } catch {

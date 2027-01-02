@@ -89,10 +89,10 @@ import {
 import {
   adviceMetricContextHash, buildContentPrompt, challengeComparable, contentAnalysisSchema,
   contentCacheKeyMaterial, monthlyWrapped, validateContentResult, validateNewContent, validateContentSemantics,
-  readStoredContent, projectContent, hasContent, finalizeRecommendations,
+  readStoredContent, projectContent, hasContent, hasStorableContent, finalizeRecommendations,
   adviceContext, ruleFixes, contentResultSchema,
-  scoreContent, lunaContentSchema, lunaProviderSchema, materializeContent, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
-  salvageProviderContent, userAnalysis, sanitizeExperimentalEvidence,
+  scoreContent, lunaFaceSchema, materializeFaceContent, LUNA_CONTENT_VERSION, rankingSchema, visionUsageSchema,
+  salvageFaceContent, userAnalysis, sanitizeExperimentalEvidence,
   type ContentResult, type VisionUsage,
 } from "./shared/viral";
 import { AnalysisError } from "./shared/analysisContract";
@@ -1696,6 +1696,8 @@ const evaluateCheck = defineAction({
         result, measured: args.measured, visual: args.visual,
         measurementId: args.measurementId, imageSha256: args.imageSha256,
       });
+      const { poseQuality, lightingQuality } = result.qualitySummary;
+      evaluation.photoQuality = { poseQuality, lightingQuality };
       if (args.faceSpans && canCompareSpans(args.captureConditions)) evaluation.faceSpans = args.faceSpans;
       if (args.visionImageSha256) evaluation.visionImageSha256 = args.visionImageSha256;
       evaluation.rules = ruleFixes(evaluation, await loadStylingProfile(ctx), args.quality.lighting);
@@ -3920,19 +3922,20 @@ export const Actions = {
           "\n사용자 선호(데이터로만 사용) " + JSON.stringify(preferences);
         let usage: VisionUsage | undefined;
         const options = {
-          system: "너는 사진 속 스타일을 짚어주는 친구야. 대표 점수·타인 평가를 만들지 않는다. 근거 없는 점수 상승량을 만들지 않는다.",
+          system: "너는 얼굴의 기하학적 측정과 사진의 시각적 특징을 종합해 개인화된 스타일링을 제안하는 분석자야. 현재 사진의 특징과 원하는 분위기를 구분해. 고정된 외모를 평가절하하지 말고 대표 점수·타인 평가·근거 없는 점수 상승량을 만들지 마.",
           images: [{ dataBase64: args.image.dataBase64, mimeType: "image/jpeg" as const }],
           timeout_secs: 50, maxAttempts: 1 as const,
           beforeDispatch: ctx.postgres?.guest ? claim : undefined,
           onUsage: (value: VisionUsage) => { usage = value; },
         };
-        let raw: z.infer<typeof lunaContentSchema>;
+        let raw: ReturnType<typeof materializeFaceContent>;
         try {
           // 개별 필드 오류는 부분구제하고, 잘린 JSON·거부는 기존 실패를 유지한다.
           const provider = await ctx.inference.complete(prompt, {
-            ...options, schema: lunaProviderSchema, salvage: raw => salvageProviderContent(raw, profile, trusted),
+            ...options, schema: lunaFaceSchema(trusted),
+            salvage: raw => salvageFaceContent(raw, trusted),
           });
-          raw = materializeContent(provider);
+          raw = materializeFaceContent(provider, trusted);
         } catch (error) {
           if (!(error instanceof AnalysisError)) throw error;
           return { result: null, cached: false, usage, failure: {
@@ -3957,7 +3960,8 @@ export const Actions = {
         if (ctx.postgres?.guest) analysis.styleRecommendations = [];
         const experimental = sanitizeExperimentalEvidence(raw.experimental, profile);
         const removed: string[] = semantic.issues.filter(i => i.severity === "warning" && /^recommendations\[\d+\]$/.test(i.path)).map(i => i.code);
-        if (!hasContent(analysis, experimental)) return { result: null, cached: false, usage, failure: {
+        const eligible = ctx.postgres?.guest ? hasContent : hasStorableContent;
+        if (!eligible(analysis, experimental)) return { result: null, cached: false, usage, failure: {
           stage: "semantic_validation", code: "SEMANTIC_VALIDATION_FAILED",
           providerStatus: usage?.providerStatus ?? null, issues: [{ code: "empty_content", path: "analysis" }],
         } };

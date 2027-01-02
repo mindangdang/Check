@@ -205,9 +205,11 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "App.tsx", source: app, needle: 'className="hr-hero-verdict">{verdictOf(display)}', count: 1, why: "Owner A — 점수 바로 아래 밈 문구" },
   { file: "App.tsx", source: app, needle: "얼굴 분석 완료 · 스타일 분석 중", count: 1, why: "Owner W2 확정 전 대기 상태" },
   { file: "App.tsx", source: app, needle: "{display.score}<small>점</small>", count: 1, why: "Owner W2 확정 점수 직접 표시" },
-  { file: "App.tsx", source: app, needle: "얼굴 구간 측정 ·", count: 1, why: "Owner W4 검증된 구간 비교" },
+  { file: "Advisor.tsx", source: advisor, needle: "<b>측정</b> {measured}", count: 1, why: "Owner W2 세부 얼굴 분석의 검증된 구간 비교" },
+  { file: "Advisor.tsx", source: advisor, needle: "className=\"cause face-relations\"", count: 1, why: "Owner W6 검증된 부위 간 해석은 세부 얼굴 분석에 한 번 표시" },
   { file: "Advisor.tsx", source: advisor, needle: "remaining.map(fact =>", count: 1, why: "Owner W4 추천과 중복되지 않는 관찰" },
-  { file: "Advisor.tsx", source: advisor, needle: "fact?.impression &&", count: 1, why: "Owner W4 시각적 인상" },
+  { file: "Advisor.tsx", source: advisor, needle: "impression && <p>인상 ·", count: 1, why: "Owner W6 조언의 단일 또는 교차 해석" },
+  { file: "Advisor.tsx", source: advisor, needle: "fact?.impression &&", count: 1, why: "Owner W2 세부 분석의 시각적 인상" },
   { file: "App.tsx", source: app, needle: "rubricLevelTo100(item.level)", count: 1, why: "Owner B — 실제 Luna 항목별 점수" },
   { file: "App.tsx", source: app, needle: "어디서 점수가 오르고 내렸는지", count: 1, why: "박스 1 점수 상세보기" },
   { file: "App.tsx", source: app, needle: "무료 AI 결과 다시 보기", count: 2, why: "Owner 요청에 따라 홈과 새 평가에서 체험 결과 복구" },
@@ -219,8 +221,9 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
   { file: "Advisor.tsx", source: advisor, needle: "const { recommendedStyle } = item", count: 1, why: "Owner C-5 — 박스 3 추천 변화 강조" },
   { file: "Advisor.tsx", source: advisor, needle: "item.stylingMethod :", count: 1, why: "Owner C-5 — 추천 변화 아래에 구체적 손질법 표시" },
   { file: "Advisor.tsx", source: advisor, needle: "f.steps.map", count: 1, why: "Owner D-1 — 박스 3 추천 이유 다음에 실행 단계 표시" },
-  { file: "Advisor.tsx", source: advisor, needle: 'className="hr-advice-time"', count: 1, why: "Owner D-1 — 두 추천 경로에서 제목 옆에 시간 표시" },
   { file: "App.tsx", source: app, needle: "<ViralPanel", count: 1, why: "ViralPanel 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
+  { file: "App.tsx", source: app, needle: "<FaceDetails", count: 1, why: "W2 점수 상세의 세부 얼굴 분석" },
+  { file: "App.tsx", source: app, needle: "<TrialEnd", count: 1, why: "W4 게스트 결과 하단 감지" },
   { file: "App.tsx", source: app, needle: "<ChallengeCard", count: 1, why: "친구 대결 단일 마운트 (key 접두사는 AST·런타임 검사가 담당)" },
   { file: "App.tsx", source: app, needle: "오늘 나 이대로 나가도 됨?", count: 1, why: "Owner W3 홈 핵심 카피" },
   { file: "App.tsx", source: app, needle: "외모정병러를 위한 데일리 외모체크 앱.", count: 1, why: "Owner W3 제품 소개" },
@@ -230,6 +233,9 @@ const REQUIRED: { file: string; source: string; needle: string; count: number; w
 
 // ── Manifest: 삭제 확정 요소 (부활 금지) ─────────────────────────────────
 const FORBIDDEN: { needle: string; why: string }[] = [
+  { needle: 'className="hr-num"', why: "Owner W3-1 카드 번호 삭제" },
+  { needle: "hr-advice-time", why: "Owner W3-1 시간 배지 삭제" },
+  { needle: "hr-verdict-photo-empty", why: "Owner W1 빈 이미지 영역 삭제" },
   { needle: "hr-today-summary", why: "Owner W1 중복 요약 삭제" },
   { needle: "<AdvisorPanel", why: "Owner W3 단일 추천 카드" },
   { needle: "지금 고칠 것 TOP 3", why: "Owner W3 구 카드 삭제" },
@@ -318,7 +324,7 @@ describe("하네스: 결과 화면 순서·간격 계약", () => {
   test("점수/팩폭 사진 → 박스1 → ViralPanel(3) → ChallengeCard 순서", () => {
     const order = [
       'className="hr-hero-verdict"',
-      "className=\"hr-verdict-photo\"",
+      "<VerdictPhoto key={verdictPhoto}",
       "어디서 점수가 오르고 내렸는지",
       "<ViralPanel",
       "<ChallengeCard",

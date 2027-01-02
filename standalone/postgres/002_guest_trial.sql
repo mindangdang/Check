@@ -1,12 +1,72 @@
 -- 001 적용 후 실행. 기존 RPC의 평가 검증, 비용 예약, 완료 처리를 같은 트랜잭션에서 재사용한다.
+-- 003과 적용 순서를 바꿔도, 어느 쪽을 재실행해도 최종 연결은 같다:
+-- public=003 wrapper(있을 때) -> check_private.check_transition_guest002
+-- (이 파일의 게스트 wrapper) -> check_private.check_transition(001 core).
+-- 함수 본문의 표지 문자열로 현재 배치를 분류해 재배치한다. core가
+-- 없거나 중복이면 전체 트랜잭션을 중단한다(fail-closed).
 begin;
 set local search_path = pg_catalog, check_private;
-alter table owners add column guest_until timestamptz, add column trial_key text;
-create index guest_expiry on owners(guest_until) where guest_until is not null;
-alter function public.check_transition(text,text,jsonb) set schema check_private;
+alter table owners add column if not exists guest_until timestamptz,
+  add column if not exists trial_key text;
+create index if not exists guest_expiry on owners(guest_until) where guest_until is not null;
+do $$
+declare
+  slot record;
+  kind text;
+  seen_core int := 0;
+  seen_002 int := 0;
+  seen_003 int := 0;
+begin
+  if exists (select 1 from pg_proc pr join pg_namespace n on n.oid=pr.pronamespace
+      where n.nspname in ('public','check_private')
+        and pr.proname like 'check_transition_tmp_%') then
+    raise exception 'check_transition tmp function exists';
+  end if;
+  for slot in
+    select s.schema_name, s.func_name,
+      pg_get_functiondef(to_regprocedure(
+        s.schema_name || '.' || s.func_name || '(text,text,jsonb)')) as def
+    from (values ('public','check_transition'),
+      ('check_private','check_transition'),
+      ('check_private','check_transition_guest002'))
+      as s(schema_name, func_name)
+    where to_regprocedure(
+      s.schema_name || '.' || s.func_name || '(text,text,jsonb)') is not null
+  loop
+    kind := case
+      when slot.def like '%guest_rule_claim%' then '003'
+      when slot.def like '%guest_context%' then '002'
+      else 'core' end;
+    if kind='core' then seen_core := seen_core + 1;
+    elsif kind='002' then seen_002 := seen_002 + 1;
+    else seen_003 := seen_003 + 1; end if;
+    if kind='002' then
+      -- 이 파일이 새 본문으로 다시 만든다.
+      execute format('drop function %I.%I(text,text,jsonb)',
+        slot.schema_name, slot.func_name);
+    else
+      execute format('alter function %I.%I(text,text,jsonb) rename to %I',
+        slot.schema_name, slot.func_name, 'check_transition_tmp_' || kind);
+      execute format('alter function %I.%I(text,text,jsonb) set schema check_private',
+        slot.schema_name, 'check_transition_tmp_' || kind);
+    end if;
+  end loop;
+  if seen_core <> 1 or seen_002 > 1 or seen_003 > 1 then
+    raise exception 'unexpected check_transition layout core=% 002=% 003=%',
+      seen_core, seen_002, seen_003;
+  end if;
+  if seen_003 = 1 then
+    alter function check_private.check_transition_tmp_003(text,text,jsonb)
+      rename to check_transition;
+    alter function check_private.check_transition(text,text,jsonb)
+      set schema public;
+  end if;
+  alter function check_private.check_transition_tmp_core(text,text,jsonb)
+    rename to check_transition;
+end $$;
 revoke all on function check_private.check_transition(text,text,jsonb) from public, anon, authenticated, service_role;
 
-create function public.check_transition(p_principal text,p_op text,p jsonb) returns jsonb
+create function check_private.check_transition_guest002(p_principal text,p_op text,p jsonb) returns jsonb
 language plpgsql security definer set search_path=pg_catalog,check_private as $$
 declare
   o owners%rowtype;
@@ -113,6 +173,18 @@ begin
     raise exception 'CONFLICT';
   end if;
   return check_private.check_transition(p_principal,p_op,p);
+end $$;
+revoke all on function check_private.check_transition_guest002(text,text,jsonb) from public, anon, authenticated, service_role;
+do $$
+begin
+  -- 003 wrapper가 없으면 게스트 wrapper가 public 진입점이다.
+  if not exists (select 1 from pg_proc pr join pg_namespace n on n.oid=pr.pronamespace
+      where n.nspname='public' and pr.proname='check_transition') then
+    alter function check_private.check_transition_guest002(text,text,jsonb)
+      set schema public;
+    alter function public.check_transition_guest002(text,text,jsonb)
+      rename to check_transition;
+  end if;
 end $$;
 revoke all on function public.check_transition(text,text,jsonb) from public, anon, authenticated;
 grant execute on function public.check_transition(text,text,jsonb) to service_role;
