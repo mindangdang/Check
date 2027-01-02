@@ -3,9 +3,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import {
+  claimGuestRuleRecovering,
   guestNewCheckDecision,
   guestReconciliation,
   guestSignupPopupReady,
+  parseGuestPendingRuleClaim,
+  GUEST_PENDING_RULE_TTL_MS,
   type GuestReconcileRequest,
 } from "../client/src/guestTrial";
 import { trialEndReached } from "../client/src/TrialEnd";
@@ -237,4 +240,84 @@ afterAll(() => {
   for (const [key, value] of savedGlobals) {
     if (value === undefined) delete g[key]; else g[key] = value;
   }
+});
+
+describe("Rule claim 응답 유실 복구", () => {
+  const noSleep = async () => {};
+  const unavailable = () =>
+    Object.assign(new Error("STORAGE_UNAVAILABLE: 기록 저장소를 확인해주세요."),
+      { code: "STORAGE_UNAVAILABLE" });
+
+  test("커밋 후 응답이 유실돼도 재조회로 확인되면 결과를 표시할 수 있다", async () => {
+    let claims = 0;
+    await claimGuestRuleRecovering({
+      measurementId: "m-1",
+      claim: async () => { claims++; throw unavailable(); },
+      status: async () => ({ ruleMeasurementId: "m-1" }),
+      sleep: noSleep,
+    });
+    expect(claims).toBe(1);
+  });
+
+  test("커밋 전 실패는 같은 measurement로 멱등 재시도한다", async () => {
+    let claims = 0;
+    await claimGuestRuleRecovering({
+      measurementId: "m-1",
+      claim: async () => { if (++claims < 3) throw unavailable(); },
+      status: async () => ({ ruleMeasurementId: null }),
+      sleep: noSleep,
+    });
+    expect(claims).toBe(3);
+  });
+
+  test("확정 거부는 재시도하지 않는다", async () => {
+    let claims = 0;
+    await expect(claimGuestRuleRecovering({
+      measurementId: "m-1",
+      claim: async () => {
+        claims++;
+        throw Object.assign(new Error("TRIAL_USED: 이미 사용했어요."),
+          { code: "TRIAL_USED" });
+      },
+      status: async () => ({ ruleMeasurementId: "m-other" }),
+      sleep: noSleep,
+    })).rejects.toThrow("TRIAL_USED");
+    expect(claims).toBe(1);
+  });
+
+  test("끝내 확인이 안 되면 실패로 남겨 pending 보관 복원에 맡긴다", async () => {
+    let claims = 0;
+    await expect(claimGuestRuleRecovering({
+      measurementId: "m-1",
+      claim: async () => { claims++; throw unavailable(); },
+      status: async () => { throw unavailable(); },
+      attempts: 3,
+      sleep: noSleep,
+    })).rejects.toThrow("STORAGE_UNAVAILABLE");
+    expect(claims).toBe(3);
+  });
+
+  test("pending 보관은 binding·세대·표시 결과 형태와 기한을 검증한다", () => {
+    const now = 1_800_000_000_000;
+    const pending = {
+      measurementId: "m-1", binding: "b".repeat(64), epoch: 2,
+      imageSha256: "1".repeat(64), visionImageSha256: null, savedAt: now,
+      display: {
+        measurementId: "m-1", score: 72, status: "provisional",
+        categories: { puffiness: 50 }, highlights: [],
+        improvementPoints: [], retakeReasons: [],
+      },
+    };
+    expect(parseGuestPendingRuleClaim(JSON.stringify(pending), now))
+      .toMatchObject({ measurementId: "m-1", epoch: 2 });
+    // 표시 결과의 measurement가 다르면 복원하지 않는다.
+    expect(parseGuestPendingRuleClaim(JSON.stringify({
+      ...pending, display: { ...pending.display, measurementId: "m-2" },
+    }), now)).toBeNull();
+    // 게스트 세션 수명을 넘긴 보관은 폐기한다.
+    expect(parseGuestPendingRuleClaim(JSON.stringify(pending),
+      now + GUEST_PENDING_RULE_TTL_MS + 1)).toBeNull();
+    expect(parseGuestPendingRuleClaim("not-json", now)).toBeNull();
+    expect(parseGuestPendingRuleClaim(null, now)).toBeNull();
+  });
 });

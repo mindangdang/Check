@@ -736,6 +736,29 @@ describe("content-1.5.0 통합 추천", () => {
     expect(saved.experimental?.categories.vibe).toEqual(vibe);
   });
 
+  test("P1-01 · level-null limitation 문장은 교체되지 않고 유효한 결과가 거부되지 않는다", () => {
+    const raw = materializeContent(lunaProviderSchema.parse({ ...input, analysis: {
+      ...input.analysis, recommendations: [],
+    } }));
+    const saved = validateNewContent({ ...raw, analysis: { ...raw.analysis, status: "partial" },
+      ranking: { generated: 0, selected: 0, rules: 0, removed: [] } },
+      { features: {}, metrics: {} }, [], null)!;
+    const limited = structuredClone(saved);
+    limited.experimental!.categories.skin = {
+      level: null, scope: "mixed", evidence: "조명 약함", improvement: null,
+    };
+    // projection이 limitation 문장을 바꾸면 저장 경계의 동일성 검사에서
+    // 유효한 Luna 결과 전체가 거부된다. 문장은 그대로 보존돼야 한다.
+    for (const guest of [false, true]) {
+      expect(projectContent(limited, null, guest).experimental?.categories.skin)
+        .toMatchObject({ level: null, scope: "mixed", evidence: "조명 약함" });
+    }
+    expect(validateNewContent(limited, { features: {}, metrics: {} }, [], null))
+      .not.toBeNull();
+    expect(readStoredContent(limited)?.experimental?.categories.skin.evidence)
+      .toBe("조명 약함");
+  });
+
   test("Rule 측정 근거는 확인한 지표로 설명하고 실행 시간은 보존한다", () => {
     const metric = { score: 60, reliability: 0.9, status: "available", visibility: "observed" };
     const snapshot = {

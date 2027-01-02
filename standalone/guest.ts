@@ -32,6 +32,8 @@ const trialStatus = consentContext.extend({
   state: z.enum(["available", "running", "completed", "cancelled", "uncertain", "failed"]),
   measurementId: z.string().nullish(),
   ruleMeasurementId: z.string().nullish(),
+  ruleImageSha256: z.string().nullish(),
+  ruleVisionImageSha256: z.string().nullish(),
   expiresAt: z.number().nullish(),
   recovered: z.object({
     check,
@@ -84,14 +86,23 @@ export const guestActions = {
   }),
   guestClaimRule: defineAction({
     description: "게스트 전체 서비스 1회의 Rule 소비를 서버에 원자적으로 기록",
-    request: consentContext.extend({ measurementId: z.string().min(1).max(128) }).strict(),
+    // 사진 자체가 아니라 해시만 바인딩한다. 같은 measurement의 AI
+    // 업그레이드는 이 해시와 일치하는 사진만 허용된다. 해시 없는
+    // claim(구 로컬 기록 이관 등)은 소비만 기록하고 AI 업그레이드는
+    // 바인딩을 확인할 수 없어 차단한다(fail-closed).
+    request: consentContext.extend({
+      measurementId: z.string().min(1).max(128),
+      imageSha256: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
+      visionImageSha256: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
+    }).strict(),
     response: z.object({ measurementId: z.string(), epoch: z.number().int().nonnegative() }),
     async handler(ctx, args) {
       const db = store(ctx);
       if (args.binding !== db.guest!.binding || args.epoch !== db.guestEpoch()) {
         throw new Error("SNAPSHOT_CHANGED: 체험 세션이나 동의가 변경됐어요.");
       }
-      return db.guestRuleClaim(args.measurementId);
+      return db.guestRuleClaim(args.measurementId,
+        args.imageSha256 ?? null, args.visionImageSha256 ?? null);
     },
   }),
   guestWithdraw: defineAction({
@@ -116,6 +127,16 @@ export const guestActions = {
       }
       const trial = await db.guestStatus();
       if (trial.ruleMeasurementId && trial.ruleMeasurementId !== args.input.measurementId) {
+        throw new Error("TRIAL_USED: 무료 체험을 이미 사용했어요.");
+      }
+      // Rule claim에 바인딩된 사진 해시와 다른 사진은 같은
+      // measurementId를 붙여도 AI 업그레이드로 허용하지 않는다.
+      // 원자적 최종 판정은 SQL(003)의 owners 잠금 아래 검사가 담당하고,
+      // 여기는 공급자 호출 전 조기 차단이다.
+      if (trial.ruleMeasurementId === args.input.measurementId &&
+          (trial.ruleImageSha256 !== args.input.imageSha256 ||
+            (trial.ruleVisionImageSha256 ?? null) !==
+              (args.input.visionImageSha256 ?? null))) {
         throw new Error("TRIAL_USED: 무료 체험을 이미 사용했어요.");
       }
       if (trial.state !== "available") {

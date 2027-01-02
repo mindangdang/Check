@@ -192,3 +192,108 @@ export function guestReconciliation(input: {
   }
   return { attach: true, terminal: true, reason: "completed" };
 }
+
+/**
+ * Rule claim 응답 유실 복구. 서버 claim은 같은 measurementId·같은 사진
+ * 해시에 대해 멱등하므로, 모호한 실패(네트워크·저장소 응답 유실)에서는
+ * 같은 claim을 재시도하고, 재시도 사이에는 guestStatus 재조회로 이미
+ * 커밋됐는지 확인한다. 커밋이 확인되면 응답을 받지 못했어도 결과를
+ * 표시할 수 있다. 확정 거부(TRIAL_USED·동의 세대 변경·해시 충돌)는
+ * 재시도하지 않는다.
+ */
+const TERMINAL_CLAIM_CODES = new Set([
+  "TRIAL_USED", "SNAPSHOT_CHANGED", "IDEMPOTENCY_CONFLICT", "FORBIDDEN",
+]);
+
+export function guestClaimErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string" && code) return code;
+  return error instanceof Error ? error.message.split(":")[0] ?? "" : "";
+}
+
+export async function claimGuestRuleRecovering(input: {
+  measurementId: string;
+  claim: () => Promise<unknown>;
+  status: () => Promise<{ ruleMeasurementId?: string | null } | null | undefined>;
+  attempts?: number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<void> {
+  const attempts = input.attempts ?? 4;
+  const sleep = input.sleep ?? ((ms: number) =>
+    new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      await input.claim();
+      return;
+    } catch (error) {
+      lastError = error;
+      if (TERMINAL_CLAIM_CODES.has(guestClaimErrorCode(error))) throw error;
+      // 응답만 유실되고 커밋됐을 수 있다. 재조회로 확인되면 성공이다.
+      const current = await input.status().catch(() => null);
+      if (current?.ruleMeasurementId === input.measurementId) return;
+      if (attempt + 1 < attempts) await sleep(700 * 2 ** attempt);
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * claim 확정 전 표시 대기 결과의 기기 내 보관. 응답 유실·탭 종료로
+ * 소비만 확정되고 결과를 영영 못 보는 경로를 막는다. 사진·이미지
+ * 데이터는 보관하지 않고 표시용 결과와 사진 해시만 남긴다. 복원은
+ * 서버 ruleMeasurementId·binding·동의 세대가 모두 일치할 때만 하며,
+ * 표시 후·철회 시·다른 측정이 소비된 경우 폐기한다. 보관 기한은
+ * 게스트 세션 수명(90일)과 같다.
+ */
+export const GUEST_PENDING_RULE_KEY = "oemo-guest-rule-pending";
+export const GUEST_PENDING_RULE_TTL_MS = 90 * 86400_000;
+
+export interface GuestPendingRuleClaim {
+  measurementId: string;
+  binding: string;
+  epoch: number;
+  imageSha256: string | null;
+  visionImageSha256: string | null;
+  savedAt: number;
+  display: Record<string, unknown>;
+}
+
+const HEX64 = /^[a-f0-9]{64}$/;
+
+export function parseGuestPendingRuleClaim(
+  raw: string | null | undefined,
+  now: number,
+): GuestPendingRuleClaim | null {
+  if (!raw) return null;
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { return null; }
+  if (!value || typeof value !== "object") return null;
+  const pending = value as Record<string, unknown>;
+  const hash = (v: unknown) => v === null || (typeof v === "string" && HEX64.test(v));
+  const display = pending.display;
+  if (typeof pending.measurementId !== "string" ||
+      pending.measurementId.length < 1 || pending.measurementId.length > 128 ||
+      typeof pending.binding !== "string" || !HEX64.test(pending.binding) ||
+      typeof pending.epoch !== "number" || !Number.isInteger(pending.epoch) ||
+      pending.epoch < 0 ||
+      !hash(pending.imageSha256) || !hash(pending.visionImageSha256) ||
+      typeof pending.savedAt !== "number" || !Number.isFinite(pending.savedAt) ||
+      pending.savedAt > now || now - pending.savedAt > GUEST_PENDING_RULE_TTL_MS ||
+      !display || typeof display !== "object" || Array.isArray(display)) {
+    return null;
+  }
+  const shown = display as Record<string, unknown>;
+  const stringArray = (v: unknown) =>
+    Array.isArray(v) && v.every(item => typeof item === "string");
+  if (shown.measurementId !== pending.measurementId ||
+      typeof shown.score !== "number" || !Number.isFinite(shown.score) ||
+      typeof shown.status !== "string" ||
+      !shown.categories || typeof shown.categories !== "object" ||
+      Array.isArray(shown.categories) ||
+      !stringArray(shown.highlights) || !stringArray(shown.improvementPoints) ||
+      !stringArray(shown.retakeReasons)) {
+    return null;
+  }
+  return pending as unknown as GuestPendingRuleClaim;
+}

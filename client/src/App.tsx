@@ -87,9 +87,13 @@ import {
   type VerdictGender,
 } from "../../server/src/shared/verdict";
 import {
+  claimGuestRuleRecovering,
+  guestClaimErrorCode,
   guestNewCheckDecision,
   guestReconciliation,
   guestSignupPopupReady,
+  parseGuestPendingRuleClaim,
+  GUEST_PENDING_RULE_KEY,
   type GuestReconcileRequest,
 } from "./guestTrial";
 import { selfieForecast } from "../../server/src/shared/selfieForecast";
@@ -643,6 +647,7 @@ export function App() {
     ruleMigrationRef.current = true;
     void guestApi.guestClaimRule({
       binding: trial.data.binding, epoch: trial.data.epoch, measurementId: legacy,
+      imageSha256: null, visionImageSha256: null,
     }).then(() => {
       try { window.localStorage.removeItem("oemo-guest-rule-consumed"); } catch {}
       void trial.refetch();
@@ -1376,14 +1381,31 @@ export function App() {
         }
         if (guestSession && result.score != null) {
           // 결과 표시 전에 서버 원자 claim으로 전체 1회를 소비한다.
-          // measurementId만 전송한다. 실패하면 결과를 보여주지 않는다
-          // (fail-closed): 다른 탭이 먼저 소비했거나 상태를 확인할 수
-          // 없는 경우다. 같은 measurement 재시도는 멱등하게 허용된다.
+          // measurementId와 사진 해시만 전송한다. 확정 거부면 결과를
+          // 보여주지 않는다(fail-closed). 응답 유실처럼 모호한 실패는
+          // 같은 claim 재시도·상태 재조회로 복구하고, 그래도 확인이
+          // 안 되면 표시 대기 결과를 기기에 보관해 재방문 시 서버
+          // 소비 상태와 대조해 복원한다. 소비만 확정되고 결과를 영영
+          // 못 보는 경로를 만들지 않는다.
           const trialNow = trialRef.current;
           try {
             if (!trialNow) throw Object.assign(new Error("체험 상태를 확인해주세요."), { code: "SNAPSHOT_CHANGED" });
-            await guestApi.guestClaimRule({
-              binding: trialNow.binding, epoch: trialNow.epoch, measurementId,
+            try {
+              window.localStorage.setItem(GUEST_PENDING_RULE_KEY, JSON.stringify({
+                measurementId, binding: trialNow.binding, epoch: trialNow.epoch,
+                imageSha256: imageSha256 ?? null,
+                visionImageSha256: visionImageSha256 ?? null,
+                savedAt: Date.now(), display,
+              }));
+            } catch { /* 보관 실패 시에도 재시도·재조회 복구는 유지한다 */ }
+            await claimGuestRuleRecovering({
+              measurementId,
+              claim: () => guestApi.guestClaimRule({
+                binding: trialNow.binding, epoch: trialNow.epoch, measurementId,
+                imageSha256: imageSha256 ?? null,
+                visionImageSha256: visionImageSha256 ?? null,
+              }),
+              status: () => guestApi.guestStatus({}),
             });
           } catch (error) {
             if (seq !== captureSeqRef.current) return;
@@ -1391,16 +1413,29 @@ export function App() {
             setPendingAi(null);
             setScanning(false);
             void trialRefetchRef.current?.();
-            const code = (error as { code?: string } | null)?.code ??
-              (error instanceof Error ? error.message.split(":")[0] : "");
+            const code = guestClaimErrorCode(error);
+            if (code === "TRIAL_USED" || code === "SNAPSHOT_CHANGED" ||
+                code === "IDEMPOTENCY_CONFLICT") {
+              // 확정 거부된 결과는 복원 대상이 아니다.
+              try { window.localStorage.removeItem(GUEST_PENDING_RULE_KEY); } catch {}
+            }
             if (code === "TRIAL_USED") openSignupRef.current();
-            else toast("무료 체험 상태를 확인하지 못했어요. 잠시 후 다시 시도해주세요.");
+            else if (code === "SNAPSHOT_CHANGED" || code === "IDEMPOTENCY_CONFLICT") {
+              toast("무료 체험 상태를 확인하지 못했어요. 잠시 후 다시 시도해주세요.");
+            } else {
+              toast("연결이 불안정해 결과를 보관했어요. 잠시 후 다시 열어주세요.");
+            }
             return;
           }
           if (seq !== captureSeqRef.current) return;
-          try { window.localStorage.removeItem("oemo-guest-rule-consumed"); } catch {}
+          try {
+            window.localStorage.removeItem("oemo-guest-rule-consumed");
+            window.localStorage.removeItem(GUEST_PENDING_RULE_KEY);
+          } catch {}
           queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev =>
-            prev ? { ...prev, ruleMeasurementId: measurementId } : prev);
+            prev ? { ...prev, ruleMeasurementId: measurementId,
+              ruleImageSha256: imageSha256 ?? null,
+              ruleVisionImageSha256: visionImageSha256 ?? null } : prev);
         }
         setSession({
           result: display,
@@ -2573,6 +2608,93 @@ export function App() {
     setResultOpen(true);
     window.scrollTo({ top: 0 });
   };
+  // Rule claim 응답 유실로 표시하지 못한 결과의 복원. 서버 소비 상태와
+  // binding·동의 세대가 일치할 때만 표시하고, 아직 소비가 확인되지
+  // 않았으면 같은 claim을 멱등하게 재시도한다. 사진은 보관하지 않았으므로
+  // AI 업그레이드는 이어갈 수 없고 Rule 결과 열람만 복원한다.
+  const pendingRuleAttemptRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!guestSession || !trial.data || busyRef.current) return;
+    let pending: ReturnType<typeof parseGuestPendingRuleClaim> = null;
+    try {
+      pending = parseGuestPendingRuleClaim(
+        window.localStorage.getItem(GUEST_PENDING_RULE_KEY), Date.now());
+    } catch { return; }
+    if (!pending) return;
+    const clearPending = () => {
+      try { window.localStorage.removeItem(GUEST_PENDING_RULE_KEY); } catch {}
+    };
+    if (pending.binding !== trial.data.binding ||
+        pending.epoch !== trial.data.epoch ||
+        (trial.data.ruleMeasurementId &&
+          trial.data.ruleMeasurementId !== pending.measurementId)) {
+      clearPending();
+      return;
+    }
+    const current = sessionRef.current;
+    if (current?.measurementId === pending.measurementId &&
+        current.result.score != null) {
+      clearPending();
+      return;
+    }
+    if (current && current.result.score != null) return;
+    const attemptKey = `${pending.measurementId}:` +
+      `${trial.data.ruleMeasurementId ?? "unclaimed"}:${trial.dataUpdatedAt}`;
+    if (pendingRuleAttemptRef.current === attemptKey) return;
+    pendingRuleAttemptRef.current = attemptKey;
+    const showPending = () => {
+      clearPending();
+      cancelAdvice();
+      setGuestReconcile(null);
+      setContent(null);
+      setSession({
+        result: {
+          status: "provisional", score: null, visualScore: null,
+          conditionScore: null, confidence: 0,
+          categories: { puffiness: null, skin: null, fatigue: null },
+          contributions: null, baselineDays: 0, highlights: [],
+          improvementPoints: [], visualIndicators: {}, retakeReasons: [],
+          algorithmVersion: CONFIG.algorithmVersion, dateKey: null,
+          alpha: null, components: null, weights: null, legacyScore: null,
+          qualityOk: null, scoreKind: "basic", localScore: null,
+          enhancedScore: null, categoryScores: null, skinSubScores: null,
+          lightingQuality: null, poseQuality: null,
+          ...(pending.display as Partial<DisplayResult>),
+          evaluation: null, measurementId: pending.measurementId,
+        },
+        measurementId: pending.measurementId,
+        imgUrl: "", imageBase64: null, extraction: null, advice: null,
+        saved: false, saveError: null, pendingSave: null, latencyMs: null,
+        ablation: null, stylingOnly: false, featureValues: {},
+        keptExisting: false, awaitingSaveConfirm: false,
+      });
+      setResultOpen(true);
+      queryClient.setQueryData<typeof trial.data>(["guestStatus"], prev =>
+        prev ? { ...prev, ruleMeasurementId: pending.measurementId,
+          ruleImageSha256: pending.imageSha256,
+          ruleVisionImageSha256: pending.visionImageSha256 } : prev);
+    };
+    if (trial.data.ruleMeasurementId === pending.measurementId) {
+      showPending();
+      return;
+    }
+    void claimGuestRuleRecovering({
+      measurementId: pending.measurementId,
+      claim: () => guestApi.guestClaimRule({
+        binding: pending.binding, epoch: pending.epoch,
+        measurementId: pending.measurementId,
+        imageSha256: pending.imageSha256,
+        visionImageSha256: pending.visionImageSha256,
+      }),
+      status: () => guestApi.guestStatus({}),
+    }).then(showPending).catch(error => {
+      const code = guestClaimErrorCode(error);
+      if (code === "TRIAL_USED" || code === "SNAPSHOT_CHANGED" ||
+          code === "IDEMPOTENCY_CONFLICT") clearPending();
+      void trial.refetch();
+    });
+  }, [guestSession, trial.data, trial.dataUpdatedAt, trial.refetch,
+    cancelAdvice, queryClient]);
   useEffect(() => {
     if (!trial.data?.expiresAt) return;
     const timer = window.setTimeout(() => {
@@ -2599,6 +2721,15 @@ export function App() {
           (trial.data.ruleMeasurementId &&
             trial.data.ruleMeasurementId !== sessionRef.current?.measurementId)) {
         openSignup();
+        return;
+      }
+      // 복원된 Rule 결과는 사진이 보관되지 않아 AI 업그레이드를 이어갈
+      // 수 없다. 토글만 켜지고 아무 요청도 나가지 않는 상태를 만들지 않는다.
+      const shown = sessionRef.current;
+      if (shown && shown.result.score != null &&
+          trial.data.ruleMeasurementId === shown.measurementId &&
+          (!shown.imageBase64 || !shown.snapshotInput?.imageSha256)) {
+        toast("복원된 결과는 사진이 없어 AI 분석을 이어갈 수 없어요. 가입 후 새 분석을 이용할 수 있어요.");
         return;
       }
       setContent(null);
@@ -2644,7 +2775,10 @@ export function App() {
         await queryClient.cancelQueries({ queryKey: ["guestStatus"] });
         await guestApi.guestWithdraw({ binding: trial.data.binding });
         queryClient.removeQueries({ queryKey: ["guestStatus"] });
-        try { localStorage.setItem("oemo-guest-withdraw", String(Date.now())); } catch { /* 현재 탭만 갱신 */ }
+        try {
+          localStorage.removeItem(GUEST_PENDING_RULE_KEY);
+          localStorage.setItem("oemo-guest-withdraw", String(Date.now()));
+        } catch { /* 현재 탭만 갱신 */ }
         setConfirmWithdrawal(false);
         toast("AI 동의를 철회하고 무료 분석 결과를 삭제했어요.");
       } catch {
@@ -2862,6 +2996,7 @@ export function App() {
       }
       if (guestSession) {
         if (event.key === "oemo-guest-withdraw" || event.key === null) {
+          try { window.localStorage.removeItem(GUEST_PENDING_RULE_KEY); } catch {}
           setVisionConsent(false);
           setAiEnabled(false);
           clearAiResults();

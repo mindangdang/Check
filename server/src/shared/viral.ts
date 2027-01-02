@@ -1990,7 +1990,8 @@ export function projectContent(result: ContentResult, profile: StylingProfile | 
       // level·improvement·observationRef의 점수 연결만 끊는다.
       const evidenceInvalid = forbiddenScoreEvidence(category.evidence) ||
         (evidenceId !== undefined && rejectedFacts.has(evidenceId)) ||
-        !userEvidence(category.evidence);
+        (!userEvidence(category.evidence) &&
+          !(category.level === null && userLimitation(category.evidence)));
       if (evidenceInvalid || !evidenceScoreAllowed(key, category) ||
           (category.scope !== undefined && category.scope !== key) ||
           !scopeConsistent(key, category.evidence)) {

@@ -270,7 +270,9 @@ describe("SEC-05/RT-03 Vision", () => {
       viewer: { isOwner: true, museId: "guest-test" }, db: () => db, invalidateQueries: () => {},
       postgres: {
         guest: { binding }, guestEpoch: () => 0,
-        guestStatus: async () => ({ state, epoch: 0, measurementId, settled: ticket?.settled }),
+        guestStatus: async () => ({ state, epoch: 0, measurementId, settled: ticket?.settled,
+          ruleMeasurementId: measurementId, ruleImageSha256: imageSha256,
+          ruleVisionImageSha256: null }),
         issue: async (_id: string, payloadHash: string, evaluation: object, revision: number | null) => {
           ticket = { id: "test-ticket", payloadHash, revision, evaluation, settled: ticket?.settled };
           return ticket.id;
