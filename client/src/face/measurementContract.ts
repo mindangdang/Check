@@ -21,7 +21,9 @@ export type { CaptureConditions, CaptureGateResult };
 
 // ── 버전 상수 (FINAL_CLOSURE_W1_SCHEMA §6.1, MEASUREMENT §1.2) ──────────
 export const MEASUREMENT_SCHEMA_VERSION = "facial-measurement-2.2.0" as const;
-export const FEATURE_REGISTRY_VERSION = "facial-feature-registry-1.0.0";
+// 1.1.0: P2 closure — (0,180) 개구간 인코딩(validRangeOpen) 추가.
+// 선언값 자체는 동결 표 그대로이며 표현만 정확해졌다.
+export const FEATURE_REGISTRY_VERSION = "facial-feature-registry-1.1.0";
 export const EDGE_REGISTRY_VERSION = "facial-edge-registry-1.0.0";
 // 원시량 레지스트리는 미선언이다. 선언 전까지 null로 기록한다 (예약 필드).
 export const PRIMITIVE_REGISTRY_VERSION: string | null = null;
@@ -209,15 +211,21 @@ export interface ComponentDef {
   dualNormalization:
     | "IED_AND_FACE_W" | "IED_INV_AND_FACE_W_INV"
     | "SELF_REFERENCE" | "NOT_APPLICABLE";
-  // validRange 인코딩 (FEATURE_REGISTRY §0.2 + PR #43 감사 P1-2):
+  // validRange 인코딩 (FEATURE_REGISTRY §0.2 + PR #43 감사 P1-2 + P2 F01):
   // - (0,∞) 유한·양수는 null + positiveOnly=true로 표현한다 (상한 임의
   //   설정 금지). 벡터는 원소마다 적용한다 (SHAPE-01.width_profile).
   // - [0,∞) 유한은 [0, Number.POSITIVE_INFINITY], (-∞,0] 유한은
   //   [Number.NEGATIVE_INFINITY, 0], 0 고정은 [0, 0]이다. 무한 경계는
   //   부호 경계 표시일 뿐이며 값 자체는 항상 유한해야 한다. 벡터는
   //   원소마다 적용한다 (SHAPE-04.curvature_profile 각 원소 [0,∞)).
+  // - 유한 경계의 개구간은 validRangeOpen으로 구분한다. 동결 표의
+  //   (0,180)은 validRange [0, 180] + validRangeOpen {lower, upper 모두
+  //   true}이며 끝값 0·180은 범위 위반이다. validRangeOpen이 없으면
+  //   양쪽 폐구간이다. 개구간 표시는 유한 경계에만 붙인다 (무한 경계와
+  //   positiveOnly는 이미 개구간 의미가 인코딩돼 있다).
   // - 그 외 유한 구간은 [lo, hi] 그대로다.
   validRange: [number, number] | null;
+  validRangeOpen?: { lower: boolean; upper: boolean };
   positiveOnly?: boolean;
   enumValues: string[] | null;
   thresholdStatus: "CALIBRATED" | "UNCALIBRATED" | "NOT_APPLICABLE";
@@ -337,7 +345,15 @@ export interface ComponentObservationBase {
   reliabilityIndex: number;
   reliabilityTier: ReliabilityTier;
   uncertainty: ScalarUncertainty | VectorUncertainty | null;
+  // 품질 경고 (§4.4). valued/missing 모두 실제 품질 저하 정보를 보존한다.
+  // reliabilityCalibration=UNCALIBRATED인 동안 reliability_uncalibrated
+  // 필수, CALIBRATED면 금지다 (§5.2.2, FEATURE_REGISTRY §0.1).
   qualityFlags: QualityFlag[];
+  // 결측 사유 (§4.5). 결측이면 비어 있지 않다 (§3.1). valued 관측에는
+  // 값 state를 유지하는 코드(scope_not_activated 병기,
+  // uncertainty_cross_covariance_unavailable)만 허용되며, 결측 전용
+  // 코드는 공급 경계에서 거부한다. 결측 관측의 코드는 §4.5 표의 state와
+  // 일치해야 한다 (scope_not_activated는 병기라 전 결측 state 허용).
   reasons: ReasonCode[];
 }
 
