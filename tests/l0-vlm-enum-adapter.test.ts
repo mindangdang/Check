@@ -94,6 +94,7 @@ describe("candidate validation", () => {
       candidate("PROP-02", "eye_width_mean", "full"),
       candidate("EYE-05", "canthal_tilt_ref", "full"),
       candidate("HAIR-04", "coverage_fraction", "full"),
+      candidate("HAIR-04", "bangs_form", "toString"),
       candidate("ACC-06", "hat_form", "cap"),
     ]);
     expect(result.accepted.map((a) => a.ref.featureId)).toEqual(["ACC-06"]);
@@ -101,7 +102,7 @@ describe("candidate validation", () => {
       "unknown_feature", "unknown_component", "unregistered_enum",
       "label_not_string", "unexpected_field", "unexpected_field",
       "unexpected_field", "not_b_group", "external_ref_component",
-      "path_not_allowed",
+      "path_not_allowed", "unregistered_enum",
     ]);
   });
 

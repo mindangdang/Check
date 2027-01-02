@@ -217,7 +217,7 @@ function parseCandidate(
   if (!isVlmLabelComponent(def)) return reject(["not_vlm_label_component"], ref);
   if (typeof label !== "string") return reject(["label_not_string"], ref);
   const inEnum = def.enumValues?.includes(label) ?? false;
-  const inStateMap = def.stateLabelMap ? label in def.stateLabelMap : false;
+  const inStateMap = def.stateLabelMap ? Object.hasOwn(def.stateLabelMap, label) : false;
   if (!inEnum && !inStateMap) return reject(["unregistered_enum"], ref);
   if (typeof selfReportedConfidence !== "string" || !CONFIDENCES.has(selfReportedConfidence)) {
     return reject(["invalid_confidence"], ref);
@@ -282,7 +282,7 @@ export function validateVlmEnumCandidates(raw: unknown): VlmEnumValidationResult
   );
   const glassesPresent = unique.some(
     (p) => p.ref.featureId === "ACC-01" && p.label !== "none"
-      && !(p.def.stateLabelMap && p.label in p.def.stateLabelMap),
+      && !(p.def.stateLabelMap && Object.hasOwn(p.def.stateLabelMap, p.label)),
   );
 
   const accepted: ValidatedVlmEnumCandidate[] = [];
